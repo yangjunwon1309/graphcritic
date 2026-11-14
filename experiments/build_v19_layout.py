@@ -56,6 +56,7 @@ def _task_cells_and_goals(dataset_path: Path, primitive_path: Path, task: int):
         all_start = np.asarray(p["start_cell"], dtype=np.int32)
         all_end = np.asarray(p["end_cell"], dtype=np.int32)
         all_cube = np.asarray(p["cube"], dtype=np.uint8)
+        all_end_support = np.asarray(p["end_support"], dtype=np.uint8)
         full_path_points = int(np.asarray(p["path_offsets"], dtype=np.int64)[-1])
         release_post = np.asarray(p["release_raw_state_ids"], dtype=np.int64)
         release_before = np.asarray(p["release_boundary_raw_state_ids"], dtype=np.int64)
@@ -71,7 +72,7 @@ def _task_cells_and_goals(dataset_path: Path, primitive_path: Path, task: int):
     goal_rows = np.asarray(sorted(layout_goal_set(goals_xyz[:, :2], task=task)), dtype=np.int32).reshape(-1, 2, 3)
     extra0 = np.concatenate((release_cells[:, 0], reset_cells[:, 0], goals_xy[0:1]), axis=0)
     extra1 = np.concatenate((release_cells[:, 1], reset_cells[:, 1], goals_xy[1:2]), axis=0)
-    return primitive_count, full_path_points, all_cube, all_start, all_end, extra0, extra1, goal_rows, reset_cells
+    return primitive_count, full_path_points, all_cube, all_start, all_end, all_end_support, extra0, extra1, goal_rows, reset_cells
 
 
 def _load_selected_primitive_columns(path: Path, selected: np.ndarray):
@@ -102,9 +103,13 @@ def _load_selected_primitive_columns(path: Path, selected: np.ndarray):
         )
 
 
-def _full_state_count(all_cube, all_start, all_end, extra0, extra1, goals) -> int:
-    cells0 = np.unique(np.concatenate((all_start[all_cube == 0], all_end[all_cube == 0], extra0, goals[:, 0, :2]), axis=0), axis=0)
-    cells1 = np.unique(np.concatenate((all_start[all_cube == 1], all_end[all_cube == 1], extra1, goals[:, 1, :2]), axis=0), axis=0)
+def _full_state_count(all_cube, all_start, all_end, all_end_support, extra0, extra1, goals) -> int:
+    stack0 = all_end[(all_cube == 1) & (all_end_support == 1)]
+    stack1 = all_end[(all_cube == 0) & (all_end_support == 2)]
+    cells0 = np.unique(np.concatenate((all_start[all_cube == 0], all_end[all_cube == 0], stack0,
+                                      extra0, goals[:, 0, :2]), axis=0), axis=0)
+    cells1 = np.unique(np.concatenate((all_start[all_cube == 1], all_end[all_cube == 1], stack1,
+                                      extra1, goals[:, 1, :2]), axis=0), axis=0)
     return int(len(cells0) * 4 * len(cells1) * 4)
 
 
@@ -126,7 +131,7 @@ def main() -> int:
     abort_path = args.out / "memory_abort.json"
     with RSSWatch(args.stage, args.memory_cap_bytes, abort_path) as watch:
         started = time.perf_counter()
-        n_all, full_path_points, all_cube, all_start, all_end, extra0, extra1, goals, reset_cells = _task_cells_and_goals(
+        n_all, full_path_points, all_cube, all_start, all_end, all_end_support, extra0, extra1, goals, reset_cells = _task_cells_and_goals(
             args.cube_double_dataset, args.primitives, args.task
         )
         n_selected = n_all if args.primitive_fraction == 1 else max(1, int(np.floor(n_all * args.primitive_fraction)))
@@ -150,7 +155,7 @@ def main() -> int:
             state_indices=solution.state_indices,
             C_layout=solution.c_layout,
         )
-        full_count = _full_state_count(all_cube, all_start, all_end, extra0, extra1, goals)
+        full_count = _full_state_count(all_cube, all_start, all_end, all_end_support, extra0, extra1, goals)
         elapsed = time.perf_counter() - started
         process_peak = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024)
         metadata = {

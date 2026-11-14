@@ -390,8 +390,14 @@ def reverse_layout_dijkstra_compact(
     ext0 = np.asarray(extra_cells_0, dtype=np.int32).reshape(-1, 2)
     ext1 = np.asarray(extra_cells_1, dtype=np.int32).reshape(-1, 2)
     goal_cells = goals[:, :, :2]
-    cells0 = _unique_cells(np.concatenate((start_xy[cube == 0], end_xy[cube == 0], ext0, goal_cells[:, 0]), axis=0))
-    cells1 = _unique_cells(np.concatenate((start_xy[cube == 1], end_xy[cube == 1], ext1, goal_cells[:, 1]), axis=0))
+    # A stack destination is also a legal stationary cell for the supporting
+    # cube, even if that cube never moved to the same XY in its own primitive.
+    stack_cells_0 = end_xy[(cube == 1) & (end_support == STACKED_ON_0)]
+    stack_cells_1 = end_xy[(cube == 0) & (end_support == STACKED_ON_1)]
+    cells0 = _unique_cells(np.concatenate((start_xy[cube == 0], end_xy[cube == 0], stack_cells_0,
+                                           ext0, goal_cells[:, 0]), axis=0))
+    cells1 = _unique_cells(np.concatenate((start_xy[cube == 1], end_xy[cube == 1], stack_cells_1,
+                                           ext1, goal_cells[:, 1]), axis=0))
     start_index = np.empty(n_primitive, dtype=np.int32)
     end_index = np.empty(n_primitive, dtype=np.int32)
     for k in (0, 1):

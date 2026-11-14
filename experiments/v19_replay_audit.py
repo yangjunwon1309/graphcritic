@@ -15,6 +15,7 @@ import numpy as np
 from graphcritic.bridges.layout_graph import CLEARANCE_M
 from graphcritic.bridges.primitives import CubePrimitive, load_cube_primitives
 from graphcritic.envs.ogbench_cube import split_observation
+from v19_memory import RSSWatch
 
 
 def _safe_transplant_xy(primitive: CubePrimitive, rng: np.random.Generator) -> np.ndarray | None:
@@ -66,7 +67,8 @@ def _replay(env, primitive: CubePrimitive, *, transplant_xy: np.ndarray | None) 
     }
 
 
-def run_audit(dataset: Path, primitive_path: Path, out: Path, *, sample_count: int = 200, seed: int = 0) -> dict:
+def run_audit(dataset: Path, primitive_path: Path, out: Path, *, sample_count: int = 200, seed: int = 0,
+              rss_watch: RSSWatch | None = None) -> dict:
     import ogbench  # noqa: F401 — registers cube-double environments
     import gymnasium
 
@@ -86,7 +88,10 @@ def run_audit(dataset: Path, primitive_path: Path, out: Path, *, sample_count: i
     transplanted_rows: list[dict] = []
     no_placement = 0
     try:
-        for primitive in sampled:
+        for sample_index, primitive in enumerate(sampled):
+            if rss_watch is not None:
+                rss_watch.set_counts(state_count=sample_index, queue_size=0)
+                rss_watch.check()
             same = _replay(env, primitive, transplant_xy=None)
             same_rows.append({"primitive_id": primitive.primitive_id, "cube": primitive.cube, **same})
             location = _safe_transplant_xy(primitive, rng)
@@ -147,10 +152,14 @@ def main() -> int:
     parser.add_argument("--primitives", type=Path, required=True)
     parser.add_argument("--sample-count", type=int, default=200)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--memory-cap-bytes", type=int, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    result = run_audit(args.cube_double_dataset, args.primitives, args.out,
-                       sample_count=args.sample_count, seed=args.seed)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with RSSWatch("S3-G2-double-prime", args.memory_cap_bytes,
+                  args.out.with_name("memory_abort_g2.json")) as watch:
+        result = run_audit(args.cube_double_dataset, args.primitives, args.out,
+                           sample_count=args.sample_count, seed=args.seed, rss_watch=watch)
     print(json.dumps({key: result[key] for key in (
         "sampled_primitives", "same_context", "transplanted_context",
         "transplant_success_over_same_ratio", "failure_types", "gate_passed",

@@ -91,6 +91,79 @@ def test_v19_discounted_targets_are_loadable_and_row_aligned(tmp_path):
     assert loaded.y.shape == (n,)
 
 
+def test_compact_layout_uses_encoded_states_and_indexed_heap_for_multi_primitive_path():
+    from graphcritic.bridges.layout_graph import reverse_layout_dijkstra_compact
+
+    result = reverse_layout_dijkstra_compact(
+        primitive_cube=np.asarray([0, 0], np.uint8),
+        primitive_start_cell=np.asarray([[0, 0], [5, 0]], np.int32),
+        primitive_end_cell=np.asarray([[5, 0], [10, 0]], np.int32),
+        primitive_start_support=np.asarray([0, 0], np.uint8),
+        primitive_end_support=np.asarray([0, 0], np.uint8),
+        primitive_length_frames=np.asarray([3, 3], np.int32),
+        path_xy=np.asarray([[0.00, 0], [0.04, 0], [0.10, 0],
+                            [0.10, 0], [0.15, 0], [0.20, 0]], np.float32),
+        path_offsets=np.asarray([0, 3, 6], np.int64),
+        extra_cells_0=np.asarray([[0, 0], [5, 0], [10, 0]], np.int32),
+        extra_cells_1=np.asarray([[100, 100]], np.int32),
+        goal_layouts=np.asarray([[[10, 0, 0], [100, 100, 0]]], np.int32),
+    )
+    c0 = int(np.flatnonzero(np.all(result.cell_xy_0 == [0, 0], axis=1))[0])
+    c1 = int(np.flatnonzero(np.all(result.cell_xy_1 == [100, 100], axis=1))[0])
+    state = (((c0 * 4 + 0) * len(result.cell_xy_1) + c1) * 4 + 0)
+    found = int(np.searchsorted(result.state_indices, state))
+    assert result.state_indices[found] == state
+    assert result.c_layout[found] == np.float32(27.0)
+    assert result.max_queue_size <= result.state_count
+    assert result.state_indices.ndim == result.c_layout.ndim == 1
+    assert result.c_layout.dtype == np.float32
+
+
+def test_compact_layout_precomputed_interference_and_stacked_support_are_respected():
+    from graphcritic.bridges.layout_graph import STACKED_ON_0, reverse_layout_dijkstra_compact
+
+    # Cube 0's route passes within 6 cm of cell (4,0), so it cannot be
+    # transplanted while cube 1 occupies that cell.
+    primitive = _primitive(path=np.asarray([[0.00, 0.00], [0.04, 0.00], [0.10, 0.00]]))
+    result = reverse_layout_dijkstra_compact(
+        primitive_cube=np.asarray([0], np.uint8),
+        primitive_start_cell=np.asarray([primitive.start_cell], np.int32),
+        primitive_end_cell=np.asarray([primitive.end_cell], np.int32),
+        primitive_start_support=np.asarray([0], np.uint8),
+        primitive_end_support=np.asarray([0], np.uint8),
+        primitive_length_frames=np.asarray([3], np.int32),
+        path_xy=np.asarray(primitive.path_xy, np.float32),
+        path_offsets=np.asarray([0, len(primitive.path_xy)], np.int64),
+        extra_cells_0=np.asarray([[0, 0], [5, 0]], np.int32),
+        extra_cells_1=np.asarray([[4, 0]], np.int32),
+        goal_layouts=np.asarray([[[5, 0, 0], [4, 0, 0]]], np.int32),
+    )
+    c0 = int(np.flatnonzero(np.all(result.cell_xy_0 == [0, 0], axis=1))[0])
+    c1 = int(np.flatnonzero(np.all(result.cell_xy_1 == [4, 0], axis=1))[0])
+    blocked_state = (((c0 * 4) * len(result.cell_xy_1) + c1) * 4)
+    assert blocked_state not in result.state_indices
+
+    # A destination can be stacked on the stationary cube only when its
+    # support label and cell agree; this route has a valid final approach.
+    stack_path = np.asarray([[0.00, 0.00], [0.04, 0.00], [0.10, 0.00]], np.float32)
+    stacked = reverse_layout_dijkstra_compact(
+        primitive_cube=np.asarray([1], np.uint8),
+        primitive_start_cell=np.asarray([[0, 0]], np.int32),
+        primitive_end_cell=np.asarray([[5, 0]], np.int32),
+        primitive_start_support=np.asarray([0], np.uint8),
+        primitive_end_support=np.asarray([STACKED_ON_0], np.uint8),
+        primitive_length_frames=np.asarray([3], np.int32),
+        path_xy=stack_path, path_offsets=np.asarray([0, 3], np.int64),
+        extra_cells_0=np.asarray([[5, 0]], np.int32),
+        extra_cells_1=np.asarray([[0, 0], [5, 0]], np.int32),
+        goal_layouts=np.asarray([[[5, 0, 0], [5, 0, STACKED_ON_0]]], np.int32),
+    )
+    c0s = int(np.flatnonzero(np.all(stacked.cell_xy_0 == [5, 0], axis=1))[0])
+    c1s = int(np.flatnonzero(np.all(stacked.cell_xy_1 == [0, 0], axis=1))[0])
+    stacked_start = (((c0s * 4) * len(stacked.cell_xy_1) + c1s) * 4)
+    assert stacked_start in stacked.state_indices
+
+
 def test_puzzle_graph_artifact_hash_regression_unchanged():
     from graphcritic.config import FeatureConfig, GraphConfig
     from graphcritic.types import EdgeSet, GraphArtifact, NodeSet

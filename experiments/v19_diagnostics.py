@@ -19,6 +19,7 @@ from graphcritic.bridges.cube_graph import _graph_hash, _lift_node_costs, _robot
 from graphcritic.bridges.layout_graph import layout_from_state
 from graphcritic.io import save_targets
 from graphcritic.envs.ogbench_cube import split_observation
+from v19_memory import RSSWatch
 
 
 def _sha256(path: Path) -> str:
@@ -29,7 +30,8 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _restore_and_eval_td(run_dir: Path, dataset: Path, episodes: int = 50) -> dict:
+def _restore_and_eval_td(run_dir: Path, dataset: Path, episodes: int = 50,
+                         rss_watch: RSSWatch | None = None) -> dict:
     import jax
     import jax.numpy as jnp
     import gymnasium
@@ -58,6 +60,9 @@ def _restore_and_eval_td(run_dir: Path, dataset: Path, episodes: int = 50) -> di
     successful_steps = []
     details = []
     for seed in range(episodes):
+        if rss_watch is not None:
+            rss_watch.set_counts(state_count=seed, queue_size=0)
+            rss_watch.check()
         observation, _ = eval_env.reset(seed=seed)
         queue: list[np.ndarray] = []
         steps = 0
@@ -93,7 +98,8 @@ def _restore_and_eval_td(run_dir: Path, dataset: Path, episodes: int = 50) -> di
 
 
 def _start_matches(ctx: dict, task: int, graph_dir: Path, robot_windows: np.ndarray,
-                   mean: np.ndarray, std: np.ndarray, episodes: int) -> dict:
+                   mean: np.ndarray, std: np.ndarray, episodes: int,
+                   rss_watch: RSSWatch | None = None) -> dict:
     import gymnasium
     import ogbench  # noqa: F401
     graph_meta = json.loads((graph_dir / "graph.json").read_text())
@@ -114,6 +120,9 @@ def _start_matches(ctx: dict, task: int, graph_dir: Path, robot_windows: np.ndar
     samples = []
     try:
         for seed in range(episodes):
+            if rss_watch is not None:
+                rss_watch.set_counts(state_count=seed, queue_size=0)
+                rss_watch.check()
             observation, _ = env.reset(seed=seed)
             obs = np.asarray(observation, dtype=np.float32)
             _, objects = split_observation(obs[None, :])
@@ -153,7 +162,8 @@ def _start_matches(ctx: dict, task: int, graph_dir: Path, robot_windows: np.ndar
 
 
 def run_starts(dataset: Path, graph_root: Path, checkpoint: Path, task1_td: Path,
-               task2_td: Path, out: Path, episodes: int = 50) -> dict:
+               task2_td: Path, out: Path, episodes: int = 50,
+               rss_watch: RSSWatch | None = None) -> dict:
     ctx = load_cube_context(dataset)
     metadata = json.loads((checkpoint / "metadata.json").read_text())
     mean = np.asarray(metadata["state_mean"], dtype=np.float32)
@@ -164,8 +174,13 @@ def run_starts(dataset: Path, graph_root: Path, checkpoint: Path, task1_td: Path
     task_result = {}
     td_result = {}
     for task, run in ((1, task1_td), (2, task2_td)):
-        task_result[str(task)] = _start_matches(ctx, task, graph_root / f"task{task}", windows, mean, std, episodes)
-        td_result[str(task)] = _restore_and_eval_td(run, dataset, episodes)
+        if rss_watch is not None:
+            rss_watch.set_counts(state_count=task - 1, queue_size=0)
+            rss_watch.check()
+        task_result[str(task)] = _start_matches(
+            ctx, task, graph_root / f"task{task}", windows, mean, std, episodes, rss_watch
+        )
+        td_result[str(task)] = _restore_and_eval_td(run, dataset, episodes, rss_watch)
     expected = (0.99, 0.995, 0.999)
     for task in (1, 2):
         c50 = task_result[str(task)]["C_steps"]["p50"]
@@ -246,10 +261,14 @@ def main() -> int:
     parser.add_argument("--task1-td-run", type=Path, required=True)
     parser.add_argument("--task2-td-run", type=Path, required=True)
     parser.add_argument("--episodes", type=int, default=50)
+    parser.add_argument("--memory-cap-bytes", type=int, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    result = run_starts(args.cube_double_dataset, args.graph_root, args.checkpoint,
-                        args.task1_td_run, args.task2_td_run, args.out, args.episodes)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with RSSWatch("S4-G4-diagnostics", args.memory_cap_bytes,
+                  args.out.with_name("memory_abort_g4.json")) as watch:
+        result = run_starts(args.cube_double_dataset, args.graph_root, args.checkpoint,
+                            args.task1_td_run, args.task2_td_run, args.out, args.episodes, watch)
     print(json.dumps({"tasks": {key: {
         "match_rate": value["match_rate"], "unreachable_rate_all": value["unreachable_rate_all"],
         "C_steps": value["C_steps"], "gamma": value.get("gamma_rule", {}).get("selected"),

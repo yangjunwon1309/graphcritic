@@ -1,20 +1,110 @@
 #!/usr/bin/env python3
-"""Build a task-specific lazy object-layout graph from extracted primitives."""
+"""Memory-bounded task layout potential builder for Graph Critic v1.9."""
 
 from __future__ import annotations
+
 import argparse
 import json
 from pathlib import Path
+import resource
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import numpy as np
-from graphcritic.bridges.cube_graph import load_cube_context
-from graphcritic.bridges.layout_graph import layout_goal_set, reverse_layout_dijkstra
-from graphcritic.bridges.primitives import load_cube_primitives
+
+from graphcritic.bridges.layout_graph import (
+    GRID_M,
+    layout_goal_set,
+    reverse_layout_dijkstra_compact,
+)
+from graphcritic.envs.ogbench_cube import cube_double_goals
+from v19_memory import RSSWatch
+
+
+def _rows_to_xy_cells(observations: np.ndarray) -> np.ndarray:
+    values = np.asarray(observations, dtype=np.float32)
+    xy = np.empty((len(values), 2, 2), dtype=np.int32)
+    xy[:, 0, :] = np.rint((values[:, [19, 20]] / 10.0 + np.asarray([0.425, 0.0])) / GRID_M).astype(np.int32)
+    xy[:, 1, :] = np.rint((values[:, [28, 29]] / 10.0 + np.asarray([0.425, 0.0])) / GRID_M).astype(np.int32)
+    return xy
+
+
+def _evaluation_start_cells(task: int) -> np.ndarray:
+    import gymnasium
+    import ogbench  # noqa: F401 - registers the benchmark environments
+
+    env = gymnasium.make(f"cube-double-singletask-task{task}-v0")
+    rows = []
+    try:
+        for seed in range(50):
+            observation, _ = env.reset(seed=seed)
+            rows.append(_rows_to_xy_cells(np.asarray(observation, np.float32)[None, :])[0])
+    finally:
+        env.close()
+    return np.asarray(rows, dtype=np.int32)
+
+
+def _task_cells_and_goals(dataset_path: Path, primitive_path: Path, task: int):
+    with np.load(primitive_path, allow_pickle=False) as p:
+        primitive_count = len(p["primitive_id"])
+        all_start = np.asarray(p["start_cell"], dtype=np.int32)
+        all_end = np.asarray(p["end_cell"], dtype=np.int32)
+        all_cube = np.asarray(p["cube"], dtype=np.uint8)
+        release_post = np.asarray(p["release_raw_state_ids"], dtype=np.int64)
+        release_before = np.asarray(p["release_boundary_raw_state_ids"], dtype=np.int64)
+
+    with np.load(dataset_path, allow_pickle=False) as archive:
+        observations = np.asarray(archive["observations"], dtype=np.float32)
+        event_rows = np.concatenate((release_before, release_post))
+        release_cells = _rows_to_xy_cells(observations[event_rows])
+    del observations
+    reset_cells = _evaluation_start_cells(task)
+    goals_xyz = cube_double_goals()[task]
+    goals_xy = np.rint(goals_xyz[:, :2] / GRID_M).astype(np.int32)
+    goal_rows = np.asarray(sorted(layout_goal_set(goals_xyz[:, :2], task=task)), dtype=np.int32).reshape(-1, 2, 3)
+    extra0 = np.concatenate((release_cells[:, 0], reset_cells[:, 0], goals_xy[0:1]), axis=0)
+    extra1 = np.concatenate((release_cells[:, 1], reset_cells[:, 1], goals_xy[1:2]), axis=0)
+    return primitive_count, all_cube, all_start, all_end, extra0, extra1, goal_rows, reset_cells
+
+
+def _load_selected_primitive_columns(path: Path, selected: np.ndarray):
+    with np.load(path, allow_pickle=False) as p:
+        cube_all = np.asarray(p["cube"], dtype=np.uint8)
+        start_all = np.asarray(p["start_cell"], dtype=np.int32)
+        end_all = np.asarray(p["end_cell"], dtype=np.int32)
+        ss_all = np.asarray(p["start_support"], dtype=np.uint8)
+        es_all = np.asarray(p["end_support"], dtype=np.uint8)
+        length_all = np.asarray(p["length_frames"], dtype=np.int32)
+        original_offsets = np.asarray(p["path_offsets"], dtype=np.int64)
+        all_path_xy = np.asarray(p["path_xy"], dtype=np.float32)
+        n_path = int(np.sum(original_offsets[selected + 1] - original_offsets[selected]))
+        offsets = np.zeros(len(selected) + 1, dtype=np.int64)
+        offsets[1:] = np.cumsum(original_offsets[selected + 1] - original_offsets[selected])
+        selected_paths = np.empty((n_path, 2), dtype=np.float32)
+        cursor = 0
+        for out_i, primitive_id in enumerate(selected):
+            first = int(original_offsets[primitive_id])
+            last = int(original_offsets[primitive_id + 1])
+            count = last - first
+            selected_paths[cursor:cursor + count] = all_path_xy[first:last]
+            cursor += count
+        return (
+            cube_all[selected].copy(), start_all[selected].copy(), end_all[selected].copy(),
+            ss_all[selected].copy(), es_all[selected].copy(), length_all[selected].copy(),
+            selected_paths, offsets,
+        )
+
+
+def _full_state_count(all_cube, all_start, all_end, extra0, extra1, goals) -> int:
+    cells0 = np.unique(np.concatenate((all_start[all_cube == 0], all_end[all_cube == 0], extra0, goals[:, 0, :2]), axis=0), axis=0)
+    cells1 = np.unique(np.concatenate((all_start[all_cube == 1], all_end[all_cube == 1], extra1, goals[:, 1, :2]), axis=0), axis=0)
+    return int(len(cells0) * 4 * len(cells1) * 4)
 
 
 def main() -> int:
@@ -23,41 +113,74 @@ def main() -> int:
     parser.add_argument("--primitives", type=Path, required=True)
     parser.add_argument("--task", type=int, choices=range(1, 6), required=True)
     parser.add_argument("--transplant-penalty", type=float, default=10.5)
+    parser.add_argument("--primitive-fraction", type=float, default=1.0)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--memory-cap-bytes", type=int, required=True)
+    parser.add_argument("--stage", default="S2-layout")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    ctx = load_cube_context(args.cube_double_dataset)
-    primitives = load_cube_primitives(args.primitives)
-    goals = layout_goal_set(ctx["goals"][args.task][:, :2], task=args.task)
-    solution = reverse_layout_dijkstra(primitives, goals, transplant_penalty=args.transplant_penalty)
+    if not 0 < args.primitive_fraction <= 1:
+        parser.error("--primitive-fraction must be in (0,1]")
     args.out.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        args.out / "layout_graph.npz", cube_states_0=solution.states0,
-        cube_states_1=solution.states1, cost_by_pair=solution.cost_by_pair,
-        goal_layouts=np.asarray(sorted(solution.goals), dtype=np.int32).reshape(-1, 2, 3),
-    )
-    metadata = {
-        "spec_version": "v1.9",
-        "task": args.task,
-        "dataset": str(args.cube_double_dataset.resolve()),
-        "dataset_sha256": ctx["dataset_hash"],
-        "primitives": str(args.primitives.resolve()),
-        "primitive_count": len(primitives),
-        "grid_m": 0.02,
-        "clearance_m": 0.06,
-        "transplant_penalty_steps": args.transplant_penalty,
-        "goal_layout_count": len(goals),
-        "candidate_layout_state_count": int(solution.cost_by_pair.size),
-        "generated_layout_node_count": solution.reachable_layout_count,
-        "goal_reachable_layout_count": solution.reachable_layout_count,
-        "layout_edge_evaluations": solution.evaluated_edges,
-        "max_layout_nodes": 2_000_000,
-        "goal_definition": "grid center within 4cm minus half cell diagonal; task5 cube1 stacked_on_0",
-        "cost_definition": "reverse shortest path; primitive frames + transplant penalty 10.5",
-    }
-    (args.out / "layout_graph.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
-    print(json.dumps(metadata, sort_keys=True))
+    abort_path = args.out / "memory_abort.json"
+    with RSSWatch(args.stage, args.memory_cap_bytes, abort_path) as watch:
+        started = time.perf_counter()
+        n_all, all_cube, all_start, all_end, extra0, extra1, goals, reset_cells = _task_cells_and_goals(
+            args.cube_double_dataset, args.primitives, args.task
+        )
+        n_selected = n_all if args.primitive_fraction == 1 else max(1, int(np.floor(n_all * args.primitive_fraction)))
+        if n_selected == n_all:
+            selected = np.arange(n_all, dtype=np.int64)
+        else:
+            selected = np.sort(np.random.default_rng(args.seed).choice(n_all, size=n_selected, replace=False))
+        primitive = _load_selected_primitive_columns(args.primitives, selected)
+        watch.check()
+        solution = reverse_layout_dijkstra_compact(
+            primitive_cube=primitive[0], primitive_start_cell=primitive[1], primitive_end_cell=primitive[2],
+            primitive_start_support=primitive[3], primitive_end_support=primitive[4],
+            primitive_length_frames=primitive[5], path_xy=primitive[6], path_offsets=primitive[7],
+            extra_cells_0=extra0, extra_cells_1=extra1, goal_layouts=goals,
+            transplant_penalty=args.transplant_penalty, rss_watch=watch,
+        )
+        watch.check()
+        np.savez_compressed(
+            args.out / "layout_graph.npz",
+            state_indices=solution.state_indices,
+            C_layout=solution.c_layout,
+        )
+        full_count = _full_state_count(all_cube, all_start, all_end, extra0, extra1, goals)
+        elapsed = time.perf_counter() - started
+        metadata = {
+            "spec_version": "v1.9", "task": int(args.task),
+            "dataset": str(args.cube_double_dataset.resolve()),
+            "primitives": str(args.primitives.resolve()),
+            "primitive_count_full": int(n_all), "primitive_count_used": int(n_selected),
+            "primitive_fraction": float(args.primitive_fraction), "sample_seed": int(args.seed),
+            "grid_m": GRID_M, "clearance_m": 0.06,
+            "transplant_penalty_steps": float(args.transplant_penalty),
+            "state_encoding": "(((cell0*4+support0)*n_cell1+cell1)*4+support1)",
+            "cell_xy_0": solution.cell_xy_0.tolist(), "cell_xy_1": solution.cell_xy_1.tolist(),
+            "n_cell_0": int(len(solution.cell_xy_0)), "n_cell_1": int(len(solution.cell_xy_1)),
+            "state_count": int(solution.state_count), "projected_full_state_count": int(full_count),
+            "reachable_layout_count": int(solution.reachable_layout_count),
+            "evaluated_edges": int(solution.evaluated_edges),
+            "max_queue_size": int(solution.max_queue_size), "goal_count": int(solution.goal_count),
+            "evaluation_reset_count": int(len(reset_cells)), "goal_layout_count": int(len(goals)),
+            "max_rss_bytes": int(max(watch.max_rss_bytes, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024)),
+            "max_rss_gib": float(max(watch.max_rss_bytes, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024) / (1024 ** 3)),
+            "baseline_rss_bytes": int(watch.baseline_rss_bytes),
+            "elapsed_seconds": float(elapsed),
+            "output_arrays": ["state_indices", "C_layout"],
+        }
+        metadata_path = args.out / "layout_graph.json"
+        metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
+        print(json.dumps(metadata, sort_keys=True))
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except MemoryError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(75)

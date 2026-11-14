@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Apply the predeclared linear state/primitive RSS extrapolation for v1.9."""
+
+from __future__ import annotations
+import argparse
+import json
+from pathlib import Path
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--premeasure", type=Path, required=True)
+    parser.add_argument("--memory-cap-bytes", type=int, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    sample = json.loads((args.premeasure / "layout_graph.json").read_text())
+    state_n = int(sample["state_count"])
+    full_state_n = int(sample["projected_full_state_count"])
+    primitive_n = int(sample["primitive_count_used"])
+    full_primitive_n = int(sample["primitive_count_full"])
+    if min(state_n, primitive_n) <= 0:
+        raise ValueError("premeasure state and primitive counts must be positive")
+    baseline = int(sample["baseline_rss_bytes"])
+    observed_peak = int(sample["max_rss_bytes"])
+    sample_state_bytes = 28 * state_n  # distance+heap+heap_pos, plus sparse output upper bound
+    full_state_bytes = 28 * full_state_n
+    residual = max(0, observed_peak - baseline - sample_state_bytes)
+    primitive_ratio = full_primitive_n / primitive_n
+    estimated = int(baseline + full_state_bytes + residual * primitive_ratio)
+    threshold = int(args.memory_cap_bytes * 0.70)
+    result = {
+        "stage": "S2-premeasure-extrapolation",
+        "sample_state_count": state_n,
+        "projected_full_state_count": full_state_n,
+        "sample_primitive_count": primitive_n,
+        "full_primitive_count": full_primitive_n,
+        "sample_max_rss_bytes": observed_peak,
+        "sample_baseline_rss_bytes": baseline,
+        "sample_state_memory_model_bytes": sample_state_bytes,
+        "full_state_memory_model_bytes": full_state_bytes,
+        "residual_sample_bytes_scaled_by_primitive_ratio": int(residual * primitive_ratio),
+        "primitive_ratio": primitive_ratio,
+        "estimated_full_max_rss_bytes": estimated,
+        "estimated_full_max_rss_gib": estimated / (1024 ** 3),
+        "memory_cap_bytes": int(args.memory_cap_bytes),
+        "stop_threshold_70pct_bytes": threshold,
+        "gate_passed": bool(estimated <= threshold),
+        "formula": "baseline + 28*full_state_count + max(0, sample_peak-baseline-28*sample_state_count)*(full_primitives/sample_primitives)",
+    }
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result["gate_passed"] else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

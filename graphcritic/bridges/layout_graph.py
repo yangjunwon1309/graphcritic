@@ -302,3 +302,294 @@ def apply_primitive(layout: Layout, primitive: object, *, clearance_m: float = C
     """Public transition helper, useful for replay checks and unit tests."""
     allowed, updated = _can_apply(layout, primitive, clearance_m=clearance_m)
     return updated if allowed else None
+
+
+@dataclass(frozen=True)
+class CompactLayoutSolution:
+    """Sparse output of the bounded-memory product-state layout search."""
+
+    state_indices: np.ndarray
+    c_layout: np.ndarray
+    cell_xy_0: np.ndarray
+    cell_xy_1: np.ndarray
+    state_count: int
+    reachable_layout_count: int
+    evaluated_edges: int
+    primitive_count: int
+    max_queue_size: int
+    goal_count: int
+
+
+def _unique_cells(cells: np.ndarray) -> np.ndarray:
+    values = np.asarray(cells, dtype=np.int32).reshape(-1, 2)
+    if not len(values):
+        raise ValueError("each cube needs at least one layout cell")
+    return np.unique(values, axis=0).astype(np.int32, copy=False)
+
+
+def _cell_ids(vocab: np.ndarray, query: np.ndarray) -> np.ndarray:
+    """Map XY integer cells to the sorted vocabulary without Python maps."""
+    cells = np.asarray(vocab, dtype=np.int32)
+    points = np.asarray(query, dtype=np.int32).reshape(-1, 2)
+    ymin = int(np.min(cells[:, 1]))
+    ymax = int(np.max(cells[:, 1]))
+    xmin = int(np.min(cells[:, 0]))
+    stride = ymax - ymin + 1
+    keys = (cells[:, 0].astype(np.int64) - xmin) * stride + (cells[:, 1].astype(np.int64) - ymin)
+    point_keys = (points[:, 0].astype(np.int64) - xmin) * stride + (points[:, 1].astype(np.int64) - ymin)
+    indices = np.searchsorted(keys, point_keys)
+    in_range = indices < len(keys)
+    if not np.all(in_range) or not np.array_equal(keys[indices], point_keys):
+        raise ValueError("layout cell is missing from the task cell vocabulary")
+    return indices.astype(np.int32, copy=False)
+
+
+def reverse_layout_dijkstra_compact(
+    *,
+    primitive_cube: np.ndarray,
+    primitive_start_cell: np.ndarray,
+    primitive_end_cell: np.ndarray,
+    primitive_start_support: np.ndarray,
+    primitive_end_support: np.ndarray,
+    primitive_length_frames: np.ndarray,
+    path_xy: np.ndarray,
+    path_offsets: np.ndarray,
+    extra_cells_0: np.ndarray,
+    extra_cells_1: np.ndarray,
+    goal_layouts: np.ndarray,
+    transplant_penalty: float = 10.5,
+    clearance_m: float = CLEARANCE_M,
+    rss_watch=None,
+) -> CompactLayoutSolution:
+    """Build exact reverse costs with numeric vocabularies and an indexed heap.
+
+    The search state is a single integer encoding ``(cell0,support0,cell1,
+    support1)``. Its only cost table is one float32 vector. Incoming primitives
+    use an end-cell CSR index and their non-interference sets are packed into
+    bitsets before the graph walk starts; no product-state dictionaries, sets,
+    tuples, or materialized edges are used by the search.
+    """
+    cube = np.asarray(primitive_cube, dtype=np.uint8)
+    start_xy = np.asarray(primitive_start_cell, dtype=np.int32).reshape(-1, 2)
+    end_xy = np.asarray(primitive_end_cell, dtype=np.int32).reshape(-1, 2)
+    start_support = np.asarray(primitive_start_support, dtype=np.uint8)
+    end_support = np.asarray(primitive_end_support, dtype=np.uint8)
+    length = np.asarray(primitive_length_frames, dtype=np.int32)
+    paths = np.asarray(path_xy, dtype=np.float32).reshape(-1, 2)
+    offsets = np.asarray(path_offsets, dtype=np.int64)
+    goals = np.asarray(goal_layouts, dtype=np.int32).reshape(-1, 2, 3)
+    n_primitive = len(cube)
+    if not (len(start_xy) == len(end_xy) == len(start_support) == len(end_support) == len(length) == n_primitive):
+        raise ValueError("primitive columns must have equal row counts")
+    if offsets.shape != (n_primitive + 1,) or offsets[0] != 0 or offsets[-1] != len(paths):
+        raise ValueError("primitive path offsets do not align with path_xy")
+    if n_primitive == 0 or np.any(cube > 1) or np.any(start_support > 3) or np.any(end_support > 3):
+        raise ValueError("compact layout search requires valid non-empty primitive columns")
+    if not np.isfinite(transplant_penalty) or transplant_penalty < 0 or not np.isfinite(clearance_m) or clearance_m <= 0:
+        raise ValueError("penalty and clearance must be finite and non-negative/positive")
+    ext0 = np.asarray(extra_cells_0, dtype=np.int32).reshape(-1, 2)
+    ext1 = np.asarray(extra_cells_1, dtype=np.int32).reshape(-1, 2)
+    goal_cells = goals[:, :, :2]
+    cells0 = _unique_cells(np.concatenate((start_xy[cube == 0], end_xy[cube == 0], ext0, goal_cells[:, 0]), axis=0))
+    cells1 = _unique_cells(np.concatenate((start_xy[cube == 1], end_xy[cube == 1], ext1, goal_cells[:, 1]), axis=0))
+    start_index = np.empty(n_primitive, dtype=np.int32)
+    end_index = np.empty(n_primitive, dtype=np.int32)
+    for k in (0, 1):
+        selected = cube == k
+        vocab = cells0 if k == 0 else cells1
+        start_index[selected] = _cell_ids(vocab, start_xy[selected])
+        end_index[selected] = _cell_ids(vocab, end_xy[selected])
+
+    n0, n1 = len(cells0), len(cells1)
+    state_count = n0 * 4 * n1 * 4
+    if state_count <= 0 or state_count > np.iinfo(np.int32).max:
+        raise ValueError(f"product state count {state_count} is outside the indexed-heap limit")
+    if rss_watch is not None:
+        rss_watch.set_counts(state_count=state_count, queue_size=0)
+
+    # Numeric end-cell CSR: key=(cube * max_vocab + end_cell) * 4 + end_support.
+    max_vocab = max(n0, n1)
+    csr_key = (cube.astype(np.int64) * max_vocab + end_index.astype(np.int64)) * 4 + end_support
+    csr_order = np.argsort(csr_key, kind="stable").astype(np.int32)
+    csr_size = 2 * max_vocab * 4
+    csr_counts = np.bincount(csr_key, minlength=csr_size)
+    csr_offsets = np.empty(csr_size + 1, dtype=np.int64)
+    csr_offsets[0] = 0
+    np.cumsum(csr_counts, out=csr_offsets[1:])
+    del csr_counts, csr_key
+
+    # Precompute primitive-specific forbidden cells. The bitset is indexed by
+    # the stationary cube's local cell vocabulary during the Dijkstra walk.
+    from scipy.spatial import cKDTree
+    centers0 = cells0.astype(np.float64) * GRID_M
+    centers1 = cells1.astype(np.float64) * GRID_M
+    other_trees = (cKDTree(centers1), cKDTree(centers0))
+    bit_width = (max(n0, n1) + 7) // 8
+    forbidden_bits = np.zeros((n_primitive, bit_width), dtype=np.uint8)
+    stack_eligible = np.zeros(n_primitive, dtype=bool)
+    end_cell_other = np.full(n_primitive, -1, dtype=np.int32)
+    for primitive_id in range(n_primitive):
+        k = int(cube[primitive_id])
+        other_vocab = cells1 if k == 0 else cells0
+        other_centers = centers1 if k == 0 else centers0
+        first, last = int(offsets[primitive_id]), int(offsets[primitive_id + 1])
+        primitive_path = paths[first:last]
+        if not len(primitive_path):
+            raise ValueError(f"primitive {primitive_id} has an empty path")
+        forbidden = np.zeros(len(other_vocab), dtype=bool)
+        close_cells = other_trees[k].query_ball_point(primitive_path.astype(np.float64), r=clearance_m)
+        for cell_ids in close_cells:
+            if len(cell_ids):
+                forbidden[np.asarray(cell_ids, dtype=np.int32)] = True
+        destination = end_xy[primitive_id].astype(np.float64) * GRID_M
+        destination_gap = np.linalg.norm(other_centers - destination[None, :], axis=1)
+        forbidden |= destination_gap < clearance_m
+        packed = np.packbits(forbidden, bitorder="little")
+        forbidden_bits[primitive_id, :len(packed)] = packed
+        end_kind = int(end_support[primitive_id])
+        if end_kind in (STACKED_ON_0, STACKED_ON_1):
+            supporter = 0 if end_kind == STACKED_ON_0 else 1
+            if supporter == 1 - k:
+                path_distance = np.linalg.norm(primitive_path.astype(np.float64) - destination[None, :], axis=1)
+                near = path_distance < clearance_m
+                near_ids = np.flatnonzero(near)
+                suffix_ok = (not len(near_ids)) or (
+                    near_ids[0] > 0 and near_ids[-1] == len(path_distance) - 1
+                    and np.all(np.diff(near_ids) == 1)
+                )
+                stack_eligible[primitive_id] = bool(suffix_ok and path_distance[-1] <= 0.02 + 1e-12)
+                end_cell_other[primitive_id] = _cell_ids(other_vocab, end_xy[primitive_id:primitive_id + 1])[0]
+    del close_cells, forbidden, packed
+
+    # Encode goal states; each goal row is ((x0,y0,s0),(x1,y1,s1)).
+    goal0 = _cell_ids(cells0, goals[:, 0, :2])
+    goal1 = _cell_ids(cells1, goals[:, 1, :2])
+    goal_codes = (((goal0.astype(np.int64) * 4 + goals[:, 0, 2]) * n1 + goal1) * 4 + goals[:, 1, 2]).astype(np.int64)
+
+    # One float32 cost array, plus integer indexed-heap storage with no duplicate entries.
+    distance = np.full(state_count, np.inf, dtype=np.float32)
+    heap = np.empty(state_count, dtype=np.int64)
+    heap_pos = np.full(state_count, -1, dtype=np.int32)
+    heap_size = 0
+    max_queue_size = 0
+    evaluated = 0
+
+    def less(left: int, right: int) -> bool:
+        left_cost = distance[left]
+        right_cost = distance[right]
+        return bool(left_cost < right_cost or (left_cost == right_cost and left < right))
+
+    def swap(i: int, j: int) -> None:
+        left = int(heap[i]); right = int(heap[j])
+        heap[i] = right; heap[j] = left
+        heap_pos[right] = i; heap_pos[left] = j
+
+    def push_or_decrease(code: int) -> None:
+        nonlocal heap_size, max_queue_size
+        position = int(heap_pos[code])
+        if position < 0:
+            position = heap_size
+            heap[heap_size] = code
+            heap_pos[code] = position
+            heap_size += 1
+            max_queue_size = max(max_queue_size, heap_size)
+            if rss_watch is not None:
+                rss_watch.set_counts(queue_size=heap_size)
+        while position > 0:
+            parent = (position - 1) // 2
+            if not less(int(heap[position]), int(heap[parent])):
+                break
+            swap(position, parent)
+            position = parent
+
+    def pop_min() -> int:
+        nonlocal heap_size
+        result = int(heap[0])
+        heap_size -= 1
+        heap_pos[result] = -1
+        if heap_size:
+            last_code = int(heap[heap_size])
+            heap[0] = last_code
+            heap_pos[last_code] = 0
+            position = 0
+            while True:
+                left = position * 2 + 1
+                right = left + 1
+                smallest = position
+                if left < heap_size and less(int(heap[left]), int(heap[smallest])):
+                    smallest = left
+                if right < heap_size and less(int(heap[right]), int(heap[smallest])):
+                    smallest = right
+                if smallest == position:
+                    break
+                swap(position, smallest)
+                position = smallest
+        if rss_watch is not None:
+            rss_watch.set_counts(queue_size=heap_size)
+        return result
+
+    for code in goal_codes:
+        goal_code = int(code)
+        if distance[goal_code] > 0.0:
+            distance[goal_code] = 0.0
+            push_or_decrease(goal_code)
+
+    pop_count = 0
+    penalty = np.float32(transplant_penalty)
+    while heap_size:
+        current_code = pop_min()
+        current_cost = distance[current_code]
+        q = current_code
+        support1 = q & 3; q >>= 2
+        cell1 = q % n1; q //= n1
+        support0 = q & 3; cell0 = q >> 2
+        pop_count += 1
+        if rss_watch is not None and (pop_count & 1023) == 0:
+            rss_watch.set_counts(state_count=state_count, queue_size=heap_size)
+            rss_watch.check()
+        for k in (0, 1):
+            current_cell = cell0 if k == 0 else cell1
+            current_support = support0 if k == 0 else support1
+            key = (k * max_vocab + current_cell) * 4 + current_support
+            first, last = int(csr_offsets[key]), int(csr_offsets[key + 1])
+            other_cell = cell1 if k == 0 else cell0
+            other_support = support1 if k == 0 else support0
+            if other_support == (STACKED_ON_0 if k == 0 else STACKED_ON_1):
+                continue
+            for offset in range(first, last):
+                primitive_id = int(csr_order[offset])
+                evaluated += 1
+                kind = int(end_support[primitive_id])
+                if kind in (STACKED_ON_0, STACKED_ON_1):
+                    supporter = 0 if kind == STACKED_ON_0 else 1
+                    if supporter != 1 - k or not stack_eligible[primitive_id] or other_cell != int(end_cell_other[primitive_id]):
+                        continue
+                else:
+                    byte = int(forbidden_bits[primitive_id, other_cell >> 3])
+                    if byte & (1 << (other_cell & 7)):
+                        continue
+                pred_cell = int(start_index[primitive_id])
+                pred_support = int(start_support[primitive_id])
+                if k == 0:
+                    pred_code = (((pred_cell * 4 + pred_support) * n1 + cell1) * 4 + support1)
+                else:
+                    pred_code = (((cell0 * 4 + support0) * n1 + pred_cell) * 4 + pred_support)
+                edge_cost = np.float32(length[primitive_id]) + penalty
+                proposed = np.float32(current_cost + edge_cost)
+                if proposed < distance[pred_code]:
+                    distance[pred_code] = proposed
+                    push_or_decrease(pred_code)
+
+    finite_count = int(np.count_nonzero(np.isfinite(distance)))
+    state_indices = np.flatnonzero(np.isfinite(distance)).astype(np.int64, copy=False)
+    c_layout = distance[state_indices].astype(np.float32, copy=True)
+    if rss_watch is not None:
+        rss_watch.set_counts(state_count=state_count, queue_size=heap_size)
+        rss_watch.check()
+    return CompactLayoutSolution(
+        state_indices=state_indices, c_layout=c_layout,
+        cell_xy_0=cells0, cell_xy_1=cells1,
+        state_count=state_count, reachable_layout_count=finite_count,
+        evaluated_edges=evaluated, primitive_count=n_primitive,
+        max_queue_size=max_queue_size, goal_count=len(goal_codes),
+    )

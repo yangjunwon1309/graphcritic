@@ -22,7 +22,11 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
-from graphcritic.bridges.insert import layered_reverse_dijkstra, used_bridge_mask_for_budget
+from graphcritic.bridges.insert import (
+    layered_reverse_dijkstra,
+    layered_reverse_dijkstra_with_potential,
+    used_bridge_mask_for_budget,
+)
 from graphcritic.bridges.object_state import cube_object_distance_components, object_distance
 from graphcritic.bridges.windows import puzzle_state_windows
 from graphcritic.config import TargetConfig
@@ -1011,6 +1015,128 @@ def build_cube_judged_graph(
         accepted_candidate_indices=accepted_idxs.astype(np.int64),
         retained_candidate_indices=retained_idxs.astype(np.int64),
         b_star=np.asarray(sweep["b_star"], dtype=np.int64),
+    )
+    return result
+
+
+def build_cube_graph_with_layout_potential(
+    dataset_path: str | Path,
+    reference_graph_dir: str | Path,
+    layout_potential_path: str | Path,
+    out_dir: str | Path,
+    *,
+    task: int,
+    gamma: float,
+    transplant_penalty: float = BRIDGE_LAMBDA_STEPS,
+) -> dict[str, Any]:
+    """Re-solve an unchanged v1.8b node graph with v1.9 layout potentials.
+
+    The reference node/temporal/bridge arrays are reused. Only node costs,
+    successors, graph provenance/hash, and the QC target artifact are new.
+    ``layout_potential_path`` is an NPZ with aligned ``state_ids`` and
+    ``cost_steps`` arrays; infinite layout costs are omitted by the solver.
+    """
+    if task not in range(1, 6) or not (0.0 < gamma < 1.0):
+        raise ValueError("task must be 1..5 and gamma must be in (0,1)")
+    ctx = load_cube_context(dataset_path)
+    graph_dir = Path(reference_graph_dir)
+    meta = json.loads((graph_dir / "graph.json").read_text(encoding="utf-8"))
+    with np.load(graph_dir / "graph.npz", allow_pickle=False) as archive:
+        old_arrays = {name: np.asarray(archive[name]).copy() for name in archive.files}
+    expected = meta.get("graph_hash")
+    actual = _graph_hash({key: value for key, value in meta.items() if key != "graph_hash"}, old_arrays)
+    if expected != actual:
+        raise ValueError("reference v1.8b graph hash mismatch")
+    if int(meta.get("task", -1)) != task or meta.get("dataset_hash") != ctx["dataset_hash"]:
+        raise ValueError("reference graph task/dataset does not match the v1.9 input")
+    if not np.array_equal(old_arrays["node_state_ids"], ctx["graph_node_state_ids"]):
+        raise ValueError("reference v1.8b node table differs from the dataset")
+    with np.load(layout_potential_path, allow_pickle=False) as archive:
+        state_ids = np.asarray(archive["state_ids"], dtype=np.int64)
+        values = np.asarray(archive["cost_steps"], dtype=np.float64)
+        if "potential_kind" in archive.files:
+            kinds_by_state = np.asarray(archive["potential_kind"], dtype=np.uint8)
+        else:
+            kinds_by_state = np.full(len(state_ids), 2, dtype=np.uint8)
+    if state_ids.shape != values.shape or state_ids.shape != kinds_by_state.shape:
+        raise ValueError("layout-potential state ids, costs, and kinds must align")
+    local = {int(state): i for i, state in enumerate(ctx["graph_node_state_ids"])}
+    phi = np.full(len(old_arrays["node_state_ids"]), np.inf, dtype=np.float64)
+    phi_kind = np.zeros(len(phi), dtype=np.uint8)
+    missing = [int(state) for state in state_ids if int(state) not in local]
+    if missing:
+        raise ValueError(f"layout potential contains {len(missing)} states absent from graph nodes")
+    for state, value, kind in zip(state_ids, values, kinds_by_state, strict=True):
+        idx = local[int(state)]
+        if np.isfinite(value) and value < phi[idx]:
+            phi[idx] = float(value)
+            phi_kind[idx] = int(kind)
+    n = len(phi)
+    goals = np.flatnonzero(old_arrays["node_is_goal"])
+    solution = layered_reverse_dijkstra_with_potential(
+        n, goals,
+        old_arrays["temporal_src"], old_arrays["temporal_dst"], old_arrays["temporal_weight_steps"],
+        old_arrays["bridge_src"], old_arrays["bridge_dst"], old_arrays["bridge_cost_steps"],
+        phi, phi_kind, b_max=int(meta["b_max"]),
+    )
+    bmax = int(meta["b_max"])
+    node_cost = solution.cost_steps[bmax]
+    state_cost = _lift_node_costs(ctx, task, node_cost)
+    graph_arrays = dict(old_arrays)
+    graph_arrays["cost_steps"] = node_cost.astype(np.float32)
+    successor_layer = solution.successor[bmax]
+    graph_arrays["successor"] = np.where(successor_layer >= 0, successor_layer % n, -1).astype(np.int32)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    graph_meta = {key: value for key, value in meta.items() if key != "graph_hash"}
+    graph_meta.update({
+        "schema_version": "cube-graph-v1.9",
+        "spec_version": "v1.9",
+        "layout_potential": True,
+        "layout_potential_source": str(Path(layout_potential_path).resolve()),
+        "layout_transplant_penalty_steps": float(transplant_penalty),
+        "layout_potential_seed_nodes": int(np.count_nonzero(np.isfinite(phi))),
+    })
+    graph_hash = _graph_hash(graph_meta, graph_arrays)
+    graph_meta["graph_hash"] = graph_hash
+    (out / "graph.json").write_text(json.dumps(graph_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    np.savez_compressed(out / "graph.npz", **graph_arrays)
+    dataset_id = str(meta["dataset_id"])
+    target = _target_set(ctx, task, state_cost, graph_hash, dataset_id, kind="discounted", h=5, gamma=gamma)
+    target_hash = save_targets(
+        target, out / "targets.npz",
+        target_provenance={"kind": "learned", "spec_version": "v1.9", "graph_hash": graph_hash},
+    )
+    route_kind = solution.terminal_kind[bmax]
+    finite_nodes = np.isfinite(node_cost)
+    route_counts = {
+        "data": int(np.count_nonzero(finite_nodes & (route_kind == 0))),
+        "bridge": int(np.count_nonzero(finite_nodes & (route_kind == 1))),
+        "transplanted_layout": int(np.count_nonzero(finite_nodes & (route_kind == 2))),
+    }
+    stats = target.y[target.loss_mask]
+    result = {
+        **graph_meta,
+        "target_kind": "discounted",
+        "target_gamma": float(gamma),
+        "target_hash": target_hash,
+        "target_valid_fraction": float(np.mean(target.valid)),
+        "target_loss_mask_fraction": float(np.mean(target.loss_mask)),
+        "target_capped_loss_mask_fraction": float(np.mean(target.source[target.loss_mask] == 2)) if np.any(target.loss_mask) else 0.0,
+        "target_mean": float(np.mean(stats)) if len(stats) else None,
+        "target_p50": float(np.quantile(stats, .5)) if len(stats) else None,
+        "target_p90": float(np.quantile(stats, .9)) if len(stats) else None,
+        "target_max": float(np.max(stats)) if len(stats) else None,
+        "graph_node_reachable_fraction": float(np.mean(finite_nodes)) if len(finite_nodes) else 0.0,
+        "graph_reachable_fraction": float(np.mean(np.isfinite(state_cost))) if len(state_cost) else 0.0,
+        "route_type_node_counts": route_counts,
+        "route_type_node_fractions": {key: value / max(1, int(np.count_nonzero(finite_nodes))) for key, value in route_counts.items()},
+    }
+    (out / "result.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    np.savez_compressed(
+        out / "sweep.npz", cost_by_budget=solution.cost_steps.astype(np.float32),
+        bridge_count_by_budget=solution.bridge_count.astype(np.int16),
+        route_kind_by_budget=solution.terminal_kind.astype(np.uint8),
     )
     return result
 

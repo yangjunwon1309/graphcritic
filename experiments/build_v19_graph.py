@@ -33,10 +33,15 @@ def main() -> int:
         release_source = np.asarray(p["release_boundary_raw_state_ids"], dtype=np.int64)
         release_post = np.asarray(p["release_raw_state_ids"], dtype=np.int64)
     with np.load(args.layout_graph, allow_pickle=False) as layout:
-        layouts = np.asarray(layout["layouts"], dtype=np.int32)
-        layout_costs = np.asarray(layout["cost_steps"], dtype=np.float64)
-    layout_cost = {tuple(map(tuple, row.tolist())): float(cost)
-                   for row, cost in zip(layouts, layout_costs, strict=True)}
+        states0 = np.asarray(layout["cube_states_0"], dtype=np.int32)
+        states1 = np.asarray(layout["cube_states_1"], dtype=np.int32)
+        cost_by_pair = np.asarray(layout["cost_by_pair"], dtype=np.float64)
+    state_maps = (
+        {tuple(map(int, row)): i for i, row in enumerate(states0)},
+        {tuple(map(int, row)): i for i, row in enumerate(states1)},
+    )
+    if cost_by_pair.shape != (len(states0), len(states1)):
+        raise ValueError("layout state vocabularies do not match the cost table")
     with np.load(args.reference_graph / "graph.npz", allow_pickle=False) as graph:
         graph_states = set(map(int, np.asarray(graph["node_state_ids"], dtype=np.int64)))
     selected: dict[int, float] = {}
@@ -52,7 +57,9 @@ def main() -> int:
             ctx["objects"][post_state], bool(ctx["states"][post_state, 18] > 0.5),
             ctx["states"][post_state, 12:15],
         )
-        value = layout_cost.get(layout_key, float("inf"))
+        i = state_maps[0].get(tuple(layout_key[0]))
+        j = state_maps[1].get(tuple(layout_key[1]))
+        value = float(cost_by_pair[i, j]) if i is not None and j is not None else float("inf")
         if not np.isfinite(value):
             event_layout_unreachable += 1
         else:

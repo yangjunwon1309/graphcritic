@@ -29,12 +29,12 @@ def main() -> int:
     primitives = load_cube_primitives(args.primitives)
     goals = layout_goal_set(ctx["goals"][args.task][:, :2], task=args.task)
     solution = reverse_layout_dijkstra(primitives, goals, transplant_penalty=args.transplant_penalty)
-    ordered = sorted(solution.costs.items())
-    layouts = np.asarray([layout for layout, _ in ordered], dtype=np.int32).reshape(-1, 2, 3)
-    costs = np.asarray([cost for _, cost in ordered], dtype=np.float64)
-    goal_flag = np.asarray([layout in solution.goals for layout, _ in ordered], dtype=bool)
     args.out.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(args.out / "layout_graph.npz", layouts=layouts, cost_steps=costs, is_goal=goal_flag)
+    np.savez_compressed(
+        args.out / "layout_graph.npz", cube_states_0=solution.states0,
+        cube_states_1=solution.states1, cost_by_pair=solution.cost_by_pair,
+        goal_layouts=np.asarray(sorted(solution.goals), dtype=np.int32).reshape(-1, 2, 3),
+    )
     metadata = {
         "spec_version": "v1.9",
         "task": args.task,
@@ -46,8 +46,9 @@ def main() -> int:
         "clearance_m": 0.06,
         "transplant_penalty_steps": args.transplant_penalty,
         "goal_layout_count": len(goals),
-        "generated_layout_node_count": len(solution.costs),
-        "goal_reachable_layout_count": int(np.count_nonzero(np.isfinite(costs))),
+        "candidate_layout_state_count": int(solution.cost_by_pair.size),
+        "generated_layout_node_count": solution.reachable_layout_count,
+        "goal_reachable_layout_count": solution.reachable_layout_count,
         "layout_edge_evaluations": solution.evaluated_edges,
         "max_layout_nodes": 2_000_000,
         "goal_definition": "grid center within 4cm minus half cell diagonal; task5 cube1 stacked_on_0",

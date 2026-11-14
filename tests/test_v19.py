@@ -21,7 +21,7 @@ def test_layout_transplant_reuses_primitive_outside_its_recorded_joint_context()
     goal = ((5, 0, 0), (10, 10, 0))
     start = ((0, 0, 0), (10, 10, 0))
     solution = reverse_layout_dijkstra([primitive], {goal})
-    assert solution.costs[start] == 13.5
+    assert solution.cost(start) == 13.5
     # A coupled observed graph only contains the context in which this move
     # was recorded (cube 1 at cell (10,0)); it cannot serve the new context.
     coupled_context_edges = {(((0, 0, 0), (10, 0, 0)), ((5, 0, 0), (10, 0, 0))): 13.5}

@@ -159,31 +159,70 @@ def _can_apply(layout: Layout, primitive: object, *, clearance_m: float = CLEARA
 
 @dataclass(frozen=True)
 class LayoutSolution:
-    costs: dict[Layout, float]
+    states0: np.ndarray
+    states1: np.ndarray
+    cost_by_pair: np.ndarray
     goals: set[Layout]
     evaluated_edges: int
     primitive_count: int
+    state_maps: tuple[dict[tuple[int, int, int], int], dict[tuple[int, int, int], int]]
+
+    @property
+    def reachable_layout_count(self) -> int:
+        return int(np.count_nonzero(np.isfinite(self.cost_by_pair)))
+
+    def cost(self, layout: Layout) -> float:
+        i = self.state_maps[0].get(tuple(layout[0]))
+        j = self.state_maps[1].get(tuple(layout[1]))
+        if i is None or j is None:
+            return math.inf
+        return float(self.cost_by_pair[i, j])
 
 
 def reverse_layout_dijkstra(
     primitives: Iterable[object], goals: set[Layout], *, transplant_penalty: float = 10.5,
     clearance_m: float = CLEARANCE_M, max_nodes: int = 2_000_000,
 ) -> LayoutSolution:
-    """Lazily enumerate incoming primitive-application edges from task goals."""
+    """Run exact reverse Dijkstra using compact product-state indexing.
+
+    Each cube's finite state vocabulary consists of primitive endpoint
+    (cell,support) pairs plus goal states. The Cartesian product is stored in
+    a dense float64 table, avoiding Python dictionaries for potentially
+    hundreds of thousands of reachable two-cube layouts.
+    """
     if not np.isfinite(transplant_penalty) or transplant_penalty < 0:
         raise ValueError("transplant_penalty must be finite and non-negative")
     records = tuple(primitives)
     incoming = _primitive_map(records)
-    costs: dict[Layout, float] = {}
-    heap: list[tuple[float, Layout]] = []
+    state_values: list[list[tuple[int, int, int]]] = [[], []]
+    for cube in (0, 1):
+        found = {tuple(goal[cube]) for goal in goals}
+        for primitive in records:
+            if int(_field(primitive, "cube")) != cube:
+                continue
+            found.add((*tuple(_field(primitive, "start_cell")), int(_field(primitive, "start_support"))))
+            found.add((*tuple(_field(primitive, "end_cell")), int(_field(primitive, "end_support"))))
+        state_values[cube] = sorted(found)
+    state_maps = [{value: i for i, value in enumerate(values)} for values in state_values]
+    n0, n1 = len(state_values[0]), len(state_values[1])
+    if not n0 or not n1:
+        raise ValueError("layout graph needs at least one candidate state for each cube")
+    n_pair = n0 * n1
+    costs = np.full(n_pair, math.inf, dtype=np.float64)
+    heap: list[tuple[float, int]] = []
     for goal in goals:
-        costs[goal] = 0.0
-        heapq.heappush(heap, (0.0, goal))
+        i, j = state_maps[0][goal[0]], state_maps[1][goal[1]]
+        code = i * n1 + j
+        costs[code] = 0.0
+        heapq.heappush(heap, (0.0, code))
+    finite_count = int(np.count_nonzero(np.isfinite(costs)))
     evaluated = 0
     while heap:
-        cost, current = heapq.heappop(heap)
-        if cost != costs.get(current):
+        cost, code = heapq.heappop(heap)
+        if cost != costs[code]:
             continue
+        i, j = divmod(code, n1)
+        current: Layout = (state_values[0][i], state_values[1][j])
         for cube in (0, 1):
             cell = current[cube][:2]
             support = current[cube][2]
@@ -191,20 +230,28 @@ def reverse_layout_dijkstra(
                 evaluated += 1
                 start_cell = tuple(_field(primitive, "start_cell"))
                 start_support = int(_field(primitive, "start_support"))
-                predecessor_list = list(current)
-                predecessor_list[cube] = (start_cell[0], start_cell[1], start_support)
-                predecessor: Layout = tuple(predecessor_list)  # type: ignore[assignment]
+                pred_state = (start_cell[0], start_cell[1], start_support)
+                predecessor: Layout = ((pred_state, current[1]) if cube == 0 else (current[0], pred_state))
                 allowed, destination = _can_apply(predecessor, primitive, clearance_m=clearance_m)
                 if not allowed or destination != current:
                     continue
                 edge_cost = float(_field(primitive, "length_frames")) + float(transplant_penalty)
                 proposed = cost + edge_cost
-                if proposed < costs.get(predecessor, math.inf):
-                    costs[predecessor] = proposed
-                    heapq.heappush(heap, (proposed, predecessor))
-                    if len(costs) > max_nodes:
+                pi, pj = state_maps[0][predecessor[0]], state_maps[1][predecessor[1]]
+                predecessor_code = pi * n1 + pj
+                if proposed < costs[predecessor_code]:
+                    if not np.isfinite(costs[predecessor_code]):
+                        finite_count += 1
+                    costs[predecessor_code] = proposed
+                    heapq.heappush(heap, (proposed, predecessor_code))
+                    if finite_count > max_nodes:
                         raise RuntimeError(f"layout graph exceeded max_nodes={max_nodes}")
-    return LayoutSolution(costs, set(goals), evaluated, len(records))
+    matrix = costs.reshape(n0, n1)
+    solution = LayoutSolution(
+        np.asarray(state_values[0], dtype=np.int32), np.asarray(state_values[1], dtype=np.int32),
+        matrix, set(goals), evaluated, len(records), (state_maps[0], state_maps[1]),
+    )
+    return solution
 
 
 def apply_primitive(layout: Layout, primitive: object, *, clearance_m: float = CLEARANCE_M) -> Layout | None:

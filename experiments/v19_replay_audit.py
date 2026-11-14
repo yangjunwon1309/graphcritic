@@ -72,33 +72,42 @@ def run_audit(dataset: Path, primitive_path: Path, out: Path, *, sample_count: i
     import ogbench  # noqa: F401 — registers cube-double environments
     import gymnasium
 
-    primitives = load_cube_primitives(primitive_path)
     rng = np.random.default_rng(seed)
-    sampled: list[CubePrimitive] = []
+    with np.load(primitive_path, allow_pickle=False) as archive:
+        primitive_cubes = np.asarray(archive["cube"], dtype=np.uint8)
+    selected_ids: list[int] = []
     for cube in (0, 1):
-        rows = [p for p in primitives if p.cube == cube]
+        rows = np.flatnonzero(primitive_cubes == cube)
         count = sample_count // 2
         if len(rows) < count:
             raise ValueError(f"G2″ requires {count} primitives for cube {cube}, found {len(rows)}")
         selected = rng.choice(len(rows), size=count, replace=False)
-        sampled.extend(rows[int(i)] for i in selected)
-    rng.shuffle(sampled)
+        selected_ids.extend(int(rows[int(i)]) for i in selected)
+    rng.shuffle(selected_ids)
+    sampled = load_cube_primitives(primitive_path, selected_ids)
     env = gymnasium.make("cube-double-singletask-task1-v0")
     same_rows: list[dict] = []
     transplanted_rows: list[dict] = []
     no_placement = 0
+    row_path = out.with_name(f"{out.stem}.rows.jsonl")
+    row_path.parent.mkdir(parents=True, exist_ok=True)
+    row_stream = row_path.open("w", encoding="utf-8")
     try:
         for sample_index, primitive in enumerate(sampled):
             if rss_watch is not None:
                 rss_watch.set_counts(state_count=sample_index, queue_size=0)
                 rss_watch.check()
             same = _replay(env, primitive, transplant_xy=None)
-            same_rows.append({"primitive_id": primitive.primitive_id, "cube": primitive.cube, **same})
+            same_row = {"primitive_id": primitive.primitive_id, "cube": primitive.cube, **same}
+            same_rows.append(same_row)
             location = _safe_transplant_xy(primitive, rng)
             if location is None:
                 no_placement += 1
-                transplanted_rows.append({"primitive_id": primitive.primitive_id, "cube": primitive.cube,
-                                          "success": False, "failure_type": "no_safe_location"})
+                transplanted_row = {"primitive_id": primitive.primitive_id, "cube": primitive.cube,
+                                    "success": False, "failure_type": "no_safe_location"}
+                transplanted_rows.append(transplanted_row)
+                row_stream.write(json.dumps({"same": same_row, "transplanted": transplanted_row}, sort_keys=True) + "\n")
+                row_stream.flush()
                 continue
             transplanted = _replay(env, primitive, transplant_xy=location)
             failure = None
@@ -106,12 +115,16 @@ def run_audit(dataset: Path, primitive_path: Path, out: Path, *, sample_count: i
                 failure = "moved_cube_missed_target"
             elif not transplanted["other_stayed_put"]:
                 failure = "other_cube_moved"
-            transplanted_rows.append({"primitive_id": primitive.primitive_id, "cube": primitive.cube,
-                                      "transplant_xy": location.tolist(), **transplanted,
-                                      "success": bool(transplanted["success"] and transplanted["other_stayed_put"]),
-                                      "failure_type": failure})
+            transplanted_row = {"primitive_id": primitive.primitive_id, "cube": primitive.cube,
+                                "transplant_xy": location.tolist(), **transplanted,
+                                "success": bool(transplanted["success"] and transplanted["other_stayed_put"]),
+                                "failure_type": failure}
+            transplanted_rows.append(transplanted_row)
+            row_stream.write(json.dumps({"same": same_row, "transplanted": transplanted_row}, sort_keys=True) + "\n")
+            row_stream.flush()
     finally:
         env.close()
+        row_stream.close()
     def summarize(rows: list[dict], cube: int | None = None) -> dict:
         selected = [row for row in rows if cube is None or row["cube"] == cube]
         success = sum(bool(row.get("success", False)) for row in selected)
@@ -131,6 +144,7 @@ def run_audit(dataset: Path, primitive_path: Path, out: Path, *, sample_count: i
         "transplanted_context": transplanted,
         "transplant_success_over_same_ratio": transplant_rate / same_rate if same_rate else None,
         "no_safe_transplant_location": no_placement,
+        "per_primitive_rows_jsonl": str(row_path.resolve()),
         "failure_types": {
             str(cube): {
                 kind: sum(row.get("failure_type") == kind for row in transplanted_rows if row["cube"] == cube)

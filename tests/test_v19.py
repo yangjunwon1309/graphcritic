@@ -119,6 +119,34 @@ def test_compact_layout_uses_encoded_states_and_indexed_heap_for_multi_primitive
     assert result.c_layout.dtype == np.float32
 
 
+def test_primitive_loader_selects_rows_after_single_archive_materialization(tmp_path):
+    from graphcritic.bridges.primitives import load_cube_primitives
+
+    path = tmp_path / "primitives.npz"
+    path_xy = np.arange(12, dtype=np.float32).reshape(6, 2)
+    actions = np.arange(30, dtype=np.float32).reshape(6, 5)
+    np.savez_compressed(
+        path,
+        primitive_id=np.asarray([0, 1], np.int32), episode_id=np.asarray([3, 4], np.int32),
+        raw_start=np.asarray([10, 20], np.int64), raw_end=np.asarray([12, 24], np.int64),
+        cube=np.asarray([0, 1], np.uint8), start_cell=np.asarray([[1, 2], [3, 4]], np.int32),
+        end_cell=np.asarray([[5, 6], [7, 8]], np.int32), start_support=np.asarray([0, 1], np.uint8),
+        end_support=np.asarray([0, 2], np.uint8), length_frames=np.asarray([2, 4], np.int32),
+        path_offsets=np.asarray([0, 2, 6], np.int64), path_xy=path_xy,
+        action_offsets=np.asarray([0, 2, 6], np.int64), actions=actions,
+        start_qpos=np.zeros((2, 28), np.float32), start_qvel=np.zeros((2, 26), np.float32),
+        start_objects=np.zeros((2, 2, 7), np.float32), end_objects=np.ones((2, 2, 7), np.float32),
+        end_target_xy=np.asarray([[.1, .2], [.3, .4]], np.float32),
+    )
+
+    [primitive] = load_cube_primitives(path, [1])
+
+    assert primitive.primitive_id == 1
+    assert primitive.cube == 1
+    np.testing.assert_array_equal(primitive.path_xy, path_xy[2:6])
+    np.testing.assert_array_equal(primitive.actions, actions[2:6])
+
+
 def test_compact_layout_precomputed_interference_and_stacked_support_are_respected():
     from graphcritic.bridges.layout_graph import STACKED_ON_0, reverse_layout_dijkstra_compact
 

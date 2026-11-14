@@ -253,22 +253,34 @@ def _raw_state_to_graph_state(terminals: np.ndarray) -> np.ndarray:
     return result
 
 
-def load_cube_primitives(path: str | Path) -> list[CubePrimitive]:
-    """Load the compact primitive artifact into records for graph generation."""
+def load_cube_primitives(
+    path: str | Path, primitive_indices: np.ndarray | list[int] | None = None
+) -> list[CubePrimitive]:
+    """Load selected records, decompressing each NPZ member exactly once."""
+    names = (
+        "primitive_id", "episode_id", "raw_start", "raw_end", "cube", "start_cell", "end_cell",
+        "start_support", "end_support", "length_frames", "path_offsets", "path_xy", "action_offsets",
+        "actions", "start_qpos", "start_qvel", "start_objects", "end_objects", "end_target_xy",
+    )
     with np.load(path, allow_pickle=False) as z:
-        n = len(z["primitive_id"])
-        rows = []
-        for i in range(n):
-            ps, pe = map(int, z["path_offsets"][i : i + 2])
-            aas, aae = map(int, z["action_offsets"][i : i + 2])
-            rows.append(CubePrimitive(
-                primitive_id=int(z["primitive_id"][i]), episode_id=int(z["episode_id"][i]),
-                raw_start=int(z["raw_start"][i]), raw_end=int(z["raw_end"][i]), cube=int(z["cube"][i]),
-                start_cell=tuple(map(int, z["start_cell"][i])), end_cell=tuple(map(int, z["end_cell"][i])),
-                start_support=int(z["start_support"][i]), end_support=int(z["end_support"][i]),
-                length_frames=int(z["length_frames"][i]), path_xy=np.asarray(z["path_xy"][ps:pe]),
-                actions=np.asarray(z["actions"][aas:aae]), start_qpos=np.asarray(z["start_qpos"][i]),
-                start_qvel=np.asarray(z["start_qvel"][i]), start_objects=np.asarray(z["start_objects"][i]),
-                end_objects=np.asarray(z["end_objects"][i]), end_target_xy=np.asarray(z["end_target_xy"][i]),
-            ))
+        arrays = {name: np.asarray(z[name]) for name in names}
+    n = len(arrays["primitive_id"])
+    indices = np.arange(n, dtype=np.int64) if primitive_indices is None else np.asarray(primitive_indices, dtype=np.int64)
+    if indices.ndim != 1 or np.any(indices < 0) or np.any(indices >= n):
+        raise ValueError("primitive_indices must be a one-dimensional array of valid primitive rows")
+    rows = []
+    for raw_i in indices:
+        i = int(raw_i)
+        ps, pe = map(int, arrays["path_offsets"][i : i + 2])
+        aas, aae = map(int, arrays["action_offsets"][i : i + 2])
+        rows.append(CubePrimitive(
+            primitive_id=int(arrays["primitive_id"][i]), episode_id=int(arrays["episode_id"][i]),
+            raw_start=int(arrays["raw_start"][i]), raw_end=int(arrays["raw_end"][i]), cube=int(arrays["cube"][i]),
+            start_cell=tuple(map(int, arrays["start_cell"][i])), end_cell=tuple(map(int, arrays["end_cell"][i])),
+            start_support=int(arrays["start_support"][i]), end_support=int(arrays["end_support"][i]),
+            length_frames=int(arrays["length_frames"][i]), path_xy=arrays["path_xy"][ps:pe],
+            actions=arrays["actions"][aas:aae], start_qpos=arrays["start_qpos"][i],
+            start_qvel=arrays["start_qvel"][i], start_objects=arrays["start_objects"][i],
+            end_objects=arrays["end_objects"][i], end_target_xy=arrays["end_target_xy"][i],
+        ))
     return rows

@@ -77,16 +77,25 @@ def diagnose_starts(dataset: Path, graph_root: Path, checkpoint: Path, out: Path
             obs = np.asarray(observation, dtype=np.float32)
             start_robot, start_objects = split_observation(obs[None, :])
             start_contact = bool(obs[18] > 0.5)
-            matches = np.asarray(cube_object_threshold_match(
-                node_objects,
+            position_delta = node_objects[:, :, :3] - start_objects[0, :, :3]
+            d_xy = np.max(np.linalg.norm(position_delta[:, :, :2], axis=-1), axis=1)
+            d_z = np.max(np.abs(position_delta[:, :, 2]), axis=1)
+            position_candidates = np.flatnonzero(
+                (d_xy <= 0.04) & (d_z <= 0.01) & (node_contact == start_contact)
+            )
+            if not len(position_candidates):
+                samples.append({"seed": seed, "status": "unmatched"})
+                continue
+            rotational_match = np.asarray(cube_object_threshold_match(
+                node_objects[position_candidates],
                 start_objects[0],
                 delta_xy=0.04,
                 delta_z=0.01,
                 delta_rot=np.deg2rad(15.0),
-                contact=node_contact,
+                contact=node_contact[position_candidates],
                 contact_prime=start_contact,
             ), dtype=bool)
-            matching = np.flatnonzero(matches)
+            matching = position_candidates[rotational_match]
             if not len(matching):
                 samples.append({"seed": seed, "status": "unmatched"})
                 continue

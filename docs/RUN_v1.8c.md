@@ -70,9 +70,10 @@ PYTHONPATH="$ROOT:$ROOT/third_party/qc" MUJOCO_GL=egl WANDB_MODE=offline \
 ## 3. Task 1 γ=0.999 target from the existing graph
 
 The command verifies the graph hash and node ordering, reconstructs the
-per-state costs from the saved `cost_steps`, and requires an exact match to the
-existing γ=0.99 target before writing the new target. It does not write or
-rebuild the graph.
+per-state costs from saved float32 `cost_steps`, and checks the existing γ=0.99
+target within `1e-5` absolute y tolerance (the original builder used the
+pre-serialization float64 costs). Validity, source labels, and loss mask must
+match exactly. It does not write or rebuild the graph.
 
 ```bash
 set -euo pipefail

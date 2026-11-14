@@ -272,11 +272,12 @@ def build_target_from_graph(dataset: Path, graph_dir: Path, out_dir: Path, gamma
     reconstructed_reference = _target_set(
         ctx, 1, state_cost, graph_hash, dataset_id, kind="discounted", h=5, gamma=0.99
     )
-    if not (np.array_equal(existing.y, reconstructed_reference.y)
+    reference_max_abs_difference = float(np.max(np.abs(existing.y - reconstructed_reference.y)))
+    if not (np.allclose(existing.y, reconstructed_reference.y, atol=1e-5, rtol=0)
             and np.array_equal(existing.valid, reconstructed_reference.valid)
             and np.array_equal(existing.source, reconstructed_reference.source)
             and np.array_equal(existing.loss_mask, reconstructed_reference.loss_mask)):
-        raise ValueError("reconstructed gamma=.99 target differs from the saved v18b target")
+        raise ValueError("reconstructed gamma=.99 target differs beyond stored graph float32 precision")
     target = _target_set(ctx, 1, state_cost, graph_hash, dataset_id, kind="discounted", h=5, gamma=gamma)
     out_dir.mkdir(parents=True, exist_ok=True)
     target_hash = save_targets(
@@ -297,7 +298,8 @@ def build_target_from_graph(dataset: Path, graph_dir: Path, out_dir: Path, gamma
         "graph_hash": graph_hash,
         "graph_hash_recomputed_matches": True,
         "dataset_id": dataset_id,
-        "reference_gamma_099_reconstructed_exactly": True,
+        "reference_gamma_099_reconstructed_within_float32_precision": True,
+        "reference_gamma_099_max_abs_y_difference": reference_max_abs_difference,
         "reference_gamma_099": {
             "gamma": float(existing.discount_gamma),
             "y_loss_mask_stats": {

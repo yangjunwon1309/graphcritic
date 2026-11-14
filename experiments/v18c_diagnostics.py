@@ -67,7 +67,9 @@ def diagnose_starts(dataset: Path, graph_root: Path, checkpoint: Path, out: Path
         node_contact = ctx["states"][node_ids, 18] > 0.5
         node_robot_windows = _robot_windows(ctx, mean, std)[node_ids]
         node_cost = graph_arrays["cost_steps"].astype(np.float64)
-        env_name = f"cube-double-play-singletask-task{task}-v0"
+        # The dataset alias contains ``play``; Gym's singletask environment ID
+        # omits the dataset type in the same way as QC's OGBench loader.
+        env_name = f"cube-double-singletask-task{task}-v0"
         env = gymnasium.make(env_name)
         samples = []
         for seed in range(n_episodes):

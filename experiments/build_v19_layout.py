@@ -56,6 +56,7 @@ def _task_cells_and_goals(dataset_path: Path, primitive_path: Path, task: int):
         all_start = np.asarray(p["start_cell"], dtype=np.int32)
         all_end = np.asarray(p["end_cell"], dtype=np.int32)
         all_cube = np.asarray(p["cube"], dtype=np.uint8)
+        full_path_points = int(np.asarray(p["path_offsets"], dtype=np.int64)[-1])
         release_post = np.asarray(p["release_raw_state_ids"], dtype=np.int64)
         release_before = np.asarray(p["release_boundary_raw_state_ids"], dtype=np.int64)
 
@@ -70,7 +71,7 @@ def _task_cells_and_goals(dataset_path: Path, primitive_path: Path, task: int):
     goal_rows = np.asarray(sorted(layout_goal_set(goals_xyz[:, :2], task=task)), dtype=np.int32).reshape(-1, 2, 3)
     extra0 = np.concatenate((release_cells[:, 0], reset_cells[:, 0], goals_xy[0:1]), axis=0)
     extra1 = np.concatenate((release_cells[:, 1], reset_cells[:, 1], goals_xy[1:2]), axis=0)
-    return primitive_count, all_cube, all_start, all_end, extra0, extra1, goal_rows, reset_cells
+    return primitive_count, full_path_points, all_cube, all_start, all_end, extra0, extra1, goal_rows, reset_cells
 
 
 def _load_selected_primitive_columns(path: Path, selected: np.ndarray):
@@ -125,7 +126,7 @@ def main() -> int:
     abort_path = args.out / "memory_abort.json"
     with RSSWatch(args.stage, args.memory_cap_bytes, abort_path) as watch:
         started = time.perf_counter()
-        n_all, all_cube, all_start, all_end, extra0, extra1, goals, reset_cells = _task_cells_and_goals(
+        n_all, full_path_points, all_cube, all_start, all_end, extra0, extra1, goals, reset_cells = _task_cells_and_goals(
             args.cube_double_dataset, args.primitives, args.task
         )
         n_selected = n_all if args.primitive_fraction == 1 else max(1, int(np.floor(n_all * args.primitive_fraction)))
@@ -157,6 +158,8 @@ def main() -> int:
             "dataset": str(args.cube_double_dataset.resolve()),
             "primitives": str(args.primitives.resolve()),
             "primitive_count_full": int(n_all), "primitive_count_used": int(n_selected),
+            "primitive_path_points_full": int(full_path_points),
+            "primitive_path_points_used": int(len(primitive[6])),
             "primitive_fraction": float(args.primitive_fraction), "sample_seed": int(args.seed),
             "grid_m": GRID_M, "clearance_m": 0.06,
             "transplant_penalty_steps": float(args.transplant_penalty),

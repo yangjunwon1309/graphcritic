@@ -22,11 +22,17 @@ def main() -> int:
         raise ValueError("premeasure state and primitive counts must be positive")
     baseline = int(sample["baseline_rss_bytes"])
     observed_peak = int(sample.get("search_max_rss_bytes", sample["max_rss_bytes"]))
-    sample_state_bytes = 28 * state_n  # distance+heap+heap_pos, plus sparse output upper bound
-    full_state_bytes = 28 * full_state_n
-    residual = max(0, observed_peak - baseline - sample_state_bytes)
-    primitive_ratio = full_primitive_n / primitive_n
-    estimated = int(baseline + full_state_bytes + residual * primitive_ratio)
+    sample_state_bytes = 32 * state_n  # costs/heap/positions, finite mask, sparse output, headroom
+    full_state_bytes = 32 * full_state_n
+    bit_width = (max(int(sample["n_cell_0"]), int(sample["n_cell_1"])) + 7) // 8
+    primitive_work_bytes = full_primitive_n * (24 + bit_width)
+    path_extra_bytes = max(0, int(sample["primitive_path_points_full"]) -
+                           int(sample["primitive_path_points_used"])) * 8
+    input_column_extra = max(0, full_primitive_n - primitive_n) * 14
+    csr_bytes = (2 * max(int(sample["n_cell_0"]), int(sample["n_cell_1"])) * 4 + 1) * 8
+    cell_tree_bytes = 128 * (int(sample["n_cell_0"]) + int(sample["n_cell_1"]))
+    estimated = int(baseline + full_state_bytes + primitive_work_bytes + path_extra_bytes +
+                    input_column_extra + csr_bytes + cell_tree_bytes)
     threshold = int(args.memory_cap_bytes * 0.70)
     result = {
         "stage": "S2-premeasure-extrapolation",
@@ -39,14 +45,17 @@ def main() -> int:
         "sample_baseline_rss_bytes": baseline,
         "sample_state_memory_model_bytes": sample_state_bytes,
         "full_state_memory_model_bytes": full_state_bytes,
-        "residual_sample_bytes_scaled_by_primitive_ratio": int(residual * primitive_ratio),
-        "primitive_ratio": primitive_ratio,
+        "full_primitive_work_bytes": primitive_work_bytes,
+        "additional_full_path_bytes": path_extra_bytes,
+        "additional_full_input_column_bytes": input_column_extra,
+        "csr_offsets_bytes": csr_bytes,
+        "cell_tree_bytes_estimate": cell_tree_bytes,
         "estimated_full_max_rss_bytes": estimated,
         "estimated_full_max_rss_gib": estimated / (1024 ** 3),
         "memory_cap_bytes": int(args.memory_cap_bytes),
         "stop_threshold_70pct_bytes": threshold,
         "gate_passed": bool(estimated <= threshold),
-        "formula": "prepared_baseline + 28*full_state_count + max(0, sample_search_peak-prepared_baseline-28*sample_state_count)*(full_primitives/sample_primitives)",
+        "formula": "prepared_baseline + 32*full_state_count + full_primitive_count*(24+ceil(max_cell_vocab/8)) + 8*(full_path_points-sample_path_points) + 14*(full_primitives-sample_primitives) + CSR + cell_tree_estimate",
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")

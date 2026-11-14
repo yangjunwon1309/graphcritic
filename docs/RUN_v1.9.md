@@ -66,8 +66,10 @@ The search uses only numeric cell vocabularies, an integer state ID for
 indexed heap, end-cell CSR, and precomputed packed non-interference masks.
 Edges are generated when a state is popped. The 10% sample uses primitive
 indices selected with seed 0; it still includes release, goal, and seed 0–49
-evaluation-start cells. First run the sample, then apply the recorded linear
-extrapolation. **Do not run the full graphs unless estimated peak RSS is at
+evaluation-start cells. Its extrapolation baseline is captured after fixed
+inputs and evaluation starts are prepared, so it scales graph-search memory
+with state count and primitive-dependent memory with primitive count. First
+run the sample, then apply the recorded linear extrapolation. **Do not run the full graphs unless estimated peak RSS is at
 most 70% of the hard cap.**
 
 ```bash
@@ -77,13 +79,13 @@ cd "$ROOT"
   "$PY" experiments/build_v19_layout.py --cube-double-dataset "$DATA" \
   --primitives "$V/primitives/primitives.npz" --task 1 --primitive-fraction 0.10 --seed 0 \
   --transplant-penalty 10.5 --memory-cap-bytes "$CAP_BYTES" --stage S2-premeasure-task1 \
-  --out "$V/premeasure/task1" 2>&1 | tee "$V/logs/S2-premeasure.time.log"
+  --out "$V/premeasure/task1_v2" 2>&1 | tee "$V/logs/S2-premeasure.time.log"
 /usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
-  "$PY" experiments/estimate_v19_layout_memory.py --premeasure "$V/premeasure/task1" \
-  --memory-cap-bytes "$CAP_BYTES" --out "$V/premeasure/task1/memory_estimate.json" \
+  "$PY" experiments/estimate_v19_layout_memory.py --premeasure "$V/premeasure/task1_v2" \
+  --memory-cap-bytes "$CAP_BYTES" --out "$V/premeasure/task1_v2/memory_estimate.json" \
   2>&1 | tee "$V/logs/S2-memory-estimate.time.log"
 GATE=$($PY -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["gate_passed"]).lower())' \
-  "$V/premeasure/task1/memory_estimate.json")
+  "$V/premeasure/task1_v2/memory_estimate.json")
 test "$GATE" = true
 ```
 

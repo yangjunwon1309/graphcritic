@@ -135,6 +135,7 @@ def main() -> int:
             selected = np.sort(np.random.default_rng(args.seed).choice(n_all, size=n_selected, replace=False))
         primitive = _load_selected_primitive_columns(args.primitives, selected)
         watch.check()
+        watch.mark_baseline()
         solution = reverse_layout_dijkstra_compact(
             primitive_cube=primitive[0], primitive_start_cell=primitive[1], primitive_end_cell=primitive[2],
             primitive_start_support=primitive[3], primitive_end_support=primitive[4],
@@ -150,6 +151,7 @@ def main() -> int:
         )
         full_count = _full_state_count(all_cube, all_start, all_end, extra0, extra1, goals)
         elapsed = time.perf_counter() - started
+        process_peak = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024)
         metadata = {
             "spec_version": "v1.9", "task": int(args.task),
             "dataset": str(args.cube_double_dataset.resolve()),
@@ -166,8 +168,10 @@ def main() -> int:
             "evaluated_edges": int(solution.evaluated_edges),
             "max_queue_size": int(solution.max_queue_size), "goal_count": int(solution.goal_count),
             "evaluation_reset_count": int(len(reset_cells)), "goal_layout_count": int(len(goals)),
-            "max_rss_bytes": int(max(watch.max_rss_bytes, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024)),
-            "max_rss_gib": float(max(watch.max_rss_bytes, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024) / (1024 ** 3)),
+            "max_rss_bytes": int(max(watch.max_rss_bytes, process_peak)),
+            "max_rss_gib": float(max(watch.max_rss_bytes, process_peak) / (1024 ** 3)),
+            "search_max_rss_bytes": int(watch.max_rss_bytes),
+            "search_max_rss_gib": float(watch.max_rss_bytes / (1024 ** 3)),
             "baseline_rss_bytes": int(watch.baseline_rss_bytes),
             "elapsed_seconds": float(elapsed),
             "output_arrays": ["state_indices", "C_layout"],

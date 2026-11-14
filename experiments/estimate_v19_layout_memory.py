@@ -21,7 +21,7 @@ def main() -> int:
     if min(state_n, primitive_n) <= 0:
         raise ValueError("premeasure state and primitive counts must be positive")
     baseline = int(sample["baseline_rss_bytes"])
-    observed_peak = int(sample["max_rss_bytes"])
+    observed_peak = int(sample.get("search_max_rss_bytes", sample["max_rss_bytes"]))
     sample_state_bytes = 28 * state_n  # distance+heap+heap_pos, plus sparse output upper bound
     full_state_bytes = 28 * full_state_n
     residual = max(0, observed_peak - baseline - sample_state_bytes)
@@ -35,6 +35,7 @@ def main() -> int:
         "sample_primitive_count": primitive_n,
         "full_primitive_count": full_primitive_n,
         "sample_max_rss_bytes": observed_peak,
+        "whole_process_max_rss_bytes": int(sample["max_rss_bytes"]),
         "sample_baseline_rss_bytes": baseline,
         "sample_state_memory_model_bytes": sample_state_bytes,
         "full_state_memory_model_bytes": full_state_bytes,
@@ -45,7 +46,7 @@ def main() -> int:
         "memory_cap_bytes": int(args.memory_cap_bytes),
         "stop_threshold_70pct_bytes": threshold,
         "gate_passed": bool(estimated <= threshold),
-        "formula": "baseline + 28*full_state_count + max(0, sample_peak-baseline-28*sample_state_count)*(full_primitives/sample_primitives)",
+        "formula": "prepared_baseline + 28*full_state_count + max(0, sample_search_peak-prepared_baseline-28*sample_state_count)*(full_primitives/sample_primitives)",
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")

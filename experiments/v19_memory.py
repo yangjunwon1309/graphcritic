@@ -44,6 +44,12 @@ class RSSWatch:
         if queue_size is not None:
             self._queue_size = int(queue_size)
 
+    def mark_baseline(self) -> None:
+        """Start a phase-specific RSS delta after fixed inputs are prepared."""
+        current = int(self.process.memory_info().rss)
+        self.baseline_rss_bytes = current
+        self.max_rss_bytes = current
+
     def __enter__(self) -> "RSSWatch":
         self.baseline_rss_bytes = int(self.process.memory_info().rss)
         self.max_rss_bytes = self.baseline_rss_bytes

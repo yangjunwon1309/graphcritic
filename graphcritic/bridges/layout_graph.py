@@ -9,7 +9,6 @@ that can reach a goal are materialized.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import heapq
 import math
 from typing import Iterable
 
@@ -209,18 +208,63 @@ def reverse_layout_dijkstra(
         raise ValueError("layout graph needs at least one candidate state for each cube")
     n_pair = n0 * n1
     costs = np.full(n_pair, math.inf, dtype=np.float64)
-    heap: list[tuple[float, int]] = []
+    heap: list[int] = []
+    heap_pos = np.full(n_pair, -1, dtype=np.int32)
+
+    def less(left: int, right: int) -> bool:
+        return costs[left] < costs[right] or (costs[left] == costs[right] and left < right)
+
+    def swap(i: int, j: int) -> None:
+        heap[i], heap[j] = heap[j], heap[i]
+        heap_pos[heap[i]] = i
+        heap_pos[heap[j]] = j
+
+    def push_or_decrease(code: int) -> None:
+        position = int(heap_pos[code])
+        if position < 0:
+            position = len(heap)
+            heap.append(code)
+            heap_pos[code] = position
+        while position > 0:
+            parent = (position - 1) // 2
+            if not less(heap[position], heap[parent]):
+                break
+            swap(position, parent)
+            position = parent
+
+    def pop_min() -> int:
+        result = heap[0]
+        last = heap.pop()
+        heap_pos[result] = -1
+        if heap:
+            heap[0] = last
+            heap_pos[last] = 0
+            position = 0
+            while True:
+                left = 2 * position + 1
+                right = left + 1
+                smallest = position
+                if left < len(heap) and less(heap[left], heap[smallest]):
+                    smallest = left
+                if right < len(heap) and less(heap[right], heap[smallest]):
+                    smallest = right
+                if smallest == position:
+                    break
+                swap(position, smallest)
+                position = smallest
+        return result
+
     for goal in goals:
         i, j = state_maps[0][goal[0]], state_maps[1][goal[1]]
         code = i * n1 + j
-        costs[code] = 0.0
-        heapq.heappush(heap, (0.0, code))
+        if costs[code] > 0.0:
+            costs[code] = 0.0
+            push_or_decrease(code)
     finite_count = int(np.count_nonzero(np.isfinite(costs)))
     evaluated = 0
     while heap:
-        cost, code = heapq.heappop(heap)
-        if cost != costs[code]:
-            continue
+        code = pop_min()
+        cost = float(costs[code])
         i, j = divmod(code, n1)
         current: Layout = (state_values[0][i], state_values[1][j])
         for cube in (0, 1):
@@ -243,7 +287,7 @@ def reverse_layout_dijkstra(
                     if not np.isfinite(costs[predecessor_code]):
                         finite_count += 1
                     costs[predecessor_code] = proposed
-                    heapq.heappush(heap, (proposed, predecessor_code))
+                    push_or_decrease(predecessor_code)
                     if finite_count > max_nodes:
                         raise RuntimeError(f"layout graph exceeded max_nodes={max_nodes}")
     matrix = costs.reshape(n0, n1)

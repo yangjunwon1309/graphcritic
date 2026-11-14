@@ -119,6 +119,12 @@ sequence from archived qpos/qvel both in the recorded context and with the
 other cube moved to a random safe table position. Stop if the script exits
 nonzero or `gate_passed` is false.
 
+The audit materializes each primitive NPZ member once, loads only the sampled
+primitive rows, and appends each same-context/transplanted-context result to
+`g2_replay_audit.rows.jsonl` as it completes. The summary JSON is written after
+all 200 pairs finish. Exit status 2 means the audit completed and the G2″ gate
+failed; in that case stop before S4.
+
 ```bash
 set -euo pipefail
 cd "$ROOT"

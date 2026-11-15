@@ -26,10 +26,6 @@ systemd-run --user --scope -p "MemoryMax=${CAP_BYTES}B" \
   2>&1 | tee "$V/logs/contract.time.log"
 ```
 
-The later S1, V1/V2 graph, D1/G1, and conditional QC commands will be added as
-their gates and artifacts are produced. Outputs are isolated under
-`outputs/robomimic/{can,square}_mh/v20d/`.
-
 The movement S1 stage uses the same wrapper, with `--stage v20d-${TASK}-s1`
 and the child command:
 
@@ -41,3 +37,29 @@ and the child command:
 Movement detection scans every five-transition window beginning at frame 3 or
 later. Potential candidates are separately restricted to 5-frame chunk
 boundaries whose full trailing window begins at frame 3 or later.
+
+For the graph/D1 and G1 stages, run each task and variant as its own process.
+The following pattern accepts `TASK=can|square`, `VARIANT=V1|V2`, and
+`STAGE=graph|g1`:
+
+```bash
+ROOT=/home/url/graphcritic
+PY=$ROOT/.pixi/envs/bench/bin/python
+TASK=can
+VARIANT=V2
+STAGE=graph
+V=$ROOT/outputs/robomimic/${TASK}_mh/v20d
+CAP_BYTES=$("$PY" experiments/v20_memory.py --record "$V/logs/memory_caps.jsonl" --print-cap)
+systemd-run --user --scope -p "MemoryMax=${CAP_BYTES}B" \
+  /usr/bin/time -v env XLA_PYTHON_CLIENT_PREALLOCATE=false \
+  "$PY" experiments/v19_run_with_watch.py --stage "v20d-${TASK}-${VARIANT}-${STAGE}" \
+  --memory-cap-bytes "$CAP_BYTES" --abort-json "$V/logs/memory_abort_${VARIANT}_${STAGE}_wrapper.json" -- \
+  "$PY" experiments/v20d_diagnostics.py "$STAGE" --task "$TASK" --variant "$VARIANT" \
+  --memory-cap-bytes "$CAP_BYTES" --abort-json "$V/logs/memory_abort_${VARIANT}_${STAGE}.json" \
+  > "$V/logs/${VARIANT}_${STAGE}.time.log" 2>&1
+```
+
+Run graph first, then G1 for each variant. QC training is allowed only for a
+task with a passing G1 gate and a finite evaluation-start cost from which the
+discount can be selected. The graph stage records a missing source-node set
+and omits target construction when that start-cost prerequisite is absent.

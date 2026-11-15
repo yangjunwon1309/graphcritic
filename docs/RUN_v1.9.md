@@ -422,3 +422,142 @@ for TASK in 1 2; do
       2>&1 | tee "$VC/logs/S4-qc-task${TASK}.time.log"
 done
 ```
+
+## 8. v1.9d — height-aware non-interference and two QC runs
+
+This continuation writes only under `v19d/`. It reuses the fixed r40k robot
+distance model, v1.8b node graphs, v1.9 primitive set, and v1.9b seed-1 replay
+sample. Every stage is a separate process under `MemoryMax`, an internal
+one-second RSS watchdog where supported, and `/usr/bin/time -v`. Run stages
+sequentially. Unlike v1.9c, G4 is report-only and does not gate the two QC runs.
+
+The height-aware low-frame predicate is
+`(moved_cube_bottom < other_cube_top + 2 cm) OR (effector_z < other_cube_top + 4 cm)`.
+Only the cube and gripper XY points from low frames populate the non-interference
+bitset. Full paths remain in use for destination and stacking checks.
+
+```bash
+set -euo pipefail
+ROOT=/home/url/graphcritic
+PY=$ROOT/.pixi/envs/bench/bin/python
+DATA=/home/url/.ogbench/data/cube-double-play-v0.npz
+V=$ROOT/outputs/cube-double-play/v19
+VD=$V/v19d
+VB=$V/v19b
+VC=$V/v19c
+V18=$ROOT/outputs/cube-double-play/v18/v18b
+STATE=$ROOT/outputs/cube-double-play/v18/dtheta_robot_window5_r40k/step_040000
+PRIM=$V/primitives/primitives.npz
+mkdir -p "$VD/logs"
+free -g | tee "$VD/free_before_v19d.txt"
+AVAILABLE_KB=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)
+CAP_BYTES=$("$PY" -c 'import sys; a=int(sys.argv[1])*1024; print(min(int(a*.40),12*1024**3))' "$AVAILABLE_KB")
+printf 'MemAvailable_kB=%s MemoryMax_bytes=%s\n' "$AVAILABLE_KB" "$CAP_BYTES" | tee "$VD/memory_cap.txt"
+```
+
+Recheck the existing fixed seed-1 same-context/1 mm records and run the new
+height-aware transplant context. The script emits context-level and per-cube
+summaries and one row per primitive.
+
+```bash
+set -euo pipefail
+/usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" env MUJOCO_GL=egl \
+  "$PY" experiments/v19d_g2_audit.py --cube-double-dataset "$DATA" \
+    --primitives "$PRIM" --historical-rows "$VB/g2_r6cm.rows.jsonl" \
+    --one-mm-rows "$VC/g2_one_mm_control.rows.jsonl" --seed 1 --count-per-cube 100 \
+    --memory-cap-bytes "$CAP_BYTES" --out "$VD/g2_height_aware.json" \
+    2>&1 | tee "$VD/logs/g2_height_aware.time.log"
+```
+
+Rebuild the two layout costs with the height-aware bitsets. Each task runs in a
+fresh process. Existing `layout_r6cm` and v1.9c artifacts remain unchanged.
+
+```bash
+set -euo pipefail
+for TASK in 1 2; do
+  /usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
+    "$PY" experiments/build_v19_layout.py --cube-double-dataset "$DATA" \
+      --primitives "$PRIM" --task "$TASK" --seed 0 --primitive-fraction 1 \
+      --transplant-penalty 10.5 --include-effector-path --height-aware-noninterference \
+      --clearance-m 0.06 --memory-cap-bytes "$CAP_BYTES" --stage "S2d-layout-task${TASK}" \
+      --out "$VD/layout/task${TASK}" 2>&1 | tee "$VD/logs/S2-layout-task${TASK}.time.log"
+done
+```
+
+Seed every contact-free stationary graph node with `C_layout + 10.5`, then
+solve the combined graph against each unchanged v1.8b node graph. The direct
+start diagnostics rewrite each graph's QC target using the specified gamma
+choice. G4 is informational in v1.9d.
+
+```bash
+set -euo pipefail
+for TASK in 1 2; do
+  /usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
+    "$PY" experiments/build_v19_graph.py --cube-double-dataset "$DATA" \
+      --primitives "$PRIM" --layout-graph "$VD/layout/task${TASK}" \
+      --reference-graph "$V18/graphs/task${TASK}" --task "$TASK" \
+      --gamma 0.99 --transplant-penalty 10.5 --potential-scope release+stationary \
+      --memory-cap-bytes "$CAP_BYTES" --out "$VD/graphs/task${TASK}" \
+      2>&1 | tee "$VD/logs/S3-graph-task${TASK}.time.log"
+done
+
+/usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
+  env PYTHONPATH="$ROOT:$ROOT/third_party/qc" MUJOCO_GL=egl \
+  "$PY" experiments/v19c_diagnostics.py --cube-double-dataset "$DATA" \
+    --graph-root "$VD/graphs" --layout-root "$VD/layout" \
+    --old-match-graph-root "$VB/graphs" --checkpoint "$STATE" --episodes 50 \
+    --memory-cap-bytes "$CAP_BYTES" --report-only --out "$VD/g4_direct_starts.json" \
+    2>&1 | tee "$VD/logs/S4-start-costs-targets.time.log"
+```
+
+The G4 diagnostic exits with status 2 when its informational gate is false.
+That status is expected to be recorded, and QC still proceeds. Recover the
+shortest task-1 start route from the saved layout costs and validate both graph
+hashes and targets before training.
+
+```bash
+set -euo pipefail
+/usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
+  "$PY" experiments/v19d_route_diagnostic.py --cube-double-dataset "$DATA" \
+    --primitives "$PRIM" --layout-graph "$VD/layout/task1" --task 1 --seed 0 \
+    --memory-cap-bytes "$CAP_BYTES" --out "$VD/task1_start_route.json" \
+    2>&1 | tee "$VD/logs/S4-task1-route.time.log"
+/usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
+  "$PY" experiments/validate_v19d_artifacts.py --graph-root "$VD/graphs" \
+    --memory-cap-bytes "$CAP_BYTES" --out "$VD/target_validation.json" \
+    2>&1 | tee "$VD/logs/S4-target-validation.time.log"
+```
+
+Run QC graph task 1 and task 2 sequentially, regardless of the G4 result. Each
+uses its task-specific gamma and target dataset ID. The recursive watcher polls
+all descendants every second; the inner `time` command records the training
+process's maximum RSS and elapsed time.
+
+```bash
+set -euo pipefail
+cd "$ROOT/third_party/qc"
+for TASK in 1 2; do
+  ENV="cube-double-play-singletask-task${TASK}-v0"
+  TARGET="$VD/graphs/task${TASK}"
+  DATASET_ID=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["config"]["dataset_id"])' "$TARGET/targets.json")
+  GAMMA=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["tasks"][sys.argv[2]]["gamma_rule"]["selected"])' "$VD/g4_direct_starts.json" "$TASK")
+  /usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
+    env MUJOCO_GL=egl WANDB_MODE=offline JAX_PLATFORMS=cuda \
+      XLA_PYTHON_CLIENT_PREALLOCATE=false PYTHONPATH="$ROOT:$ROOT/third_party/qc" \
+    "$PY" "$ROOT/experiments/v19_run_with_watch.py" --stage "S5-QC-graph-task${TASK}" \
+      --memory-cap-bytes "$CAP_BYTES" --abort-json "$VD/runs/QC_graph/task${TASK}/seed0/memory_abort.json" -- \
+      /usr/bin/time -v "$PY" main.py --run_group="v19d-cube-t${TASK}-qc-graph-s0" \
+      --agent.actor_type=best-of-n --agent.actor_num_samples=32 \
+      --agent.action_chunking=True --agent.critic_mode=graph \
+      --agent.graph_target_kind=discounted --agent.graph_target_unit=steps \
+      --agent.graph_target_gamma="$GAMMA" --agent.discount="$GAMMA" \
+      --agent.alpha=100 --agent.batch_size=256 --agent.lr=0.0003 \
+      --agent.num_qs=2 --agent.layer_norm=True --agent.q_agg=mean \
+      --env_name="$ENV" --ogbench_dataset_path="$DATA" --sparse=False \
+      --discount="$GAMMA" --horizon_length=5 --offline_steps=300000 --online_steps=0 \
+      --eval_interval=25000 --eval_episodes=50 --save_interval=25000 --seed=0 \
+      --graph_targets="$TARGET/targets.npz" --graph_dataset_id="$DATASET_ID" \
+      --save_dir="$VD/runs/QC_graph/task${TASK}/seed0" \
+      2>&1 | tee "$VD/logs/S5-qc-task${TASK}.time.log"
+done
+```

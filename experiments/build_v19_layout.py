@@ -79,7 +79,8 @@ def _task_cells_and_goals(dataset_path: Path, primitive_path: Path, task: int):
             all_end, all_end_support, extra0, extra1, goal_rows, reset_cells)
 
 
-def _load_selected_primitive_columns(path: Path, selected: np.ndarray, dataset_path: Path | None = None):
+def _load_selected_primitive_columns(path: Path, selected: np.ndarray, dataset_path: Path | None = None,
+                                    *, height_aware_noninterference: bool = False):
     with np.load(path, allow_pickle=False) as p:
         cube_all = np.asarray(p["cube"], dtype=np.uint8)
         start_all = np.asarray(p["start_cell"], dtype=np.int32)
@@ -103,24 +104,53 @@ def _load_selected_primitive_columns(path: Path, selected: np.ndarray, dataset_p
             selected_paths[cursor:cursor + count] = all_path_xy[first:last]
             cursor += count
         selected_effector = None
+        selected_low_paths = None
+        selected_low_offsets = None
+        selected_low_effector = None
         if dataset_path is not None:
             with np.load(dataset_path, allow_pickle=False) as dataset:
                 observations = np.asarray(dataset["observations"], dtype=np.float32)
             selected_effector = np.empty_like(selected_paths)
+            low_path_parts = []
+            low_ee_parts = []
+            low_counts = np.zeros(len(selected), dtype=np.int64)
             cursor = 0
-            for primitive_id in selected:
+            for out_i, primitive_id in enumerate(selected):
                 first = int(raw_start_all[primitive_id])
                 last = int(raw_end_all[primitive_id]) + 1
                 count = last - first
-                selected_effector[cursor:cursor + count] = (
-                    observations[first:last, 12:14] / 10.0
-                    + np.asarray([0.425, 0.0], dtype=np.float32)
-                )
+                segment = observations[first:last]
+                ee_xy = segment[:, 12:14] / 10.0 + np.asarray([0.425, 0.0], dtype=np.float32)
+                selected_effector[cursor:cursor + count] = ee_xy
+                if height_aware_noninterference:
+                    cube = int(cube_all[primitive_id])
+                    moved_idx = (19, 20, 21) if cube == 0 else (28, 29, 30)
+                    other_idx = (28, 29, 30) if cube == 0 else (19, 20, 21)
+                    moved_z = segment[:, moved_idx[2]] / 10.0
+                    other_z = segment[:, other_idx[2]] / 10.0
+                    ee_z = segment[:, 14] / 10.0
+                    # Cube centers are 2 cm above their bottoms; each cube is 4 cm high.
+                    other_top_z = other_z + np.float32(0.02)
+                    cube_low = (moved_z - np.float32(0.02)) < (other_top_z + np.float32(0.02))
+                    ee_low = ee_z < (other_top_z + np.float32(0.04))
+                    low = cube_low | ee_low
+                    low_counts[out_i] = int(np.count_nonzero(low))
+                    low_path_parts.append(selected_paths[cursor:cursor + count][low].copy())
+                    low_ee_parts.append(ee_xy[low].copy())
                 cursor += count
+            if height_aware_noninterference:
+                selected_low_offsets = np.zeros(len(selected) + 1, dtype=np.int64)
+                selected_low_offsets[1:] = np.cumsum(low_counts)
+                selected_low_paths = (np.concatenate(low_path_parts, axis=0) if low_path_parts
+                                      else np.empty((0, 2), dtype=np.float32))
+                selected_low_effector = (np.concatenate(low_ee_parts, axis=0) if low_ee_parts
+                                         else np.empty((0, 2), dtype=np.float32))
+            del observations
         return (
             cube_all[selected].copy(), start_all[selected].copy(), end_all[selected].copy(),
             ss_all[selected].copy(), es_all[selected].copy(), length_all[selected].copy(),
             selected_paths, offsets, selected_effector,
+            selected_low_paths, selected_low_offsets, selected_low_effector,
         )
 
 
@@ -142,6 +172,8 @@ def main() -> int:
     parser.add_argument("--transplant-penalty", type=float, default=10.5)
     parser.add_argument("--include-effector-path", action="store_true",
                         help="include the recorded EE XY trajectory in non-interference checks")
+    parser.add_argument("--height-aware-noninterference", action="store_true",
+                        help="block only low-height cube/effector XY path frames")
     parser.add_argument("--clearance-m", type=float, default=0.06)
     parser.add_argument("--primitive-fraction", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
@@ -151,6 +183,8 @@ def main() -> int:
     args = parser.parse_args()
     if not 0 < args.primitive_fraction <= 1:
         parser.error("--primitive-fraction must be in (0,1]")
+    if args.height_aware_noninterference and not args.include_effector_path:
+        parser.error("--height-aware-noninterference requires --include-effector-path")
     args.out.mkdir(parents=True, exist_ok=True)
     abort_path = args.out / "memory_abort.json"
     with RSSWatch(args.stage, args.memory_cap_bytes, abort_path) as watch:
@@ -166,6 +200,7 @@ def main() -> int:
         primitive = _load_selected_primitive_columns(
             args.primitives, selected,
             args.cube_double_dataset if args.include_effector_path else None,
+            height_aware_noninterference=args.height_aware_noninterference,
         )
         watch.check()
         watch.mark_baseline()
@@ -174,6 +209,8 @@ def main() -> int:
             primitive_start_support=primitive[3], primitive_end_support=primitive[4],
             primitive_length_frames=primitive[5], path_xy=primitive[6], path_offsets=primitive[7],
             effector_path_xy=primitive[8],
+            low_path_xy=primitive[9], low_path_offsets=primitive[10],
+            low_effector_path_xy=primitive[11],
             extra_cells_0=extra0, extra_cells_1=extra1, goal_layouts=goals,
             transplant_penalty=args.transplant_penalty, clearance_m=args.clearance_m, rss_watch=watch,
         )
@@ -198,6 +235,29 @@ def main() -> int:
             "primitive_fraction": float(args.primitive_fraction), "sample_seed": int(args.seed),
             "grid_m": GRID_M, "clearance_m": float(args.clearance_m),
             "noninterference_path": "cube_union_effector_xy" if args.include_effector_path else "cube_only",
+            "height_aware_noninterference": bool(args.height_aware_noninterference),
+            "low_frame_rule": (
+                "(moved_cube_bottom < other_cube_top + 0.02m) or "
+                "(effector_z < other_cube_top + 0.04m); 4cm cube height"
+                if args.height_aware_noninterference else None
+            ),
+            "low_path_points_used": int(len(primitive[9])) if primitive[9] is not None else 0,
+            "blocked_cells_per_primitive_full_path_p50": (
+                float(np.quantile(solution.full_path_forbidden_cell_counts, .5))
+                if solution.full_path_forbidden_cell_counts is not None else None
+            ),
+            "blocked_cells_per_primitive_full_path_p90": (
+                float(np.quantile(solution.full_path_forbidden_cell_counts, .9))
+                if solution.full_path_forbidden_cell_counts is not None else None
+            ),
+            "blocked_cells_per_primitive_height_aware_p50": (
+                float(np.quantile(solution.forbidden_cell_counts, .5))
+                if solution.forbidden_cell_counts is not None else None
+            ),
+            "blocked_cells_per_primitive_height_aware_p90": (
+                float(np.quantile(solution.forbidden_cell_counts, .9))
+                if solution.forbidden_cell_counts is not None else None
+            ),
             "transplant_penalty_steps": float(args.transplant_penalty),
             "state_encoding": "(((cell0*4+support0)*n_cell1+cell1)*4+support1)",
             "cell_xy_0": solution.cell_xy_0.tolist(), "cell_xy_1": solution.cell_xy_1.tolist(),

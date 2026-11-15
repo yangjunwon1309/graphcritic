@@ -318,6 +318,8 @@ class CompactLayoutSolution:
     primitive_count: int
     max_queue_size: int
     goal_count: int
+    forbidden_cell_counts: np.ndarray | None = None
+    full_path_forbidden_cell_counts: np.ndarray | None = None
 
 
 def _unique_cells(cells: np.ndarray) -> np.ndarray:
@@ -358,6 +360,9 @@ def reverse_layout_dijkstra_compact(
     extra_cells_1: np.ndarray,
     goal_layouts: np.ndarray,
     effector_path_xy: np.ndarray | None = None,
+    low_path_xy: np.ndarray | None = None,
+    low_path_offsets: np.ndarray | None = None,
+    low_effector_path_xy: np.ndarray | None = None,
     transplant_penalty: float = 10.5,
     clearance_m: float = CLEARANCE_M,
     rss_watch=None,
@@ -379,6 +384,10 @@ def reverse_layout_dijkstra_compact(
     paths = np.asarray(path_xy, dtype=np.float32).reshape(-1, 2)
     offsets = np.asarray(path_offsets, dtype=np.int64)
     effector_paths = None if effector_path_xy is None else np.asarray(effector_path_xy, dtype=np.float32).reshape(-1, 2)
+    low_paths = None if low_path_xy is None else np.asarray(low_path_xy, dtype=np.float32).reshape(-1, 2)
+    low_effector_paths = (None if low_effector_path_xy is None else
+                          np.asarray(low_effector_path_xy, dtype=np.float32).reshape(-1, 2))
+    low_offsets = None if low_path_offsets is None else np.asarray(low_path_offsets, dtype=np.int64)
     goals = np.asarray(goal_layouts, dtype=np.int32).reshape(-1, 2, 3)
     n_primitive = len(cube)
     if not (len(start_xy) == len(end_xy) == len(start_support) == len(end_support) == len(length) == n_primitive):
@@ -387,6 +396,15 @@ def reverse_layout_dijkstra_compact(
         raise ValueError("primitive path offsets do not align with path_xy")
     if effector_paths is not None and len(effector_paths) != len(paths):
         raise ValueError("effector_path_xy must be frame-aligned with path_xy")
+    if (low_paths is None) != (low_offsets is None):
+        raise ValueError("low_path_xy and low_path_offsets must be supplied together")
+    if low_paths is not None:
+        if low_offsets.shape != (n_primitive + 1,) or low_offsets[0] != 0 or low_offsets[-1] != len(low_paths):
+            raise ValueError("low path offsets do not align with low_path_xy")
+        if low_effector_paths is not None and len(low_effector_paths) != len(low_paths):
+            raise ValueError("low_effector_path_xy must align with low_path_xy")
+    elif low_effector_paths is not None:
+        raise ValueError("low_effector_path_xy requires low_path_xy and low_path_offsets")
     if n_primitive == 0 or np.any(cube > 1) or np.any(start_support > 3) or np.any(end_support > 3):
         raise ValueError("compact layout search requires valid non-empty primitive columns")
     if not np.isfinite(transplant_penalty) or transplant_penalty < 0 or not np.isfinite(clearance_m) or clearance_m <= 0:
@@ -436,6 +454,8 @@ def reverse_layout_dijkstra_compact(
     other_trees = (cKDTree(centers1), cKDTree(centers0))
     bit_width = (max(n0, n1) + 7) // 8
     forbidden_bits = np.zeros((n_primitive, bit_width), dtype=np.uint8)
+    forbidden_cell_counts = np.zeros(n_primitive, dtype=np.int32)
+    full_path_forbidden_cell_counts = np.zeros(n_primitive, dtype=np.int32)
     stack_eligible = np.zeros(n_primitive, dtype=bool)
     end_cell_other = np.full(n_primitive, -1, dtype=np.int32)
     for primitive_id in range(n_primitive):
@@ -445,21 +465,38 @@ def reverse_layout_dijkstra_compact(
         first, last = int(offsets[primitive_id]), int(offsets[primitive_id + 1])
         primitive_path = paths[first:last]
         effector_path = None if effector_paths is None else effector_paths[first:last]
+        if low_paths is None:
+            blocking_path = primitive_path
+            blocking_effector_path = effector_path
+        else:
+            low_first, low_last = int(low_offsets[primitive_id]), int(low_offsets[primitive_id + 1])
+            blocking_path = low_paths[low_first:low_last]
+            blocking_effector_path = (None if low_effector_paths is None else
+                                      low_effector_paths[low_first:low_last])
         if not len(primitive_path):
             raise ValueError(f"primitive {primitive_id} has an empty path")
-        forbidden = np.zeros(len(other_vocab), dtype=bool)
-        close_cells = other_trees[k].query_ball_point(primitive_path.astype(np.float64), r=clearance_m)
-        for cell_ids in close_cells:
-            if len(cell_ids):
-                forbidden[np.asarray(cell_ids, dtype=np.int32)] = True
-        if effector_path is not None:
-            effector_close_cells = other_trees[k].query_ball_point(effector_path.astype(np.float64), r=clearance_m)
-            for cell_ids in effector_close_cells:
-                if len(cell_ids):
-                    forbidden[np.asarray(cell_ids, dtype=np.int32)] = True
+        def path_forbidden(cube_path, ee_path):
+            result = np.zeros(len(other_vocab), dtype=bool)
+            if len(cube_path):
+                close_cells = other_trees[k].query_ball_point(cube_path.astype(np.float64), r=clearance_m)
+                for cell_ids in close_cells:
+                    if len(cell_ids):
+                        result[np.asarray(cell_ids, dtype=np.int32)] = True
+            if ee_path is not None and len(ee_path):
+                effector_close_cells = other_trees[k].query_ball_point(ee_path.astype(np.float64), r=clearance_m)
+                for cell_ids in effector_close_cells:
+                    if len(cell_ids):
+                        result[np.asarray(cell_ids, dtype=np.int32)] = True
+            return result
+
+        full_forbidden = path_forbidden(primitive_path, effector_path)
+        forbidden = path_forbidden(blocking_path, blocking_effector_path)
         destination = end_xy[primitive_id].astype(np.float64) * GRID_M
         destination_gap = np.linalg.norm(other_centers - destination[None, :], axis=1)
         forbidden |= destination_gap < clearance_m
+        full_forbidden |= destination_gap < clearance_m
+        forbidden_cell_counts[primitive_id] = np.count_nonzero(forbidden)
+        full_path_forbidden_cell_counts[primitive_id] = np.count_nonzero(full_forbidden)
         packed = np.packbits(forbidden, bitorder="little")
         forbidden_bits[primitive_id, :len(packed)] = packed
         end_kind = int(end_support[primitive_id])
@@ -611,4 +648,6 @@ def reverse_layout_dijkstra_compact(
         state_count=state_count, reachable_layout_count=finite_count,
         evaluated_edges=evaluated, primitive_count=n_primitive,
         max_queue_size=max_queue_size, goal_count=len(goal_codes),
+        forbidden_cell_counts=forbidden_cell_counts,
+        full_path_forbidden_cell_counts=full_path_forbidden_cell_counts,
     )

@@ -231,6 +231,8 @@ def main() -> int:
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--episodes", type=int, default=50)
     parser.add_argument("--memory-cap-bytes", type=int, required=True)
+    parser.add_argument("--report-only", action="store_true",
+                        help="write failed G4 gates but exit successfully for report-only workflows")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -247,7 +249,7 @@ def main() -> int:
         "gamma": value["gamma_rule"]["selected"],
     } for key, value in result["tasks"].items()}, "G4_gates": result["G4_gates"],
         "G4_passed": result["G4_passed"]}, sort_keys=True))
-    return 0 if result["G4_passed"] else 2
+    return 0 if result["G4_passed"] or args.report_only else 2
 
 
 if __name__ == "__main__":

@@ -210,3 +210,78 @@ for TASK in 1 2; do
     2>&1 | tee "$V/logs/S5-qc-task${TASK}.time.log"
 done
 ```
+
+## 6. v1.9b — expanded transplant path audit and layout rebuild
+
+This continuation includes the complete recorded gripper XY approach in the
+non-interference path. The old v1.9 outputs remain untouched. Each command is
+a separate capped process. The three G2″ audits use seed 1 and 100 primitives
+per cube; select the smallest radius whose transplanted/same-context success
+ratio is at least 0.9. If all three fail, use 6 cm and report the G2″ failure
+without treating it as a stop gate. G4 remains a hard gate.
+
+```bash
+set -euo pipefail
+ROOT=/home/url/graphcritic
+PY=$ROOT/.pixi/envs/bench/bin/python
+DATA=/home/url/.ogbench/data/cube-double-play-v0.npz
+V=$ROOT/outputs/cube-double-play/v19
+VB=$V/v19b
+PRIM=$V/primitives/primitives.npz
+ROWS=$V/g2_replay_audit.rows.jsonl
+mkdir -p "$VB/logs"
+free -g | tee "$VB/free_before_resume.txt"
+AVAILABLE_KB=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)
+CAP_BYTES=$($PY -c 'import sys; a=int(sys.argv[1])*1024; print(min(int(a*.40),12*1024**3))' "$AVAILABLE_KB")
+printf 'MemAvailable_kB=%s MemoryMax_bytes=%s\n' "$AVAILABLE_KB" "$CAP_BYTES" | tee "$VB/memory_cap.txt"
+```
+
+Historical failure analysis and three independent radius audits:
+
+```bash
+set -euo pipefail
+/usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" env MUJOCO_GL=egl "$PY" "$ROOT/experiments/v19_g2_revision.py" analyze \
+  --cube-double-dataset "$DATA" --primitives "$PRIM" --rows "$ROWS" \
+  --memory-cap-bytes "$CAP_BYTES" --out "$VB/g2_failure_analysis.json" \
+  2>&1 | tee "$VB/logs/g2_failure_analysis.time.log"
+/usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" env MUJOCO_GL=egl "$PY" "$ROOT/experiments/v19_g2_revision.py" audit \
+  --cube-double-dataset "$DATA" --primitives "$PRIM" --radius-cm 6 --seed 1 --count-per-cube 100 \
+  --memory-cap-bytes "$CAP_BYTES" --out "$VB/g2_r6cm.json" 2>&1 | tee "$VB/logs/g2_r6cm.time.log"
+/usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" env MUJOCO_GL=egl "$PY" "$ROOT/experiments/v19_g2_revision.py" audit \
+  --cube-double-dataset "$DATA" --primitives "$PRIM" --radius-cm 8 --seed 1 --count-per-cube 100 \
+  --memory-cap-bytes "$CAP_BYTES" --out "$VB/g2_r8cm.json" 2>&1 | tee "$VB/logs/g2_r8cm.time.log"
+/usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" env MUJOCO_GL=egl "$PY" "$ROOT/experiments/v19_g2_revision.py" audit \
+  --cube-double-dataset "$DATA" --primitives "$PRIM" --radius-cm 10 --seed 1 --count-per-cube 100 \
+  --memory-cap-bytes "$CAP_BYTES" --out "$VB/g2_r10cm.json" 2>&1 | tee "$VB/logs/g2_r10cm.time.log"
+```
+
+If all three radii fail, set `R=6` and continue with G2″ marked report-only.
+Re-run the 10% task-1 premeasure with the expanded path; do not run full S2
+unless the extrapolation is at most 70% of `CAP_BYTES`.
+
+```bash
+set -euo pipefail
+R=6
+/usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" "$PY" "$ROOT/experiments/build_v19_layout.py" \
+  --cube-double-dataset "$DATA" --primitives "$PRIM" --task 1 --primitive-fraction 0.10 --seed 0 \
+  --transplant-penalty 10.5 --include-effector-path --clearance-m 0.06 \
+  --memory-cap-bytes "$CAP_BYTES" --stage S2b-premeasure-task1 \
+  --out "$VB/premeasure_r${R}cm/task1" 2>&1 | tee "$VB/logs/S2b-premeasure.time.log"
+/usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" "$PY" "$ROOT/experiments/estimate_v19_layout_memory.py" \
+  --premeasure "$VB/premeasure_r${R}cm/task1" --memory-cap-bytes "$CAP_BYTES" \
+  --out "$VB/premeasure_r${R}cm/task1/memory_estimate.json" 2>&1 | tee "$VB/logs/S2b-estimate.time.log"
+test "$("$PY" -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["gate_passed"]).lower())' "$VB/premeasure_r${R}cm/task1/memory_estimate.json")" = true
+for TASK in 1 2; do
+  /usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" "$PY" "$ROOT/experiments/build_v19_layout.py" \
+    --cube-double-dataset "$DATA" --primitives "$PRIM" --task "$TASK" --seed 0 --primitive-fraction 1 \
+    --transplant-penalty 10.5 --include-effector-path --clearance-m 0.06 \
+    --memory-cap-bytes "$CAP_BYTES" --stage "S2b-full-task${TASK}" \
+    --out "$VB/layout_r${R}cm/task${TASK}" 2>&1 | tee "$VB/logs/S2b-task${TASK}.time.log"
+done
+```
+
+Use `v19b/layout_r6cm` as the S4 layout root. S4 combines it with the
+unchanged v1.8b task-1/2 graphs; run the existing G4 diagnostics unchanged.
+S5 QC graph runs are permitted only when G4 passes. Keep one process at a time,
+retain the 5-second RSS watchdog and `/usr/bin/time -v` records, and set
+`XLA_PYTHON_CLIENT_PREALLOCATE=false` for QC.

@@ -237,7 +237,6 @@ def evaluate(args: argparse.Namespace) -> dict:
         all_cubes = np.stack((flat_obs[:, [19, 20, 21]], flat_obs[:, [28, 29, 30]]), axis=1) / 10.0
         all_cubes += np.asarray([0.425, 0.0, 0.0], dtype=np.float32)
         all_effector = flat_obs[:, 12:15] / 10.0 + np.asarray([0.425, 0.0, 0.0], dtype=np.float32)
-        args.out.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
             args.out.parent / "rollouts.npz",
             observations=flat_obs,

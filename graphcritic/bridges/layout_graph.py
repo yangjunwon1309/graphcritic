@@ -515,7 +515,7 @@ def reverse_layout_dijkstra_compact(
                 )
                 stack_eligible[primitive_id] = bool(suffix_ok and path_distance[-1] <= 0.02 + 1e-12)
                 end_cell_other[primitive_id] = _cell_ids(other_vocab, end_xy[primitive_id:primitive_id + 1])[0]
-    del close_cells, forbidden, packed
+    del forbidden, packed, full_forbidden
 
     # Encode goal states; each goal row is ((x0,y0,s0),(x1,y1,s1)).
     goal0 = _cell_ids(cells0, goals[:, 0, :2])

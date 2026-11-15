@@ -176,16 +176,29 @@ def pose_error_against_simulator(data: RobomimicMH, *, samples_per_demo: int = 4
     quat_errors: list[float] = []
     try:
         with h5py.File(data.path, "r") as source:
+            selected_by_demo: dict[int, list[int]] = {}
             for demo_id, index in sample_rows:
+                selected_by_demo.setdefault(demo_id, []).append(index)
+            for demo_id, indices in selected_by_demo.items():
                 group = source[f"data/{data.demo_names[demo_id]}"]
-                state = np.asarray(group["states"][index])
-                obs = env.reset_to({"states": state})
-                observed_pose = np.asarray(group[f"obs/object"][index], dtype=np.float64)[:7]
-                simulated_pose = np.asarray(obs["object"], dtype=np.float64)[:7]
-                pos_errors.append(float(np.linalg.norm(observed_pose[:3] - simulated_pose[:3])))
-                qa = observed_pose[3:] / max(np.linalg.norm(observed_pose[3:]), 1e-12)
-                qb = simulated_pose[3:] / max(np.linalg.norm(simulated_pose[3:]), 1e-12)
-                quat_errors.append(float(2.0 * np.arccos(np.clip(abs(float(np.dot(qa, qb))), 0.0, 1.0))))
+                states = group["states"]
+                model = group.attrs["model_file"]
+                initial_state = {"states": np.asarray(states[0]), "model": model}
+                episode_meta = group.attrs.get("ep_meta")
+                if episode_meta is not None:
+                    initial_state["ep_meta"] = episode_meta
+                env.reset()
+                initial_obs = env.reset_to(initial_state)
+                for index in sorted(indices):
+                    # Playback applies the demo XML once, then restores each
+                    # saved state in that same simulator model.
+                    obs = initial_obs if index == 0 else env.reset_to({"states": np.asarray(states[index])})
+                    observed_pose = np.asarray(group[f"obs/object"][index], dtype=np.float64)[:7]
+                    simulated_pose = np.asarray(obs["object"], dtype=np.float64)[:7]
+                    pos_errors.append(float(np.linalg.norm(observed_pose[:3] - simulated_pose[:3])))
+                    qa = observed_pose[3:] / max(np.linalg.norm(observed_pose[3:]), 1e-12)
+                    qb = simulated_pose[3:] / max(np.linalg.norm(simulated_pose[3:]), 1e-12)
+                    quat_errors.append(float(2.0 * np.arccos(np.clip(abs(float(np.dot(qa, qb))), 0.0, 1.0))))
     finally:
         close = getattr(env, "close", None)
         if callable(close):

@@ -188,7 +188,11 @@ def pose_error_against_simulator(data: RobomimicMH, *, samples_per_demo: int = 4
                 if episode_meta is not None:
                     initial_state["ep_meta"] = episode_meta
                 env.reset()
-                initial_obs = env.reset_to(initial_state)
+                initial_obs_raw = env.reset_to(initial_state)
+                # robomimic may return views into simulator-owned arrays;
+                # preserve the demo's state-0 observation before loading
+                # another saved state into the same environment.
+                initial_obs = {key: np.array(value, copy=True) for key, value in initial_obs_raw.items()}
                 for index in sorted(indices):
                     # Playback applies the demo XML once, then restores each
                     # saved state in that same simulator model.

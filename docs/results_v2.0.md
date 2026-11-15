@@ -218,9 +218,31 @@ commands are in [RUN_v2.0b.md](RUN_v2.0b.md).
 ## push 명령
 
 - QC (`graph-critic`): `66eb7f7 Add v2.0 robomimic BC evaluation and target checks`.
-- FQL (`master`): 변경 없음.
+- FQL (`master`): 변경 없음; detached at `e8cd16eb490332924dfa2492097219f181765933`, equal to `origin/master`.
 - DQC (`graph-critic`): 변경 없음.
-- Root (`quasi_develop`) pending commits: `18c21ef Implement v1.9e robot-conditioned layout potentials`; `96db121 Record v1.9e robot-conditioned graph results`; `4cbd490 Add v1.9f checkpoint diagnostics`; `fab3db3 Fix v1.9f evaluation artifact paths`; `4088258 Write v1.9f evaluation summary to file`; `ba07e1e Record cube task success in v1.9f rollouts`; `486b148 Serialize unmatched v1.9f costs as null`; `7ddcadb Restrict v1.9f T ranking states to successes`; `4e998a4 Record v1.9f QC graph diagnostics`; `a7a1975 Implement v1.9g simplified cube graphs`; `1ab2395 Match v1.9g trajectory sampling to v1.9f`; `eb57bfa Record v1.9g graph monotonicity results`; `4f7e1dc Implement v2.0 robomimic MH graph workflow`; `c00535f Load v2.0 adapter outside QC env package shadowing`; `2a1007d Guard robomimic simulator cleanup in S1`; `71b7bd9 Replay v2.0 pose samples in demo-specific models`; `15add55 Copy v2.0 initial pose samples before state replay`; this report commit is current `HEAD` and will be shown by `git log` below.
+- Root (`quasi_develop`) pending commits:
+  - `107a23c Record v2.0b robomimic S1 gate results`
+  - `041dc2d Count v2.0b grasp predicates separately from primitives`
+  - `900c7a9 Revise robomimic grasp events for v2.0b`
+  - `7776f90 Record v2.0 S1 stop results`
+  - `15add55 Copy v2.0 initial pose samples before state replay`
+  - `71b7bd9 Replay v2.0 pose samples in demo-specific models`
+  - `2a1007d Guard robomimic simulator cleanup in S1`
+  - `c00535f Load v2.0 adapter outside QC env package shadowing`
+  - `4f7e1dc Implement v2.0 robomimic MH graph workflow`
+  - `eb57bfa Record v1.9g graph monotonicity results`
+  - `1ab2395 Match v1.9g trajectory sampling to v1.9f`
+  - `a7a1975 Implement v1.9g simplified cube graphs`
+  - `4e998a4 Record v1.9f QC graph diagnostics`
+  - `7ddcadb Restrict v1.9f T ranking states to successes`
+  - `486b148 Serialize unmatched v1.9f costs as null`
+  - `ba07e1e Record cube task success in v1.9f rollouts`
+  - `4088258 Write v1.9f evaluation summary to file`
+  - `fab3db3 Fix v1.9f evaluation artifact paths`
+  - `4cbd490 Add v1.9f checkpoint diagnostics`
+  - `96db121 Record v1.9e robot-conditioned graph results`
+  - `18c21ef Implement v1.9e robot-conditioned layout potentials`
+  - The report-list update commit is current `HEAD`; its exact hash and title appear in the command output below.
 
 ```bash
 cd /home/url/graphcritic/third_party/qc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic

@@ -544,7 +544,7 @@ def trajectory(args: argparse.Namespace) -> dict:
             continue
         lo, hi = map(int, offsets[epi:epi + 2])
         ix = np.arange(lo, hi, 5, dtype=np.int64)
-        if len(ix) == 0 or ix[-1] != hi - 1:
+        if len(ix) == 0 or (ix[-1] != hi - 1 and (hi - 1 - lo) % 5 == 0):
             ix = np.r_[ix, hi - 1]
         costs=[]; phases=[]; times=[]; statuses=[]
         for idx in ix:

@@ -101,6 +101,7 @@ def run(dataset: Path, primitives_path: Path, layout_dir: Path, *, task: int, se
     robot, objects = split_observation(np.asarray(obs, dtype=np.float32)[None, :])
     supports = support_states(objects[0], bool(obs[18] > .5), robot[0, 12:15])
     layout = tuple((*xy_to_cell(objects[0, cube, :2], GRID_M), int(supports[cube])) for cube in (0, 1))
+    initial_layout = layout
     start_code, start_cost = _find_cost(layout, cells0, cells1, state_indices, costs)
     if start_cost is None:
         return {"task": task, "seed": seed, "status": "out_of_vocabulary_or_unreachable",
@@ -130,7 +131,8 @@ def run(dataset: Path, primitives_path: Path, layout_dir: Path, *, task: int, se
         if current_cost is None:
             return {"task": task, "seed": seed, "status": "route_cost_missing", "route": route}
         if current_cost <= 1e-4:
-            return {"task": task, "seed": seed, "status": "goal_reached", "start_layout": layout,
+            return {"task": task, "seed": seed, "status": "goal_reached",
+                    "start_layout": initial_layout, "final_layout": layout,
                     "start_layout_cost_steps": start_cost,
                     "primitive_count": len(route), "first_moved_cube": route[0]["cube"] if route else None,
                     "route": route}

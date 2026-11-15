@@ -187,7 +187,14 @@ def pose_error_against_simulator(data: RobomimicMH, *, samples_per_demo: int = 4
                 qb = simulated_pose[3:] / max(np.linalg.norm(simulated_pose[3:]), 1e-12)
                 quat_errors.append(float(2.0 * np.arccos(np.clip(abs(float(np.dot(qa, qb))), 0.0, 1.0))))
     finally:
-        env.close()
+        close = getattr(env, "close", None)
+        if callable(close):
+            close()
+        else:
+            nested_env = getattr(env, "env", None)
+            nested_close = getattr(nested_env, "close", None)
+            if callable(nested_close):
+                nested_close()
     return {
         "sample_count": len(sample_rows),
         "position_error_m_p50": float(np.quantile(pos_errors, 0.50)),

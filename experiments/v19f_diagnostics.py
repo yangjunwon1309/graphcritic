@@ -223,7 +223,7 @@ def evaluate(args: argparse.Namespace) -> dict:
                 "final_cube_positions_m": _observation_fields(ep_obs_array[-1])[1].tolist(),
                 "goal_positions_m": goals.tolist(),
             })
-            _json_write(args.out / "progress.json", {
+            _json_write(args.out.parent / f"{args.label}-progress.json", {
                 "label": args.label, "completed_episodes": len(episodes),
                 "successes": success_count, "last_seed": seed,
             })
@@ -239,7 +239,7 @@ def evaluate(args: argparse.Namespace) -> dict:
         all_effector = flat_obs[:, 12:15] / 10.0 + np.asarray([0.425, 0.0, 0.0], dtype=np.float32)
         args.out.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
-            args.out / "rollouts.npz",
+            args.out.parent / "rollouts.npz",
             observations=flat_obs,
             qpos=flat_qpos,
             qvel=flat_qvel,
@@ -272,13 +272,12 @@ def evaluate(args: argparse.Namespace) -> dict:
             [value for ep in episodes for value in ep["release_goal_distances_m"]], (.5, .9)
         ),
         "episodes_detail": episodes,
-        "trajectory_npz": str((args.out / "rollouts.npz").resolve()),
+        "trajectory_npz": str((args.out.parent / "rollouts.npz").resolve()),
         "eval_csv_reference": _last_eval_row(args.run_dir),
         "policy_rng": "PRNGKey(1801), split once per newly sampled 5-action chunk",
         "reset_seeds": list(range(args.episodes)),
         "grasp_definition": "obs[18]>0.5 and cube1 z at least 2 cm above its reset z",
     }
-    _json_write(args.out / "evaluation.json", summary)
     return summary
 
 

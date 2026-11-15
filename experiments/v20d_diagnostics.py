@@ -178,22 +178,28 @@ def _demo_move_nodes(obs: np.ndarray) -> tuple[int | None, list[int]]:
     position = values[:, 9:12]
     quat = values[:, 12:16]
     first_move = None
-    pre_nodes: list[int] = []
-    # Nodes are 5-frame chunk boundaries. A full trailing five-transition
-    # window must start at or after frame 3, hence the first eligible endpoint
-    # is frame 10 for boundaries aligned to the demonstration start.
-    for end in range(WINDOW * 2, len(values), WINDOW):
+    # Movement is scanned on every five-transition window whose first frame
+    # is after the ignored initial three frames. Its endpoint need not be a
+    # chunk boundary.
+    for end in range(3 + WINDOW, len(values)):
         start = end - WINDOW
-        displacement = float(np.linalg.norm(position[end] - position[start]))
-        if displacement >= 0.005 and first_move is None:
+        if np.linalg.norm(position[end] - position[start]) >= 0.005:
             first_move = end
-        if first_move is None or end < first_move:
-            pos_span = float(np.max(np.linalg.norm(position[start:end + 1] - position[start], axis=1)))
-            rot_span = float(np.max(quaternion_angle(
-                np.broadcast_to(quat[start], quat[start:end + 1].shape), quat[start:end + 1]
-            )))
-            if pos_span < 0.003 and rot_span < np.deg2rad(3.0):
-                pre_nodes.append(end)
+            break
+
+    pre_nodes: list[int] = []
+    # Potential candidates are chunk-boundary nodes. Their full five-frame
+    # window must begin after frame 3 and end strictly before first movement.
+    for end in range(WINDOW, len(values), WINDOW):
+        start = end - WINDOW
+        if start < 3 or first_move is None or end >= first_move:
+            continue
+        pos_span = float(np.max(np.linalg.norm(position[start:end + 1] - position[start], axis=1)))
+        rot_span = float(np.max(quaternion_angle(
+            np.broadcast_to(quat[start], quat[start:end + 1].shape), quat[start:end + 1]
+        )))
+        if pos_span < 0.003 and rot_span < np.deg2rad(3.0):
+            pre_nodes.append(end)
     return first_move, pre_nodes
 
 
@@ -245,7 +251,8 @@ def stage_s1(task: str, watch: RSSWatch) -> dict:
             "position_stationary_threshold_m": 0.003,
             "orientation_stationary_threshold_deg": 3.0,
             "first_move_threshold_m": 0.005,
-            "chunk_boundary_frames": "10, 15, ...; trailing five-transition window starts after frame 3",
+            "first_move_scan": "sliding five-transition windows whose first frame is at least 3",
+            "pre_move_candidate_windows": "five-frame trailing windows at chunk boundaries, first frame at least 3",
         },
         "first_move_detected": len(detected),
         "first_move_detection_rate": coverage,

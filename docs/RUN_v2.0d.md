@@ -37,3 +37,7 @@ and the child command:
 "$PY" experiments/v20d_diagnostics.py s1 --task "$TASK" \
   --memory-cap-bytes "$CAP_BYTES" --abort-json "$V/logs/memory_abort_s1.json"
 ```
+
+Movement detection scans every five-transition window beginning at frame 3 or
+later. Potential candidates are separately restricted to 5-frame chunk
+boundaries whose full trailing window begins at frame 3 or later.

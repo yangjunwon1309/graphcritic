@@ -16,7 +16,7 @@ for entry in (str(ROOT), str(QC_ROOT)):
 
 import numpy as np
 from graphcritic.bridges.cube_graph import _graph_hash, _lift_node_costs, _robot_windows, _target_set, load_cube_context
-from graphcritic.bridges.layout_graph import layout_from_state
+from graphcritic.bridges.layout_graph import GRID_M, xy_to_cell
 from graphcritic.io import save_targets
 from graphcritic.envs.ogbench_cube import split_observation
 from v19_memory import RSSWatch
@@ -110,12 +110,13 @@ def _start_matches(ctx: dict, task: int, graph_dir: Path, robot_windows: np.ndar
         raise ValueError(f"task {task} v1.9 graph hash mismatch")
     node_ids = arrays["node_state_ids"].astype(np.int64)
     costs = arrays["cost_steps"].astype(np.float64)
-    node_layout = [layout_from_state(
-        ctx["objects"][state], bool(ctx["states"][state, 18] > .5), ctx["states"][state, 12:15]
-    ) for state in node_ids]
-    by_layout: dict[tuple, list[int]] = {}
-    for local, layout in enumerate(node_layout):
-        by_layout.setdefault(layout, []).append(local)
+    # G4 follows v1.8c's two-stage match: first restrict by object state, then
+    # select the nearest normalized robot window. In v1.9 the object state for
+    # this diagnostic is the upper-layer pair of XY cells. Support/contact is
+    # deliberately not folded into this cell key; it would turn this into an
+    # exact full-layout match and reject reset states whose cells are present.
+    node_objects = ctx["objects"][node_ids]
+    node_cells = np.rint(node_objects[:, :, :2] / GRID_M).astype(np.int64)
     env = gymnasium.make(f"cube-double-singletask-task{task}-v0")
     samples = []
     try:
@@ -125,23 +126,30 @@ def _start_matches(ctx: dict, task: int, graph_dir: Path, robot_windows: np.ndar
                 rss_watch.check()
             observation, _ = env.reset(seed=seed)
             obs = np.asarray(observation, dtype=np.float32)
-            _, objects = split_observation(obs[None, :])
-            layout = layout_from_state(objects[0], bool(obs[18] > .5), obs[12:15])
-            local_matches = by_layout.get(layout, [])
-            if not local_matches:
-                samples.append({"seed": seed, "status": "unmatched"})
+            start_robot, objects = split_observation(obs[None, :])
+            start_cells = np.asarray(
+                [xy_to_cell(objects[0, cube, :2], GRID_M) for cube in range(2)],
+                dtype=np.int64,
+            )
+            local_matches = np.flatnonzero(np.all(node_cells == start_cells[None, ...], axis=(1, 2)))
+            if len(local_matches) == 0:
+                samples.append({"seed": seed, "status": "unmatched",
+                                "layout_cells": start_cells.tolist()})
                 continue
-            normalized = ((obs[:19].astype(np.float64) - mean) / std).astype(np.float32)
+            normalized = ((start_robot[0].astype(np.float64) - mean) / std).astype(np.float32)
             query = np.tile(normalized, 5)
             delta = robot_windows[node_ids[local_matches]].astype(np.float64) - query[None, :]
             nearest = int(np.argmin(np.einsum("ij,ij->i", delta, delta)))
             selected_local = int(local_matches[nearest])
             c = float(costs[selected_local])
             if not np.isfinite(c):
-                samples.append({"seed": seed, "status": "unreachable", "node_state_id": int(node_ids[selected_local])})
+                samples.append({"seed": seed, "status": "unreachable",
+                                "node_state_id": int(node_ids[selected_local]),
+                                "layout_cells": start_cells.tolist()})
             else:
                 samples.append({"seed": seed, "status": "matched_reachable", "node_state_id": int(node_ids[selected_local]),
-                                "C_steps": c, "robot_window_euclidean": float(np.linalg.norm(delta[nearest]))})
+                                "layout_cells": start_cells.tolist(), "C_steps": c,
+                                "robot_window_euclidean": float(np.linalg.norm(delta[nearest]))})
     finally:
         env.close()
     statuses = [row["status"] for row in samples]

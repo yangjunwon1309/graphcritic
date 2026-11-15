@@ -280,8 +280,33 @@ for TASK in 1 2; do
 done
 ```
 
-Use `layout_r6cm` as the S4 layout root. S4 combines it with the
-unchanged v1.8b task-1/2 graphs; run the existing G4 diagnostics unchanged.
-S5 QC graph runs are permitted only when G4 passes. Keep one process at a time,
+Use `layout_r6cm` as the S4 layout root and write the v1.9b combined graphs to
+`$VB/graphs/` (preserving the original `$V/graphs/`). G4 matches the pair of
+upper-layer XY grid cells first, then selects the nearest normalized robot
+window as in v1.8c D1; it does not require an exact support/contact tuple.
+Re-run the existing G4 diagnostics against `$VB/graphs/`. S5 QC graph runs are
+permitted only when the corrected G4 gate passes. Keep one process at a time,
 retain the 5-second RSS watchdog and `/usr/bin/time -v` records, and set
 `XLA_PYTHON_CLIENT_PREALLOCATE=false` for QC.
+
+```bash
+set -euo pipefail
+for TASK in 1 2; do
+  /usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" "$PY" "$ROOT/experiments/build_v19_graph.py" \
+    --cube-double-dataset "$DATA" --primitives "$PRIM" \
+    --layout-graph "$V/layout_r6cm/task${TASK}" --reference-graph "$V18/graphs/task${TASK}" --task "$TASK" \
+    --gamma 0.99 --transplant-penalty 10.5 --memory-cap-bytes "$CAP_BYTES" --out "$VB/graphs/task${TASK}" \
+    2>&1 | tee "$VB/logs/S4b-graph-task${TASK}.time.log"
+done
+/usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
+  env PYTHONPATH="$ROOT:$ROOT/third_party/qc" MUJOCO_GL=egl WANDB_MODE=offline \
+  "$PY" "$ROOT/experiments/v19_diagnostics.py" --cube-double-dataset "$DATA" \
+    --graph-root "$VB/graphs" --checkpoint "$STATE" \
+    --task1-td-run "$TASK1_TD" --task2-td-run "$TASK2_TD" \
+    --episodes 50 --memory-cap-bytes "$CAP_BYTES" --out "$VB/g4_diagnostics.json" \
+    2>&1 | tee "$VB/logs/S4b-g4.time.log"
+```
+
+If the corrected G4 result passes, the S5 commands in section 5 use
+`TARGET="$VB/graphs/task${TASK}"` and save to
+`"$VB/runs/QC_graph/task${TASK}/seed0"`. Otherwise stop without launching QC.

@@ -50,7 +50,9 @@ def main() -> int:
                                    require_loss_mask=True)
             if targets.graph_hash != actual:
                 raise ValueError(f"task {task}: target graph hash mismatch")
-            if len(targets.y) != int(meta["n_rows"]):
+            target_meta = json.loads((graph_dir / "targets.json").read_text())
+            target_rows = next(item["shape"][0] for item in target_meta["arrays"] if item["name"] == "y")
+            if len(targets.y) != int(target_rows):
                 raise ValueError(f"task {task}: target row count mismatch")
             results[str(task)] = {
                 "graph_hash": actual, "dataset_id": targets.dataset_id,

@@ -49,8 +49,10 @@ relative position `[7:10]`, and relative quaternion `[10:14]` within the
 14-dimensional object block. Gripper opening is `q0-q1`. The script records
 both A and B grasp detection, event ordering for every demo, and twelve
 per-frame CSV traces (four demos per worker skill, RNG seed 0). A is selected
-when its usable-event coverage is at least 95%; otherwise B is selected. Stop
-if the selected definition is below 95% or QC row alignment fails.
+when its event-predicate coverage is at least 95%; otherwise B is selected.
+Usable pre-grasp primitives are reported separately because a detected event
+near the beginning of a demo may not leave enough history for `pre_p`. Stop if
+the selected predicate coverage is below 95% or QC row alignment fails.
 
 ## S2–S3 and training
 

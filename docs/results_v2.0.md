@@ -104,6 +104,117 @@ Artifacts and logs are under `outputs/robomimic/can_mh/v20/`, including
 sample audit log. The root v2.0 implementation, run commands, and tests are
 committed; no model checkpoints or graph targets were generated.
 
+## v2.0b continuation — corrected Can S1
+
+Date: 2026-11-15. New outputs are under
+`outputs/robomimic/can_mh/v20b/`; the v2.0 artifacts were not overwritten.
+The user-selected plan is one seed-0 run per task and method, with MH data.
+
+### Commits, clean state, and checks
+
+| Item | Result |
+|---|---|
+| Root S1 implementation commit | `900c7a965bc116f0c0180c74b8341fed8fd736b7` |
+| Corrected event-coverage commit | `041dc2d` |
+| Root at corrected S1 start | `041dc2d`; clean |
+| QC | `66eb7f74884a0d1c49506fc33b22c052d5415af9`; clean |
+| FQL | `e8cd16eb490332924dfa2492097219f181765933`; detached, clean, equals `origin/master` |
+| DQC | `341c52956ac445238cf95d71817451c4531efd7e`; clean |
+| Root focused tests | `tests/test_v20b_events.py tests/test_v20.py`: **6 passed**, two warnings |
+| Static checks | `py_compile` and `git diff --check`: passed |
+| QC row alignment | Passed; all six arrays equal on 62,756 rows |
+
+The first S1 attempt was retained under
+`outputs/robomimic/can_mh/v20b/intermediate/first_pass_usable_gate/`. It
+counted only events with a valid pre-grasp window toward the event-detection
+rate. The corrected rerun counts the specified grasp-frame predicate and
+reports usable pre-grasp primitives separately. The gate outcome is unchanged.
+
+### Memory and S1 timing
+
+Before the first S1 process, `free -g` reported 15 GiB total and 11 GiB
+available. The per-stage cap was recomputed immediately before each process as
+`min(40% × MemAvailable, 12 GiB)`. Both runs used a user systemd scope, a
+1-second RSS watchdog, `/usr/bin/time -v`, and
+`XLA_PYTHON_CLIENT_PREALLOCATE=false`. There was no RSS abort.
+
+| Stage / attempt | MemoryMax | `/usr/bin/time -v` max RSS | Wall time | Exit / result |
+|---|---:|---:|---:|---|
+| Can S1, initial event-rate denominator | 4,903,723,008 B (4.567 GiB) | 1,242,200 KiB | 7.07 s | 2; superseded denominator |
+| Can S1, corrected predicate denominator | 4,918,460,416 B (4.581 GiB) | 1,242,044 KiB | 7.07 s | 2; event gate failed |
+
+### S1 — direct observation consistency and grasp events
+
+Dataset: Can MH low_dim, 300 demonstrations; SHA256
+`c4a34c837913446d295c6ca38f2b31888d69812198478af470ecb84a99e9f7d7`.
+The simulator pose replay from v2.0 was removed; its large discrepancy may
+reflect a mismatch in simulator replay model/state conventions, and was not
+investigated further.
+
+The 23D observation is robot EEF position (3), EEF quaternion (4), gripper
+qpos (2), then a 14D object block: position (3), quaternion (4), object-to-EEF
+relative position (3), and relative quaternion (4). Position consistency is
+the requested direct `object_position + relative_position − eef_position`
+error; it is reported without a gate.
+
+| Data-only check | Result |
+|---|---:|
+| Object position + relative position − EEF position error, p50 / p99 | 27.765 mm / 503.253 mm |
+| Post-grasp transport relative-position change per 5-frame window, p50 / p90 | 24.152 mm / 67.689 mm (13,861 windows) |
+
+Gripper opening is `q0 − q1`.
+
+| Signal | Min / max | p10 / p50 / p90 |
+|---|---:|---:|
+| `q0` | 0.000315 / 0.043489 | 0.022712 / 0.037260 / 0.039936 |
+| `q1` | −0.041905 / 0.000071 | −0.039990 / −0.037292 / −0.021929 |
+| Opening | 0.000997 / 0.081495 | 0.047678 / 0.074288 / 0.079903 |
+
+The first object-motion frame is the end frame of the first five-frame window
+with displacement above 5 mm. The first closing frame is the first decrease
+segment in `q0−q1`.
+
+| All-demo event order | Count / fraction |
+|---|---:|
+| Closing begins before first object motion | 1 / 300 (0.33%) |
+| First object motion precedes closing | 299 / 300 (99.67%) |
+| Same frame | 0 / 300 (0%) |
+| One event absent | 0 / 300 (0%) |
+
+| Event frame | p10 / p50 / p90 |
+|---|---:|
+| Closing onset | 52 / 80 / 143.1 |
+| First object motion | 5 / 5 / 5 |
+
+| Grasp definition | Predicate detections | Usable pre-grasp primitives | Rate / gate |
+|---|---:|---:|---:|
+| A: closing onset before first object motion | 1 / 300 | 0 / 300 | 0.33%; fail |
+| B: low opening, object motion, stable EEF-object distance | 245 / 300 | 243 / 300 | 81.67%; fail |
+
+A did not meet 95%, so B was selected. B also fell below 95%; the task stopped
+at S1. The two B detections without usable primitives lacked a valid five-frame
+pre-grasp window. QC transition alignment passed.
+
+Twelve per-frame sample CSVs (four per skill, RNG seed 0) were written:
+
+- Better: `event_samples/better_026.csv`, `better_150.csv`, `better_162.csv`, `better_182.csv`
+- Okay: `event_samples/okay_101.csv`, `okay_117.csv`, `okay_264.csv`, `okay_280.csv`
+- Worse: `event_samples/worse_204.csv`, `worse_212.csv`, `worse_221.csv`, `worse_244.csv`
+
+Each CSV is under `outputs/robomimic/can_mh/v20b/` and contains frame,
+`q0−q1` opening, five-frame object displacement, and EEF-object distance.
+
+### Stop point
+
+The selected B event predicate detected 245/300 demonstrations (81.67%), below
+the required 95%. Per the S1 gate, no Can S2/S3, Square S1–S3, or S4 training
+was started. Therefore there are no D1/G1, `dθ` F3, graph-target, or policy
+performance results for v2.0b. The v2.0a pose-replay gate was replaced as
+instructed; no simulator pose replay was run in this continuation.
+
+Artifacts and stage logs are under `outputs/robomimic/can_mh/v20b/`; run
+commands are in [RUN_v2.0b.md](RUN_v2.0b.md).
+
 ## push 명령
 
 - QC (`graph-critic`): `66eb7f7 Add v2.0 robomimic BC evaluation and target checks`.

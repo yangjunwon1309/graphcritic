@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import importlib.util
 from pathlib import Path
 
 import numpy as np
@@ -115,9 +116,17 @@ def load_robomimic_mh(task: str, path: str | Path | None = None) -> RobomimicMH:
 
     # Delegate terminal segmentation and success_cur semantics to the existing
     # adapter also used by Graph Critic's QC alignment tools.
-    from envs.robomimic import load_robomimic_transitions
-
-    transitions, dataset_id = load_robomimic_transitions(env_name, selected)
+    # QC installs its own regular `envs` package, which takes precedence over
+    # this repository's namespace-package directory on sys.path. Load the
+    # shared, repository adapter by file path so callers remain insensitive
+    # to whichever fork's `envs` package was imported first.
+    adapter_path = Path(__file__).resolve().parents[2] / "envs" / "robomimic.py"
+    spec = importlib.util.spec_from_file_location("_graphcritic_root_robomimic_adapter", adapter_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load QC-alignment adapter at {adapter_path}")
+    adapter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(adapter)
+    transitions, dataset_id = adapter.load_robomimic_transitions(env_name, selected)
     if transitions.n_rows != len(observations):
         raise ValueError("robomimic transition adapter changed the QC row count")
     if not np.array_equal(transitions.feat, observations) or not np.array_equal(transitions.next_feat, next_observations):

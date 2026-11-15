@@ -274,13 +274,132 @@ task-1 C-to-TD median ratio was 7.406, failing the required limits. S5 QC graph
 training for task 1 and task 2 was not started. No v1.9 QC performance values
 are available.
 
+## v1.9c continuation — stationary potentials and direct layout starts
+
+The continuation reused the fixed robot-only dθ checkpoint at
+`outputs/cube-double-play/v18/dtheta_robot_window5_r40k/step_040000/`, the
+v1.8b node graphs, the v1.9 primitives, and the `layout_r6cm` task layouts.
+No earlier artifact was overwritten. QC was not run because the revised G4
+cost-ratio gate failed.
+
+### Commits, clean state, and checks
+
+| Stage | Root commit | Root `git_dirty` | QC / FQL / DQC state |
+|---|---|---|---|
+| Task 1–2 graph builds and direct-start G4 | `58d2448` | `false` | Clean; unchanged |
+| Corrected G2″ 1 mm control | `1af45f4` | `false` | Clean; unchanged |
+| Target reload validation | `1af45f4` | `false` | Clean; unchanged |
+
+`py_compile` passed for the v1.9c scripts and memory-watch changes;
+`git diff --check` passed. Pytest was not run. Both targets loaded through
+`graphcritic.io.load_targets` with the expected task dataset IDs, graph hashes,
+discounted kind, h=5, and explicit loss masks.
+
+At the first stage, `free -g` reported 15 GiB total and 11 GiB available.
+The calculated `MemoryMax` was 4,967,338,803 bytes (4.626 GiB); the corrected
+G2″ rerun used 4,956,617,113 bytes (4.616 GiB). RSS polling was set to one
+second. No RSS watchdog abort JSON was written.
+
+| Stage | Elapsed wall time | `/usr/bin/time -v` max RSS | Result |
+|---|---:|---:|---|
+| Task 1 combined graph and provisional target | 12.91 s | 1,361,272 KiB | Completed |
+| Task 2 combined graph and provisional target | 13.05 s | 1,358,524 KiB | Completed |
+| Direct starts, historical node-match comparison, and target rewrite | 9.41 s | 2,183,668 KiB | Completed; G4 failed |
+| G2″ 1 mm control, corrected report definition | 39.19 s | 774,972 KiB | Completed |
+| Target reload validation | 0.38 s | 95,176 KiB | Passed |
+| QC graph training | Not run | — | Stopped by G4 |
+
+### Potential seeding and combined graphs
+
+The layout penalty was 10.5 steps. “Placement event” counts retain the prior
+release-boundary seed convention; stationary nodes use their own observed
+layout. Stationary means the entire trailing five-frame window has zero
+contact, each cube stays within 1 cm of its first window position, and both
+cubes are table-supported or stacked throughout.
+
+| Task | Placement event nodes with finite potential | Noncontact stationary candidates | Stationary nodes with finite potential | Unique potential nodes | Accepted / retained bridges | Graph reachability |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1,938 | 102,789 | 84,188 | 86,126 | 519,769 / 33,691 | 0.987036 |
+| 2 | 1,938 | 102,789 | 84,188 | 86,126 | 519,769 / 34,932 | 0.987127 |
+
+| Task | Graph hash | Node route ending at data / bridge / upper-layer layout |
+|---:|---|---|
+| 1 | `1d16c35329ee3397ba2d0b7cdc726bd1c462facf20a46b3065ffdaaa65029048` | 0.004930 / 0.059395 / 0.935674 |
+| 2 | `f9729c1028834e18a37dc6c64090e0cdbc4149533a4dbe14cf78e9763ce4bc47` | 0.007365 / 0.064235 / 0.928400 |
+
+### Direct start-layout costs and G4
+
+Direct `C_start` is `C_layout + 10.5`. TD success-step reference medians are
+64 frames for task 1 and 140 for task 2. The old node-match comparison uses
+the v1.9b combined graph and the existing cell-pair then nearest-robot-window
+matcher.
+
+| Task | Direct starts reachable | Unreachable | Out of vocabulary | Direct `C_start` p10 / p50 / p90 | `C_start` p50 / TD median | γ |
+|---:|---:|---:|---:|---|---:|---:|
+| 1 | 50/50 | 0/50 | 0/50 | 308.0 / 362.5 / 404.5 | 5.664× | 0.999 |
+| 2 | 50/50 | 0/50 | 0/50 | 482.0 / 482.0 / 483.0 | 3.443× | 0.999 |
+
+| Task | Old node-match rate | Old matched-node C p10 / p50 / p90 | Distinct matched graph nodes |
+|---:|---:|---|---:|
+| 1 | 39/50 (0.78) | 159.907 / 474.000 / 474.000 | 2 |
+| 2 | 27/50 (0.54) | 714.885 / 714.885 / 714.885 | 1 |
+
+| G4 gate | Required | Result |
+|---|---:|---|
+| Unreachable + out-of-vocabulary starts, each task | ≤0.05 | Task 1: 0.00; task 2: 0.00 — Pass |
+| Task 1 direct `C_start` p50 / TD success-step p50 | ≤3.0 | 362.5 / 64 = 5.664 — Fail |
+| Overall G4 | Both conditions | **Fail** |
+
+### G2″ — 1 mm context control
+
+The audit reused the v1.9b seed-1 sample (100 primitives per cube) and the
+saved same-context and r=6 cm rows. Same-context success follows the original
+endpoint-only criterion; altered-context success also requires the other cube
+to move less than 1 cm. Endpoint errors are in centimeters.
+
+| Context | Success | Early contact break | Endpoint error p10 / p50 / p90 / max | Other cube stayed within 1 cm |
+|---|---:|---:|---|---:|
+| Same context | 200/200 (1.000) | 3/200 (0.015) | 0.000337 / 0.005238 / 0.056813 / 3.911 | 199/200 (0.995) |
+| Other cube shifted 1 mm | 197/200 (0.985) | 8/200 (0.040) | 0.000580 / 0.009353 / 0.112367 / 15.286 | 199/200 (0.995) |
+| Transplant at r=6 cm | 175/200 (0.875) | 17/200 (0.085) | 0.000454 / 0.018906 / 9.842092 / 47.858 | 200/200 (1.000) |
+
+Transplant success / 1 mm control success: `175/197 = 0.888325`.
+
+### h=5 discounted targets
+
+Both tasks selected γ=0.999 from their direct `C_start` p50 using the closest
+value in `{0.99, 0.995, 0.999}` to `exp(-1/C_start,p50)`. Target statistics are
+over loss-mask rows. Normalized quantiles are for `y × (1−γ)`.
+
+| Task | Valid / loss mask | Capped loss-mask fraction | y mean / p50 / p90 / max | `(1−γ)y` p10 / p50 / p90 | Graph hash | Target hash |
+|---:|---:|---:|---|---|---|---|
+| 1 | 0.996 / 0.996 | 0.013029 | 355.450 / 351.256 / 417.701 / 1,000 | 0.270326 / 0.351256 / 0.417701 | `1d16c353…65029048` | `d7aa4ebd…cb2aecc` |
+| 2 | 0.996 / 0.996 | 0.012938 | 350.161 / 345.715 / 411.257 / 1,000 | 0.268499 / 0.345715 / 0.411257 | `f9729c10…3ce4bc47` | `9fcd26e3…dc99af42` |
+
+### Training stop point
+
+G4 failed the task 1 direct-cost ratio at 5.664×. QC graph runs for task 1 and
+task 2 were not started. No v1.9c policy success curves, threshold steps, or
+AUC were produced.
+
+| Comparison | Task 1 final success | Task 2 final success |
+|---|---:|---:|
+| QC TD, v1.8b | 0.755 | 0.405 |
+| QC graph, v1.8b | 0.145 | 0.000 |
+| QC graph γ=0.999, v1.8c | 0.045 | Not run |
+| QC graph, v1.9c | Not run (G4 fail) | Not run (G4 fail) |
+
+Artifacts: `outputs/cube-double-play/v19/v19c/` (graphs, targets, direct-start
+diagnostics, G2″ 1 mm rows, memory records, and timing logs). Commands are in
+[RUN_v1.9.md](RUN_v1.9.md).
+
 ## Push 명령
 
 - QC (`graph-critic`): 변경 없음.
 - FQL (`master`): 변경 없음; worktree remains detached at
   `e8cd16eb490332924dfa2492097219f181765933`, equal to `origin/master`.
 - DQC (`graph-critic`): 변경 없음.
-- Root (`quasi_develop`) pending commits: `8bc4893 Extend v1.9 transplant clearance to effector path`; `205c69d Apply effector clearance in v1.9 layout search`; `2de526a Use versioned v1.9b layout output path`; `d138b12 Match v1.9 starts by upper layout cells`; this results-report commit.
+- Root (`quasi_develop`) pending commits: `8bc4893 Extend v1.9 transplant clearance to effector path`; `205c69d Apply effector clearance in v1.9 layout search`; `2de526a Use versioned v1.9b layout output path`; `d138b12 Match v1.9 starts by upper layout cells`; `5512105 Record v1.9b G4 gate results`; `58d2448 Implement v1.9c direct layout potentials and diagnostics`; `1af45f4 Match v1.9c replay control success definitions`; the final report commit is shown by the root command output.
 
 ```bash
 cd /home/url/graphcritic/third_party/qc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic

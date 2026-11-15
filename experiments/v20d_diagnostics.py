@@ -16,6 +16,8 @@ import h5py
 import numpy as np
 
 from experiments.v19_memory import RSSWatch
+from graphcritic.bridges.robomimic_events import WINDOW, quaternion_angle
+from graphcritic.envs.robomimic import RobomimicMH, load_robomimic_mh
 
 
 QC_OBS_ORDER = (
@@ -25,6 +27,7 @@ QC_OBS_ORDER = (
     ("object", "obs[9:23]", 14),
 )
 SKILLS = ("better", "okay", "worse")
+SKILL_IDS = {name: index for index, name in enumerate(SKILLS)}
 
 
 def _decode(value):
@@ -142,6 +145,124 @@ def stage_contract(task: str, watch: RSSWatch) -> dict:
     return result
 
 
+def _qc_alignment(data: RobomimicMH) -> dict:
+    from envs.robomimic_utils import get_dataset, make_env
+
+    env = make_env(data.env_name, seed=0)
+    try:
+        qc = get_dataset(env, data.env_name)
+    finally:
+        env.close()
+    checks = {
+        "observations": np.array_equal(np.asarray(qc["observations"], dtype=np.float32), data.observations),
+        "next_observations": np.array_equal(np.asarray(qc["next_observations"], dtype=np.float32), data.next_observations),
+        "actions": np.array_equal(np.asarray(qc["actions"], dtype=np.float32), data.actions),
+        "rewards": np.array_equal(np.asarray(qc["rewards"], dtype=np.float32).reshape(-1), data.rewards),
+        "terminals": np.array_equal(np.asarray(qc["terminals"], dtype=bool).reshape(-1), data.terminals),
+        "masks": np.array_equal(
+            np.asarray(qc["masks"], dtype=np.float32).reshape(-1),
+            1.0 - data.terminals.astype(np.float32),
+        ),
+    }
+    return {
+        "row_count": int(len(data.observations)),
+        "qc_row_count": int(len(qc["observations"])),
+        "checks": checks,
+        "passed": bool(all(checks.values())),
+    }
+
+
+def _demo_move_nodes(obs: np.ndarray) -> tuple[int | None, list[int]]:
+    """Movement frame and stationary pre-movement chunk-boundary nodes."""
+    values = np.asarray(obs, dtype=np.float64)
+    position = values[:, 9:12]
+    quat = values[:, 12:16]
+    first_move = None
+    pre_nodes: list[int] = []
+    # Nodes are 5-frame chunk boundaries. A full trailing five-transition
+    # window must start at or after frame 3, hence the first eligible endpoint
+    # is frame 10 for boundaries aligned to the demonstration start.
+    for end in range(WINDOW * 2, len(values), WINDOW):
+        start = end - WINDOW
+        displacement = float(np.linalg.norm(position[end] - position[start]))
+        if displacement >= 0.005 and first_move is None:
+            first_move = end
+        if first_move is None or end < first_move:
+            pos_span = float(np.max(np.linalg.norm(position[start:end + 1] - position[start], axis=1)))
+            rot_span = float(np.max(quaternion_angle(
+                np.broadcast_to(quat[start], quat[start:end + 1].shape), quat[start:end + 1]
+            )))
+            if pos_span < 0.003 and rot_span < np.deg2rad(3.0):
+                pre_nodes.append(end)
+    return first_move, pre_nodes
+
+
+def stage_s1(task: str, watch: RSSWatch) -> dict:
+    data = load_robomimic_mh(task)
+    watch.set_counts(state_count=len(data.observations), queue_size=0)
+    alignment = _qc_alignment(data)
+    demo_rows = []
+    for demo_id, demo_name in enumerate(data.demo_names):
+        lo, hi = map(int, data.demo_offsets[demo_id:demo_id + 2])
+        obs = data.observations[lo:hi]
+        first_move, pre_nodes = _demo_move_nodes(obs)
+        success = np.flatnonzero(data.rewards[lo:hi] > 0.0)
+        demo_rows.append({
+            "demo_id": demo_id,
+            "demo_name": demo_name,
+            "skill": SKILLS[int(data.demo_skill[demo_id])],
+            "length": int(hi - lo),
+            "first_move_frame": first_move,
+            "pre_move_node_count": int(len(pre_nodes)),
+            "pre_move_node_frames": pre_nodes,
+            "first_success_frame": int(success[0]) if len(success) else int(hi - lo),
+            "success_detected": bool(len(success)),
+        })
+    detected = [row for row in demo_rows if row["first_move_frame"] is not None]
+    by_skill = {}
+    for skill in SKILLS:
+        rows = [row for row in demo_rows if row["skill"] == skill]
+        moves = [row["first_move_frame"] for row in rows if row["first_move_frame"] is not None]
+        by_skill[skill] = {
+            "demo_count": len(rows),
+            "first_move_detected": len(moves),
+            "first_move_frame_p10_p50_p90": [float(x) for x in np.quantile(moves, [0.1, 0.5, 0.9])] if moves else None,
+            "pre_move_node_count_per_demo_p10_p50_p90": [
+                float(x) for x in np.quantile([row["pre_move_node_count"] for row in rows], [0.1, 0.5, 0.9])
+            ],
+        }
+    count = len(demo_rows)
+    coverage = len(detected) / count if count else 0.0
+    result = {
+        "task": task,
+        "dataset_id": data.dataset_id,
+        "dataset_sha256": _sha256(data.path),
+        "demo_count": count,
+        "transition_alignment": alignment,
+        "movement_rule": {
+            "ignored_initial_frames": 3,
+            "chunk_window_transitions": WINDOW,
+            "position_stationary_threshold_m": 0.003,
+            "orientation_stationary_threshold_deg": 3.0,
+            "first_move_threshold_m": 0.005,
+            "chunk_boundary_frames": "10, 15, ...; trailing five-transition window starts after frame 3",
+        },
+        "first_move_detected": len(detected),
+        "first_move_detection_rate": coverage,
+        "pre_move_source_candidate_excluded_demos": [row["demo_id"] for row in demo_rows if row["first_move_frame"] is None],
+        "pre_move_node_count_per_demo_p10_p50_p90": [
+            float(x) for x in np.quantile([row["pre_move_node_count"] for row in demo_rows], [0.1, 0.5, 0.9])
+        ],
+        "by_skill": by_skill,
+        "demos": demo_rows,
+        "gate_passed": bool(alignment["passed"] and coverage >= 0.80),
+    }
+    output = _output(task)
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "s1_movement.json").write_text(json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    return result
+
+
 def _sha256(path: Path) -> str:
     import hashlib
     digest = hashlib.sha256()
@@ -153,14 +274,26 @@ def _sha256(path: Path) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("stage", choices=("contract",))
+    parser.add_argument("stage", choices=("contract", "s1"))
     parser.add_argument("--task", choices=("can", "square"), required=True)
     parser.add_argument("--abort-json", type=Path, required=True)
     parser.add_argument("--memory-cap-bytes", type=int, required=True)
     args = parser.parse_args()
     with RSSWatch(args.stage, args.memory_cap_bytes, args.abort_json,
                   interval_s=1.0) as watch:
-        result = stage_contract(args.task, watch)
+        result = stage_contract(args.task, watch) if args.stage == "contract" else stage_s1(args.task, watch)
+    if args.stage == "s1":
+        print(json.dumps({
+            "task": result["task"],
+            "transition_alignment": result["transition_alignment"],
+            "first_move_detected": result["first_move_detected"],
+            "first_move_detection_rate": result["first_move_detection_rate"],
+            "pre_move_node_count_per_demo_p10_p50_p90": result["pre_move_node_count_per_demo_p10_p50_p90"],
+            "by_skill": result["by_skill"],
+            "gate_passed": result["gate_passed"],
+            "output": str(_output(args.task) / "s1_movement.json"),
+        }, indent=2, allow_nan=False))
+        return 0 if result["gate_passed"] else 2
     print(json.dumps({
         "task": result["task"],
         "dataset_sha256": result["dataset_sha256"],

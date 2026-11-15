@@ -29,3 +29,11 @@ systemd-run --user --scope -p "MemoryMax=${CAP_BYTES}B" \
 The later S1, V1/V2 graph, D1/G1, and conditional QC commands will be added as
 their gates and artifacts are produced. Outputs are isolated under
 `outputs/robomimic/{can,square}_mh/v20d/`.
+
+The movement S1 stage uses the same wrapper, with `--stage v20d-${TASK}-s1`
+and the child command:
+
+```bash
+"$PY" experiments/v20d_diagnostics.py s1 --task "$TASK" \
+  --memory-cap-bytes "$CAP_BYTES" --abort-json "$V/logs/memory_abort_s1.json"
+```

@@ -102,7 +102,8 @@ def extract_primitives(data: RobomimicMH, events: tuple[DemoEvent, ...], exclude
 
 
 def _opening(obs: np.ndarray) -> np.ndarray:
-    return np.sum(np.abs(np.asarray(obs, dtype=np.float64)[..., 7:9]), axis=-1)
+    qpos = np.asarray(obs, dtype=np.float64)[..., 7:9]
+    return qpos[..., 0] - qpos[..., 1]
 
 
 def _physical_tau_batch(source_obs: np.ndarray, destination_obs: np.ndarray,

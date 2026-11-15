@@ -30,6 +30,9 @@ class DemoEvent:
     manip_frames: int | None
     start_cell: tuple[int, ...] | None
     detected: bool
+    grasp_definition: str = "A"
+    first_move: int | None = None
+    grasp_row: int | None = None
 
 
 def normalize_quaternion(quat: np.ndarray) -> np.ndarray:
@@ -76,8 +79,11 @@ def cell_match(a: np.ndarray, b: np.ndarray, task: str, *, position_tolerance_m:
 
 
 def _opening(gripper_qpos: np.ndarray) -> np.ndarray:
-    # robosuite's two finger joints are mirrored and signed oppositely.
-    return np.sum(np.abs(np.asarray(gripper_qpos, dtype=np.float64)), axis=-1)
+    # The MH low_dim adapter stores the two mirrored finger positions.
+    qpos = np.asarray(gripper_qpos, dtype=np.float64)
+    if qpos.shape[-1] != 2:
+        raise ValueError("robomimic gripper qpos must have two finger coordinates")
+    return qpos[..., 0] - qpos[..., 1]
 
 
 def _first_object_motion(position: np.ndarray) -> int | None:
@@ -85,10 +91,18 @@ def _first_object_motion(position: np.ndarray) -> int | None:
         return None
     displacement = np.linalg.norm(position[WINDOW:] - position[:-WINDOW], axis=1)
     hits = np.flatnonzero(displacement > FIRST_MOVE_M)
-    return int(hits[0]) if len(hits) else None
+    return int(hits[0] + WINDOW) if len(hits) else None
 
 
-def detect_demo_event(data: RobomimicMH, demo_id: int) -> DemoEvent:
+def _closing_segment_starts(opening: np.ndarray) -> np.ndarray:
+    falling = np.diff(np.asarray(opening, dtype=np.float64)) < -CLOSE_DELTA
+    starts = np.flatnonzero(falling & ~np.r_[False, falling[:-1]])
+    return starts.astype(np.int64)
+
+
+def _event_for_definition(data: RobomimicMH, demo_id: int, definition: str) -> DemoEvent:
+    if definition not in {"A", "B"}:
+        raise ValueError("grasp definition must be A or B")
     start, end = map(int, data.demo_offsets[demo_id:demo_id + 2])
     obs = np.asarray(data.observations[start:end], dtype=np.float64)
     reward = np.asarray(data.rewards[start:end], dtype=np.float64)
@@ -96,25 +110,38 @@ def detect_demo_event(data: RobomimicMH, demo_id: int) -> DemoEvent:
     first_success = int(first_success_rows[0]) if len(first_success_rows) else len(obs)
     obj = obs[:, 9:23]
     position = obj[:, :3]
-    move_start = _first_object_motion(position)
-    if move_start is None:
-        return DemoEvent(demo_id, int(data.demo_skill[demo_id]), len(obs), first_success,
-                         None, None, None, None, False)
+    first_move = _first_object_motion(position)
     opening = _opening(obs[:, 7:9])
-    # A short median removes sensor quantization without shifting the first
-    # sustained closing trend by a full control interval.
-    padded = np.pad(opening, (1, 1), mode="edge")
-    smoothed = np.median(np.stack((padded[:-2], padded[1:-1], padded[2:])), axis=0)
-    close_hits = np.flatnonzero((np.diff(smoothed) < -CLOSE_DELTA) & (np.arange(len(obs) - 1) < move_start))
-    if not len(close_hits):
+    close_segments = _closing_segment_starts(opening)
+    if definition == "A":
+        close_hits = close_segments if first_move is None else close_segments[close_segments < first_move]
+        grasp_row = int(close_hits[0]) if len(close_hits) else None
+        close_start = grasp_row
+    else:
+        # The B definition combines a low opening percentile with object motion
+        # and a stable object-to-effector distance across the same five frames.
+        relative = obs[:, 16:19]
+        distance = np.linalg.norm(relative, axis=1)
+        opening_floor = float(np.quantile(opening, 0.20))
+        grasp_row = None
+        for row in range(WINDOW, len(obs)):
+            if opening[row] <= opening_floor and first_move is not None and row >= first_move:
+                if (np.linalg.norm(position[row] - position[row - WINDOW]) > FIRST_MOVE_M
+                        and abs(float(distance[row] - distance[row - WINDOW])) < 0.01):
+                    grasp_row = row
+                    break
+        prior_segments = close_segments[close_segments < grasp_row] if grasp_row is not None else np.empty(0, dtype=np.int64)
+        close_start = int(prior_segments[-1]) if len(prior_segments) else (
+            max(0, int(grasp_row) - 10) if grasp_row is not None else None
+        )
+    if grasp_row is None or close_start is None:
         return DemoEvent(demo_id, int(data.demo_skill[demo_id]), len(obs), first_success,
-                         None, None, None, None, False)
-    close_start = int(close_hits[0])
+                         None, None, None, None, False, definition, first_move, grasp_row)
     pre_end = close_start - WINDOW
-    if pre_end < WINDOW - 1 or first_success < pre_end:
+    if pre_end < WINDOW - 1 or first_success >= len(obs) or first_success < pre_end:
         return DemoEvent(demo_id, int(data.demo_skill[demo_id]), len(obs), first_success,
-                         close_start, None, None, None, False)
-    cell = object_cell(obj[close_start], data.task)
+                         close_start, None, None, None, False, definition, first_move, grasp_row)
+    cell = object_cell(obj[grasp_row], data.task)
     return DemoEvent(
         demo_id=demo_id,
         worker_skill=int(data.demo_skill[demo_id]),
@@ -125,11 +152,18 @@ def detect_demo_event(data: RobomimicMH, demo_id: int) -> DemoEvent:
         manip_frames=int(first_success - pre_end),
         start_cell=cell,
         detected=True,
+        grasp_definition=definition,
+        first_move=first_move,
+        grasp_row=grasp_row,
     )
 
 
-def detect_events(data: RobomimicMH) -> tuple[DemoEvent, ...]:
-    return tuple(detect_demo_event(data, demo_id) for demo_id in range(len(data.demo_names)))
+def detect_demo_event(data: RobomimicMH, demo_id: int, *, definition: str = "A") -> DemoEvent:
+    return _event_for_definition(data, demo_id, definition)
+
+
+def detect_events(data: RobomimicMH, *, definition: str = "A") -> tuple[DemoEvent, ...]:
+    return tuple(detect_demo_event(data, demo_id, definition=definition) for demo_id in range(len(data.demo_names)))
 
 
 def robot_frame(obs: np.ndarray) -> np.ndarray:

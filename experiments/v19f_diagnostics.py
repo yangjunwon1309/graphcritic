@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -44,7 +45,20 @@ MAX_DTHETA = 80.0
 
 def _json_write(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n")
+    def sanitize(item):
+        if isinstance(item, dict):
+            return {key: sanitize(child) for key, child in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [sanitize(child) for child in item]
+        if isinstance(item, np.ndarray):
+            return sanitize(item.tolist())
+        if isinstance(item, np.generic):
+            item = item.item()
+        if isinstance(item, float) and not math.isfinite(item):
+            return None
+        return item
+
+    path.write_text(json.dumps(sanitize(value), indent=2, sort_keys=True, allow_nan=False) + "\n")
 
 
 def _quantiles(values, qs=(0.1, 0.5, 0.9)) -> list[float | None]:

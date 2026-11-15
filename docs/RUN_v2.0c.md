@@ -44,14 +44,15 @@ searched only in windows entirely after settling. Definition A requires a
 closing onset before that movement. Definition B requires opening at or below
 the demonstration's 20th percentile, five-frame object movement, and less
 than 1 cm change in world EEF-object distance. Select A if its event-predicate
-rate is at least 80%; otherwise select B. Stop if B is below 80% or QC row
-alignment fails. A detected event without a usable five-frame pre-grasp window
+rate is at least 80%; otherwise select B. Stop if QC row alignment fails or
+the selected definition is below 80%. A detected event without a usable five-frame pre-grasp window
 is excluded from primitive extraction, while all aligned transition rows
 remain in the data graph and target inputs.
 
 The 14D object block is pose `[0:7]`, relative translation `[7:10]`, and
-relative quaternion `[10:14]`. S1 rotates the translation by the EEF xyzw
-quaternion and compares both signs against `object_position - eef_position`;
-world EEF-object distances use the direct world positions. Twelve per-frame
+relative quaternion `[10:14]`. The coordinate audit compares world-frame and
+EEF-frame hypotheses, both translation signs, both rotation directions, and
+xyzw/wxyz EEF quaternion order against `object_position - eef_position`.
+World EEF-object distances use the direct world positions. Twelve per-frame
 CSV samples (four per worker skill, RNG seed 0) include settling, first
 movement, closing onset, and selected grasp frame columns.

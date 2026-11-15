@@ -215,12 +215,120 @@ instructed; no simulator pose replay was run in this continuation.
 Artifacts and stage logs are under `outputs/robomimic/can_mh/v20b/`; run
 commands are in [RUN_v2.0b.md](RUN_v2.0b.md).
 
+## v2.0c continuation — settling-aware Can S1 stop
+
+### S1 tables
+
+| Settling / movement metric | Result |
+|---|---:|
+| Can MH dataset SHA256 | `c4a34c837913446d295c6ca38f2b31888d69812198478af470ecb84a99e9f7d7` |
+| QC-aligned transitions / observation dim / action dim | 62,756 / 23 / 7 |
+| Demos with a settling interval | 144 / 300 |
+| Settling frame p10 / p50 / p90 (settled demos) | 93.3 / 130.5 / 181.8 |
+| Pre-settle maximum displacement p50 | 1.003 m |
+| First post-settle 5-frame movement p10 / p50 / p90 | 107.6 / 150.5 / 199.0 (144 demos) |
+
+| Object-block field | Observation slice | Dimension / order |
+|---|---|---|
+| Object position | `obs[9:12]` | 3 |
+| Object quaternion | `obs[12:16]` | 4, xyzw |
+| Relative translation | `obs[16:19]` | 3 |
+| Relative quaternion | `obs[19:23]` | 4, xyzw |
+
+The best tested translation convention was **world-frame object-to-EEF**:
+`-obs[16:19]` best matched `object_position − eef_position`. Its residual was
+27.765 / 503.253 mm (p50 / p99). Rotating the vector by the EEF xyzw
+quaternion gave 187.063 / 895.770 mm; using the inverse rotation gave
+192.322 / 895.803 mm. The best wxyz-order EEF-frame hypothesis had a 258.087 mm
+p50 residual. These residuals are large, so the direct dataset consistency is
+imperfect; the unrotated inverse sign is the closest of the tested conventions.
+World EEF-object distance was 0.938 / 1.126 m (p50 / p99). In the selected
+world-frame representation, post-grasp transport relative-position change per
+5-frame window was 15.773 / 60.685 mm (p50 / p90, 5,444 windows).
+
+| Gripper signal | Min / max | p10 / p50 / p90 |
+|---|---:|---:|
+| `q0` | 0.000315 / 0.043489 | 0.022712 / 0.037260 / 0.039936 |
+| `q1` | −0.041905 / 0.000071 | −0.039990 / −0.037292 / −0.021929 |
+| Opening `q0−q1` | 0.000997 / 0.081495 | 0.047678 / 0.074288 / 0.079903 |
+
+| Event ordering / grasp criterion | Count | Rate / frame p10·p50·p90 |
+|---|---:|---:|
+| Closing onset before first post-settle movement | 136 / 300 | 45.33% |
+| First movement before closing onset | 7 / 300 | 2.33% |
+| Same frame | 1 / 300 | 0.33% |
+| Closing or movement unavailable | 156 / 300 | 52.00% |
+| Closing onset frame | 300 demos | 52 / 80 / 143.1 |
+| Settled first movement frame | 144 settled demos | 107.6 / 150.5 / 199.0 |
+| Definition A: closing onset before movement | 136 / 300 | 45.33%; 136 usable pre-grasp windows |
+| Definition B: low opening, movement, stable world EEF-object distance | 92 / 300 | 30.67%; 92 usable pre-grasp windows |
+
+| Primitive-table exclusions under selected definition B | Excluded demos |
+|---|---:|
+| Better | 72 |
+| Okay | 67 |
+| Worse | 69 |
+| **Total** | **208** |
+
+The event exclusions apply only to primitive extraction. All 62,756 aligned
+transition rows remain available to data-graph and target inputs; those later
+artifacts were not created because S1 failed.
+
+### Decision and S1 checks
+
+Definition A was below the revised 80% threshold, so definition B was selected.
+B detected 92/300 demonstrations (30.67%), also below 80%; Can stopped at S1.
+QC transition alignment passed for all 62,756 rows and all compared arrays.
+Square S1, Can/Square S2–S3, G1, and S4 were not run. No graph, target, dθ
+checkpoint, or policy run was produced. The v2.0 simulator-pose replay had a
+416.359 mm position-error p90; a simulator/demo state or frame-convention
+mismatch is a possible cause and was not investigated further, as requested.
+
+The twelve sampled per-frame CSVs (seed 0, four per worker skill) include
+settling frame, first movement, closing start, and grasp frame columns:
+
+- Better: `outputs/robomimic/can_mh/v20c/event_samples/better_026.csv`, `better_150.csv`, `better_162.csv`, `better_182.csv`
+- Okay: `outputs/robomimic/can_mh/v20c/event_samples/okay_101.csv`, `okay_117.csv`, `okay_264.csv`, `okay_280.csv`
+- Worse: `outputs/robomimic/can_mh/v20c/event_samples/worse_204.csv`, `worse_212.csv`, `worse_221.csv`, `worse_244.csv`
+
+Artifacts and stage logs are under `outputs/robomimic/can_mh/v20c/`; the
+superseded first coordinate assumption is retained in
+`intermediate/first_coordinate_assumption/`. Commands are in
+[RUN_v2.0c.md](RUN_v2.0c.md).
+
+### Commits, clean state, memory, and timing
+
+| Stage | Root execution commit | `git_dirty` at start |
+|---|---|---|
+| Initial Can S1 run | `26f3fd6` | `false` in root, QC, FQL, DQC |
+| Final Can S1 coordinate audit | `573611e` | `false` in root, QC, FQL, DQC |
+
+QC stayed clean at `66eb7f7`; FQL was clean and detached at `e8cd16e` (equal to
+`origin/master`); DQC stayed clean at `341c529`. v2.0c root commits are
+`26f3fd6 Correct robomimic events for v2.0c` and
+`573611e Audit v2.0c relative position conventions`. No submodule was modified.
+`py_compile` and `git diff --check` passed; pytest was not run.
+
+Before both S1 processes `free -g` showed 15 GiB total and 11 GiB available.
+Each ran alone in a user systemd scope with
+`MemoryMax=min(40% × MemAvailable, 12 GiB)`, a one-second RSS watcher, and
+`/usr/bin/time -v`; XLA preallocation was disabled. Neither run wrote an RSS
+abort record.
+
+| S1 attempt | MemAvailable | MemoryMax | Wall time | Max RSS | Exit |
+|---|---:|---:|---:|---:|---:|
+| Initial coordinate assumption (event result superseded for transform audit) | 12,300,075,008 B | 4,920,030,003 B (4.582 GiB) | 7.07 s | 1,242,544 KiB | 2 (80% event gate) |
+| Final coordinate-convention audit | 12,309,663,744 B | 4,923,865,497 B (4.586 GiB) | 7.07 s | 1,248,164 KiB | 2 (80% event gate) |
+
 ## push 명령
 
 - QC (`graph-critic`): `66eb7f7 Add v2.0 robomimic BC evaluation and target checks`.
 - FQL (`master`): 변경 없음; detached at `e8cd16eb490332924dfa2492097219f181765933`, equal to `origin/master`.
 - DQC (`graph-critic`): 변경 없음.
 - Root (`quasi_develop`) pending commits:
+  - `573611e Audit v2.0c relative position conventions`
+  - `26f3fd6 Correct robomimic events for v2.0c`
+  - `636b31a List v2.0b pending push commits`
   - `107a23c Record v2.0b robomimic S1 gate results`
   - `041dc2d Count v2.0b grasp predicates separately from primitives`
   - `900c7a9 Revise robomimic grasp events for v2.0b`
@@ -242,7 +350,7 @@ commands are in [RUN_v2.0b.md](RUN_v2.0b.md).
   - `4cbd490 Add v1.9f checkpoint diagnostics`
   - `96db121 Record v1.9e robot-conditioned graph results`
   - `18c21ef Implement v1.9e robot-conditioned layout potentials`
-  - The report-list update commit is current `HEAD`; its exact hash and title appear in the command output below.
+  - `636b31a` is the earlier v2.0b report-list update. This v2.0c report commit is current `HEAD`; its exact hash and title appear in the root command output below.
 
 ```bash
 cd /home/url/graphcritic/third_party/qc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic

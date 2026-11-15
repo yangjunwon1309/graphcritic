@@ -211,6 +211,144 @@ for TASK in 1 2; do
 done
 ```
 
+## 9. v1.9e — robot-conditioned stationary potentials and task-1 QC run
+
+This continuation writes only under `v19e/`. It reuses the fixed 40k robot
+dθ checkpoint, v1.8b node graphs, v1.9 primitives, and v1.9d height-aware
+layout costs. The old v1.9d graphs and targets remain unchanged. D5 is measured
+before and after the change; QC graph task 1 runs once regardless of those
+measurements. All stages run sequentially in separate `systemd-run` scopes,
+with `MemoryMax=min(40% of MemAvailable, 12 GiB)`, a 1-second RSS watchdog,
+and `/usr/bin/time -v`. QC also disables XLA client preallocation.
+
+```bash
+set -euo pipefail
+ROOT=/home/url/graphcritic
+PY=$ROOT/.pixi/envs/bench/bin/python
+DATA=/home/url/.ogbench/data/cube-double-play-v0.npz
+V=$ROOT/outputs/cube-double-play/v19
+VE=$V/v19e
+V18=$ROOT/outputs/cube-double-play/v18/v18b
+VD=$V/v19d
+STATE=$ROOT/outputs/cube-double-play/v18/dtheta_robot_window5_r40k/step_040000
+PRIM=$V/primitives/primitives.npz
+mkdir -p "$VE/logs"
+free -g | tee "$VE/free_before_v19e.txt"
+AVAILABLE_KB=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)
+CAP_BYTES=$("$PY" -c 'import sys; a=int(sys.argv[1])*1024; print(min(int(a*.40),12*1024**3))' "$AVAILABLE_KB")
+printf 'MemAvailable_kB=%s MemoryMax_bytes=%s MemoryMax_GiB=%.3f\n' \
+  "$AVAILABLE_KB" "$CAP_BYTES" "$((CAP_BYTES / 1073741824))" | tee "$VE/memory_cap.txt"
+```
+
+Measure the old graph's D5 values for task 1 and task 2 without training.
+
+```bash
+set -euo pipefail
+for TASK in 1 2; do
+  /usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
+    "$PY" "$ROOT/experiments/v19e_diagnostics.py" \
+      --cube-double-dataset "$DATA" --graph-root "$VD/graphs" --task "$TASK" \
+      --memory-cap-bytes "$CAP_BYTES" --out "$VE/d5_before_task${TASK}.json" \
+      2>&1 | tee "$VE/logs/D5-before-task${TASK}.time.log"
+done
+```
+
+Build robot-conditioned potentials and reset-start costs for each task in its
+own process. The builder limits each source node to the 16 applicable
+primitives with smallest `T_manip + 10.5 + C_layout(L′)`, predicts only
+`dθ≤80` candidates, and flushes pair distances to a memory-mapped NPY file in
+65,536-pair batches. Nodes without a qualifying pair receive the prior
+`C_layout + 10.5` fallback when that layout has finite cost.
+
+```bash
+set -euo pipefail
+for TASK in 1 2; do
+  /usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
+    env JAX_PLATFORMS=cuda XLA_PYTHON_CLIENT_PREALLOCATE=false \
+    "$PY" "$ROOT/experiments/v19e_potential.py" \
+      --cube-double-dataset "$DATA" --primitives "$PRIM" \
+      --layout-graph "$VD/layout/task${TASK}" \
+      --reference-graph "$V18/graphs/task${TASK}" --checkpoint "$STATE" \
+      --task "$TASK" --memory-cap-bytes "$CAP_BYTES" --out "$VE/potentials/task${TASK}" \
+      2>&1 | tee "$VE/logs/potential-task${TASK}.time.log"
+done
+```
+
+Resolve the unchanged v1.8b node graphs with those potentials. Use each task's
+gamma selected from its 50 reset-start costs in `potential_diagnostics.json`.
+
+```bash
+set -euo pipefail
+for TASK in 1 2; do
+  POTENTIALS="$VE/potentials/task${TASK}"
+  GAMMA=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["C_start"]["gamma_rule"]["selected"])' \
+    "$POTENTIALS/potential_diagnostics.json")
+  /usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
+    "$PY" "$ROOT/experiments/build_v19e_graph.py" \
+      --cube-double-dataset "$DATA" --reference-graph "$V18/graphs/task${TASK}" \
+      --layout-potential "$POTENTIALS/layout_potential.npz" --task "$TASK" \
+      --gamma "$GAMMA" --transplant-penalty 10.5 \
+      --memory-cap-bytes "$CAP_BYTES" --out "$VE/graphs/task${TASK}" \
+      2>&1 | tee "$VE/logs/graph-task${TASK}.time.log"
+done
+```
+
+Measure post-change D5, then validate both graph hashes and target dataset IDs,
+graph hashes, row counts, and loss masks. The shortest task-1 start route in
+the potential report records the selected first primitive and the following
+`C_layout` route.
+
+```bash
+set -euo pipefail
+for TASK in 1 2; do
+  /usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
+    "$PY" "$ROOT/experiments/v19e_diagnostics.py" \
+      --cube-double-dataset "$DATA" --graph-root "$VE/graphs" --task "$TASK" \
+      --memory-cap-bytes "$CAP_BYTES" --out "$VE/d5_after_task${TASK}.json" \
+      2>&1 | tee "$VE/logs/D5-after-task${TASK}.time.log"
+done
+/usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
+  "$PY" "$ROOT/experiments/validate_v19d_artifacts.py" \
+    --graph-root "$VE/graphs" --memory-cap-bytes "$CAP_BYTES" \
+    --out "$VE/target_validation.json" \
+    2>&1 | tee "$VE/logs/target-validation.time.log"
+```
+
+Run exactly one QC graph job: task 1, seed 0, 300k updates. It uses the gamma
+selected for task 1, 25k-step evaluations, 50 episodes, and best-of-32.
+
+```bash
+set -euo pipefail
+cd "$ROOT/third_party/qc"
+TASK=1
+ENV=cube-double-play-singletask-task1-v0
+TARGET="$VE/graphs/task1"
+POTENTIALS="$VE/potentials/task1"
+DATASET_ID=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["config"]["dataset_id"])' "$TARGET/targets.json")
+GAMMA=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["C_start"]["gamma_rule"]["selected"])' "$POTENTIALS/potential_diagnostics.json")
+/usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
+  env MUJOCO_GL=egl WANDB_MODE=offline JAX_PLATFORMS=cuda \
+      XLA_PYTHON_CLIENT_PREALLOCATE=false PYTHONPATH="$ROOT:$ROOT/third_party/qc" \
+  "$PY" "$ROOT/experiments/v19_run_with_watch.py" \
+    --stage S5-QC-graph-task1 --memory-cap-bytes "$CAP_BYTES" \
+    --abort-json "$VE/runs/QC_graph/task1/seed0/memory_abort.json" -- \
+    /usr/bin/time -v "$PY" main.py \
+      --run_group=v19e-cube-t1-qc-graph-s0 \
+      --agent.actor_type=best-of-n --agent.actor_num_samples=32 \
+      --agent.action_chunking=True --agent.critic_mode=graph \
+      --agent.graph_target_kind=discounted --agent.graph_target_unit=steps \
+      --agent.graph_target_gamma="$GAMMA" --agent.discount="$GAMMA" \
+      --agent.alpha=100 --agent.batch_size=256 --agent.lr=0.0003 \
+      --agent.num_qs=2 --agent.layer_norm=True --agent.q_agg=mean \
+      --env_name="$ENV" --ogbench_dataset_path="$DATA" --sparse=False \
+      --discount="$GAMMA" --horizon_length=5 \
+      --offline_steps=300000 --online_steps=0 --eval_interval=25000 \
+      --eval_episodes=50 --save_interval=25000 --seed=0 \
+      --graph_targets="$TARGET/targets.npz" --graph_dataset_id="$DATASET_ID" \
+      --save_dir="$VE/runs/QC_graph/task1/seed0" \
+      2>&1 | tee "$VE/logs/QC-graph-task1.time.log"
+```
+
 ## 6. v1.9b — expanded transplant path audit and layout rebuild
 
 This continuation includes the complete recorded gripper XY approach in the

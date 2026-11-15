@@ -100,19 +100,41 @@ def _data_consistency(data: RobomimicMH, events_b) -> dict:
     eef_pos = obs[:, :3]
     delta_world = object_pos - eef_pos
     relative_raw = obs[:, 16:19]
-    relative_world = rotate_vector_xyzw(obs[:, 3:7], relative_raw)
-    direct_error = np.linalg.norm(relative_world - delta_world, axis=1)
-    inverse_error = np.linalg.norm(-relative_world - delta_world, axis=1)
-    direct_p50 = float(np.quantile(direct_error, .5))
-    inverse_p50 = float(np.quantile(inverse_error, .5))
-    if direct_p50 <= inverse_p50:
-        chosen_world = relative_world
-        convention = "EEF-to-object translation in EEF coordinates; R_eef @ obs[16:19] ≈ object_position - eef_position"
-        chosen_error = direct_error
-    else:
-        chosen_world = -relative_world
-        convention = "object-to-EEF translation in EEF coordinates; -R_eef @ obs[16:19] ≈ object_position - eef_position"
-        chosen_error = inverse_error
+    q_xyzw = obs[:, 3:7]
+    hypotheses: dict[str, np.ndarray] = {
+        "world_direct": relative_raw,
+        "world_inverse": -relative_raw,
+        "eef_xyzw_rotation_direct": rotate_vector_xyzw(q_xyzw, relative_raw),
+        "eef_xyzw_rotation_inverse": -rotate_vector_xyzw(q_xyzw, relative_raw),
+        "eef_xyzw_inverse_rotation_direct": rotate_vector_xyzw(np.column_stack((-q_xyzw[:, :3], q_xyzw[:, 3])), relative_raw),
+        "eef_xyzw_inverse_rotation_inverse": -rotate_vector_xyzw(np.column_stack((-q_xyzw[:, :3], q_xyzw[:, 3])), relative_raw),
+    }
+    q_wxyz_reordered = q_xyzw[:, [1, 2, 3, 0]]
+    hypotheses.update({
+        "eef_wxyz_rotation_direct": rotate_vector_xyzw(q_wxyz_reordered, relative_raw),
+        "eef_wxyz_rotation_inverse": -rotate_vector_xyzw(q_wxyz_reordered, relative_raw),
+        "eef_wxyz_inverse_rotation_direct": rotate_vector_xyzw(np.column_stack((-q_wxyz_reordered[:, :3], q_wxyz_reordered[:, 3])), relative_raw),
+        "eef_wxyz_inverse_rotation_inverse": -rotate_vector_xyzw(np.column_stack((-q_wxyz_reordered[:, :3], q_wxyz_reordered[:, 3])), relative_raw),
+    })
+    hypothesis_errors = {
+        key: np.linalg.norm(value - delta_world, axis=1)
+        for key, value in hypotheses.items()
+    }
+    best_name = min(hypothesis_errors, key=lambda key: float(np.quantile(hypothesis_errors[key], .5)))
+    chosen_world = hypotheses[best_name]
+    chosen_error = hypothesis_errors[best_name]
+    convention = {
+        "world_direct": "world-frame translation, EEF-to-object direction",
+        "world_inverse": "world-frame translation, object-to-EEF direction",
+        "eef_xyzw_rotation_direct": "EEF-frame translation, xyzw EEF quaternion, R_eef @ rel, EEF-to-object direction",
+        "eef_xyzw_rotation_inverse": "EEF-frame translation, xyzw EEF quaternion, R_eef @ rel, object-to-EEF direction",
+        "eef_xyzw_inverse_rotation_direct": "EEF-frame translation, xyzw EEF quaternion, R_eef.T @ rel, EEF-to-object direction",
+        "eef_xyzw_inverse_rotation_inverse": "EEF-frame translation, xyzw EEF quaternion, R_eef.T @ rel, object-to-EEF direction",
+        "eef_wxyz_rotation_direct": "EEF-frame translation, wxyz EEF quaternion, R_eef @ rel, EEF-to-object direction",
+        "eef_wxyz_rotation_inverse": "EEF-frame translation, wxyz EEF quaternion, R_eef @ rel, object-to-EEF direction",
+        "eef_wxyz_inverse_rotation_direct": "EEF-frame translation, wxyz EEF quaternion, R_eef.T @ rel, EEF-to-object direction",
+        "eef_wxyz_inverse_rotation_inverse": "EEF-frame translation, wxyz EEF quaternion, R_eef.T @ rel, object-to-EEF direction",
+    }[best_name]
     transport_changes = []
     window_count = 0
     for event in events_b:
@@ -120,8 +142,20 @@ def _data_consistency(data: RobomimicMH, events_b) -> dict:
             continue
         lo, hi = map(int, data.demo_offsets[event.demo_id:event.demo_id + 2])
         local_obs = np.asarray(data.observations[lo:hi], dtype=np.float64)
-        rel = rotate_vector_xyzw(local_obs[:, 3:7], local_obs[:, 16:19])
-        if convention.startswith("object-to-EEF"):
+        local_rel = local_obs[:, 16:19]
+        local_q = local_obs[:, 3:7]
+        if best_name.startswith("world_"):
+            rel = local_rel
+        elif "wxyz" in best_name:
+            local_q = local_q[:, [1, 2, 3, 0]]
+            if "inverse_rotation" in best_name:
+                local_q = np.column_stack((-local_q[:, :3], local_q[:, 3]))
+            rel = rotate_vector_xyzw(local_q, local_rel)
+        else:
+            if "inverse_rotation" in best_name:
+                local_q = np.column_stack((-local_q[:, :3], local_q[:, 3]))
+            rel = rotate_vector_xyzw(local_q, local_rel)
+        if best_name.endswith("inverse"):
             rel = -rel
         # Use only the part after a detected grasp and before success/end.
         begin = int(event.grasp_row)
@@ -139,9 +173,12 @@ def _data_consistency(data: RobomimicMH, events_b) -> dict:
             {"field": "relative quaternion (xyzw)", "slice": "obs[19:23]", "dim": 4},
         ],
         "relative_translation_coordinate_and_direction": convention,
-        "rotated_relative_error_m_p50_p99": [float(np.quantile(chosen_error, .5)), float(np.quantile(chosen_error, .99))],
-        "direct_sign_error_m_p50_p99": [direct_p50, float(np.quantile(direct_error, .99))],
-        "inverse_sign_error_m_p50_p99": [inverse_p50, float(np.quantile(inverse_error, .99))],
+        "best_coordinate_hypothesis": best_name,
+        "best_hypothesis_error_m_p50_p99": [float(np.quantile(chosen_error, .5)), float(np.quantile(chosen_error, .99))],
+        "all_coordinate_hypothesis_errors_m_p50_p99": {
+            name: [float(np.quantile(error, .5)), float(np.quantile(error, .99))]
+            for name, error in hypothesis_errors.items()
+        },
         "world_eef_object_distance_m_p50_p99": [
             float(np.quantile(np.linalg.norm(delta_world, axis=1), .5)),
             float(np.quantile(np.linalg.norm(delta_world, axis=1), .99)),

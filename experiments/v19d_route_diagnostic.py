@@ -16,8 +16,22 @@ for entry in (str(ROOT), str(Path(__file__).resolve().parent)):
 import numpy as np
 from graphcritic.bridges.layout_graph import GRID_M, STACKED_ON_0, STACKED_ON_1, support_states, xy_to_cell
 from graphcritic.envs.ogbench_cube import split_observation
-from v19c_diagnostics import _cell_ids_allow_missing
 from v19_memory import RSSWatch
+
+
+def _cell_ids_allow_missing(vocab: np.ndarray, query: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    cells = np.asarray(vocab, dtype=np.int32)
+    points = np.asarray(query, dtype=np.int32).reshape(-1, 2)
+    xmin, ymin = int(np.min(cells[:, 0])), int(np.min(cells[:, 1]))
+    stride = int(np.max(cells[:, 1])) - ymin + 1
+    keys = (cells[:, 0].astype(np.int64) - xmin) * stride + (cells[:, 1].astype(np.int64) - ymin)
+    query_keys = (points[:, 0].astype(np.int64) - xmin) * stride + (points[:, 1].astype(np.int64) - ymin)
+    indices = np.searchsorted(keys, query_keys)
+    found = indices < len(keys)
+    found &= keys[np.minimum(indices, len(keys) - 1)] == query_keys
+    indices = indices.astype(np.int32, copy=False)
+    indices[~found] = -1
+    return indices, found
 
 
 def _find_cost(layout, cells0, cells1, state_indices, costs):

@@ -59,9 +59,10 @@ systemd-run --user --scope -p "MemoryMax=${CAP_BYTES}B" \
   > "$V/logs/${VARIANT}_${STAGE}.time.log" 2>&1
 ```
 
-Run graph first, then G1 for each variant. Every pre-movement evaluation state
-uses its direct φ; if no switching candidate supplied a φ, that state is
-unmatched. QC training is allowed only after the requested G1 gate passes and
-a finite evaluation-start cost exists for the required discount selection.
-The graph stage records an empty source-node set and omits target construction
-when that start-cost prerequisite is absent.
+Run graph first. Every pre-movement evaluation state uses its direct φ; if no
+switching candidate supplied a φ, that state is unmatched. If the saved V1 and
+V2 graph arrays are byte-identical, one G1 run can serve both variants and the
+reuse must be recorded. QC training is allowed only after the requested G1
+gate passes and a finite evaluation-start cost exists for the required
+discount selection. The graph stage records an empty source-node set and omits
+target construction when that start-cost prerequisite is absent.

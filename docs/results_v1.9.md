@@ -531,17 +531,164 @@ Other v1.9d artifacts: `g2_height_aware.json`, `layout/task{1,2}/`,
 `target_validation.json`, `logs/`, and `memory_cap.txt` under
 `outputs/cube-double-play/v19/v19d/`. Commands are in [RUN_v1.9.md](RUN_v1.9.md).
 
+
+## v1.9e continuation — robot-conditioned stationary potentials
+
+This continuation reused the fixed dθ checkpoint at
+outputs/cube-double-play/v18/dtheta_robot_window5_r40k/step_040000, the
+v1.8b node graphs, v19 primitives, and v1.9d layout graphs. New outputs are
+under outputs/cube-double-play/v19/v19e/. The v1.9d artifacts were not
+overwritten.
+
+### Commits, clean state, and checks
+
+| Item | Result |
+|---|---|
+| Root implementation and runbook commit | 18c21ef0d4f14667928aabe5ad8968385d4a6ccc |
+| Root execution commit for all v1.9e stages | 18c21ef0d4f14667928aabe5ad8968385d4a6ccc |
+| QC execution commit | f12e624ff62a23c77366e751832361fe8a017f79 |
+| FQL execution revision | e8cd16eb490332924dfa2492097219f181765933 (detached) |
+| DQC execution commit | 341c52956ac445238cf95d71817451c4531efd7e |
+| git_dirty at stage starts | false in root, QC, FQL, and DQC |
+| Tests | pytest not run |
+| Static checks | py_compile for the three v1.9e scripts and git diff --check passed |
+| Submodule changes | None |
+
+A cap-wrapper invocation initially parsed the wrong free-memory field and exited
+before launching a v1.9e Python process. The corrected wrapper was used for
+all stages; no experiment output was produced by the failed invocation.
+
+### Memory policy and stage timings
+
+Before execution, free -g reported 15 GiB total and 11 GiB available
+(MemAvailable=12,025,896 KiB). The per-process MemoryMax was
+4,925,807,001 bytes (4.588 GiB), calculated as min(40% of available RAM,
+12 GiB). Each stage ran in its own systemd user scope with a 1-second RSS
+watcher and /usr/bin/time -v. No RSS watchdog abort record was written.
+
+| Stage | Wall time | Maximum RSS (KiB) | Exit |
+|---|---:|---:|---:|
+| D5 before, task 1 | 6.83 s | 1,358,248 | 0 |
+| D5 before, task 2 | 6.71 s | 1,358,096 | 0 |
+| Robot-conditioned potentials, task 1 | 48.42 s | 2,769,820 | 0 |
+| Robot-conditioned potentials, task 2 | 49.63 s | 2,770,960 | 0 |
+| Combined graph and target, task 1 | 7.90 s | 1,327,996 | 0 |
+| Combined graph and target, task 2 | 8.01 s | 1,328,884 | 0 |
+| D5 after, task 1 | 6.79 s | 1,358,516 | 0 |
+| D5 after, task 2 | 6.81 s | 1,357,468 | 0 |
+| Target reload validation | 0.47 s | 105,760 | 0 |
+| QC graph, task 1, 300k and 12 evaluations | 25:00.72 | 2,906,188 | 0 |
+
+The QC run used actor_type=best-of-n, actor_num_samples=32, alpha=100,
+batch_size=256, discount=0.995, seed=0, sparse=false, and 300,000 updates.
+The graph target was discounted, h=5; evaluations used 50 episodes every
+25,000 updates.
+
+### D5 — within-layout cost variation and approach segments
+
+Within-layout standard deviations use noncontact stationary graph nodes,
+grouped by the same two cube cells and support states. The approach analysis
+uses chunk-boundary nodes with a stationary cube within 40 frames before
+contact. Each approach bin contains the same number of nodes in both versions.
+
+| Task | Graph | Groups with ≥2 nodes | Groups with ≥2 finite C | Within-group C std p50 / p90 | Fraction std <1 | Approach nodes | Spearman: remaining frames vs C |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | v1.9d before | 10,975 | 10,895 | 0.0000 / 12.9099 | 0.541349 | 85,994 | 0.031301 |
+| 1 | v1.9e after | 10,975 | 10,895 | 9.9064 / 19.2265 | 0.012483 | 85,994 | 0.004649 |
+| 2 | v1.9d before | 10,975 | 10,895 | 0.0000 / 12.9099 | 0.550252 | 85,994 | 0.033812 |
+| 2 | v1.9e after | 10,975 | 10,895 | 9.5192 / 18.7945 | 0.011932 | 85,994 | 0.007536 |
+
+Mean C by remaining-frames bin:
+
+| Task | Remaining frames | Nodes | v1.9d C mean | v1.9e C mean |
+|---:|---:|---:|---:|---:|
+| 1 | 0–10 | 20,149 | 391.2069 | 387.3885 |
+| 1 | 10–20 | 22,363 | 394.2792 | 390.4671 |
+| 1 | 20–30 | 21,437 | 396.6339 | 388.4543 |
+| 1 | 30–40 | 22,045 | 398.5117 | 389.0218 |
+| 2 | 0–10 | 20,149 | 390.5839 | 386.2191 |
+| 2 | 10–20 | 22,363 | 393.6182 | 389.4708 |
+| 2 | 20–30 | 21,437 | 395.8789 | 387.5437 |
+| 2 | 30–40 | 22,045 | 397.7599 | 388.3479 |
+
+### Robot-conditioned potential statistics
+
+The top-16 primitive candidates are ranked by T_manip + 10.5 + C_layout.
+For candidates with dθ ≤80, the assigned potential is the minimum dθ + v.
+Rows without a qualifying candidate use the fallback C_layout + 10.5.
+
+| Task | Placement-event nodes with potential | Stationary nodes | Stationary nodes with finite potential | dθ-selected nodes | Fallback nodes | Fallback / stationary | Selected dθ p50 / p90 |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1,950 | 102,789 | 84,547 | 82,954 | 1,593 | 1.5498% | 23.3304 / 58.4092 |
+| 2 | 1,950 | 102,789 | 84,547 | 82,979 | 1,568 | 1.5255% | 23.2238 / 58.2656 |
+
+Unique graph nodes receiving a potential, including placement events, were
+86,497 for both tasks. Fallback was 1.8842% of finite-potential stationary
+nodes for task 1 and 1.8546% for task 2.
+
+### G4 — direct reset costs and shortest route
+
+All 50 reset starts per task had a finite direct C_start; none were unreachable
+or out of vocabulary. Ratios use the specified QC TD median episode lengths
+(64 frames for task 1 and 140 frames for task 2).
+
+| Task | Reachable starts | Unreachable / OOV | C_start p10 / p50 / p90 | C_start p50 / TD success p50 | γ |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 50/50 | 0 / 0 | 161.331 / 201.651 / 269.991 | 3.151× (TD p50 64) | 0.995 |
+| 2 | 50/50 | 0 / 0 | 433.830 / 440.741 / 469.788 | 3.148× (TD p50 140) | 0.999 |
+
+For task 1 seed 0, the first shortest-route primitive was 6375 and moved
+cube 1. The layout route contained two primitives, IDs 6375 and 1621; it did
+not move cube 0 first.
+
+### Combined graphs and h=5 discounted targets
+
+Target statistics are over loss-mask rows. Normalized target quantiles are
+y × (1−γ). Capped fraction is source=2 among loss-mask rows. Target NPZ SHA256
+is the file checksum; target content hash is the metadata value in targets.json.
+
+| Task | γ | Graph hash | Reachability | Valid / loss mask | Capped | y mean / p50 / p90 / max | (1−γ)y p10 / p50 / p90 | Data / bridge / layout route nodes | Target NPZ SHA256 | Target content hash |
+|---:|---:|---|---:|---|---:|---|---|---|---|---|
+| 1 | 0.995 | 1d04d429f13f903187f2ad15947659e6cff94a57f407dabb2de3518649956d7b | 0.987387 | 0.996 / 0.996 | 0.012677 | 172.0625 / 174.9564 / 185.2019 / 200 | 0.775901 / 0.874782 / 0.926009 | 0.484% / 4.880% / 94.636% | e0e769e3384c3b2d16d3096b51d4b5a7be191767e58f04f62886f7eb9998291f | 094d6d69550d6c31b241bd005fa97691e92ee3c2ad9863192796a98d54b0da14 |
+| 2 | 0.999 | 369fc31b0e76aa0faec33879b308c15a3bc1ed0776ce5dcd2c9e82ea507d2600 | 0.987478 | 0.996 / 0.996 | 0.012585 | 341.5773 / 338.3977 / 402.3654 / 1,000 | 0.258933 / 0.338398 / 0.402365 | 0.730% / 5.320% / 93.950% | 90dd4e2457e3ccfbf458492598888ec869cdc8141844616124e999b870888464 | 9a9c90b49b56fc9e55375bbd691488d5c89b8bcc82cf321d0775aad2832eba63 |
+
+Both target artifacts loaded successfully with expected task dataset IDs,
+graph hashes, h=5, gamma, and 1,000,000 rows.
+
+### QC graph task 1 performance
+
+Evaluations used 50 episodes at each checkpoint. Final success is the mean of
+the last four evaluations (225k–300k); AUC is trapezoidal area normalized over
+25k–300k. Threshold steps use strict success > threshold comparisons.
+
+| Method | Success 25k / 50k / 75k / 100k / 125k / 150k / 175k / 200k / 225k / 250k / 275k / 300k | Last 4 mean | First >0.5 / >0.9 | AUC | Final critic loss | Final graph-target Spearman | Elapsed wall time |
+|---|---|---:|---|---:|---:|---:|---:|---:|
+| QC graph v1.9e, task 1 | 0.00 / 0.02 / 0.02 / 0.02 / 0.00 / 0.04 / 0.04 / 0.16 / 0.16 / 0.14 / 0.10 / 0.12 | 0.130 | — / — | 0.06909 | 1.501466 | 0.996143 | 25:00.72 |
+| QC TD v1.8b, task 1 | — | 0.755 | — | — | — | — | Existing run |
+| QC graph v1.8b, task 1 | — | 0.145 | — | — | — | — | Existing run |
+| QC graph v1.9d, task 1 | — | 0.090 | — | — | — | — | Existing run |
+
+Run directory:
+outputs/cube-double-play/v19/v19e/runs/QC_graph/task1/seed0/qc/v19e-cube-t1-qc-graph-s0/cube-double-play-singletask-task1-v0/sd00020261115_140100/
+
+Other artifacts: d5_before_task{1,2}.json, d5_after_task{1,2}.json,
+potentials/task{1,2}/, graphs/task{1,2}/, target_validation.json,
+logs/, and memory_cap.txt under outputs/cube-double-play/v19/v19e/.
+Run commands are in RUN_v1.9.md.
+
 ## Push 명령
 
-- QC (`graph-critic`): 변경 없음.
-- FQL (`master`): 변경 없음; detached at
-  `e8cd16eb490332924dfa2492097219f181765933`, equal to `origin/master`.
-- DQC (`graph-critic`): 변경 없음.
-- Root (`quasi_develop`) pending implementation commits: `8bc4893 Extend v1.9 transplant clearance to effector path`; `205c69d Apply effector clearance in v1.9 layout search`; `2de526a Use versioned v1.9b layout output path`; `d138b12 Match v1.9 starts by upper layout cells`; `5512105 Record v1.9b G4 gate results`; `58d2448 Implement v1.9c direct layout potentials and diagnostics`; `1af45f4 Match v1.9c replay control success definitions`; `e35fb63 Record v1.9c direct layout gate results`; `71dc663 Implement v1.9d height-aware cube paths`; `446501d Fix height-aware layout bitset cleanup`; `fa58297 Fix v1.9d route cell lookup`; `12ee9fb Report v1.9d route start and goal layouts`; `aba8734 Fix v1.9d target row validation`. The results-report commit is the current root `HEAD` and is listed by the command below.
+- QC (graph-critic): 변경 없음.
+- FQL (master): 변경 없음; detached at
+  e8cd16eb490332924dfa2492097219f181765933, equal to origin/master.
+- DQC (graph-critic): 변경 없음.
+- Root (quasi_develop) pending commits:
+  - 18c21ef Implement v1.9e robot-conditioned layout potentials
+  - this results-report commit
 
-```bash
-cd /home/url/graphcritic/third_party/qc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic
-cd /home/url/graphcritic/third_party/fql && git status -sb && git log --oneline origin/master..HEAD && git push origin master
-cd /home/url/graphcritic/third_party/dqc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic
-cd /home/url/graphcritic && git status -sb && git log --oneline origin/quasi_develop..HEAD && git push origin quasi_develop
-```
+Commands to run manually, in the required repository order:
+
+    cd /home/url/graphcritic/third_party/qc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic
+    cd /home/url/graphcritic/third_party/fql && git status -sb && git log --oneline origin/master..HEAD && git push origin master
+    cd /home/url/graphcritic/third_party/dqc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic
+    cd /home/url/graphcritic && git status -sb && git log --oneline origin/quasi_develop..HEAD && git push origin quasi_develop

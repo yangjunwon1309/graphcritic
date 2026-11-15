@@ -59,7 +59,9 @@ systemd-run --user --scope -p "MemoryMax=${CAP_BYTES}B" \
   > "$V/logs/${VARIANT}_${STAGE}.time.log" 2>&1
 ```
 
-Run graph first, then G1 for each variant. QC training is allowed only for a
-task with a passing G1 gate and a finite evaluation-start cost from which the
-discount can be selected. The graph stage records a missing source-node set
-and omits target construction when that start-cost prerequisite is absent.
+Run graph first, then G1 for each variant. Every pre-movement evaluation state
+uses its direct φ; if no switching candidate supplied a φ, that state is
+unmatched. QC training is allowed only after the requested G1 gate passes and
+a finite evaluation-start cost exists for the required discount selection.
+The graph stage records an empty source-node set and omits target construction
+when that start-cost prerequisite is absent.

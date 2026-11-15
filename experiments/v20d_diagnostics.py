@@ -656,12 +656,11 @@ def _g1_for_graph(task: str, variant: str, watch: RSSWatch) -> dict:
         sampled = np.arange(0, len(obs), WINDOW, dtype=np.int64)
         first_move = record["first_move_frame"]
         first_success = int(record["first_success_frame"])
-        pre_set = set(int(x) for x in record["pre_move_node_frames"])
         values: list[float | None] = []
         phases: list[str] = []
         for row in sampled:
             global_row = lo + int(row)
-            if int(row) in pre_set:
+            if first_move is not None and int(row) < int(first_move):
                 c_value = float(phi[global_row]) if np.isfinite(phi[global_row]) else None
             elif object_tree is None:
                 c_value = None

@@ -129,6 +129,7 @@ def evaluate(args: argparse.Namespace) -> dict:
     qpos_all: list[np.ndarray] = []
     qvel_all: list[np.ndarray] = []
     phase_all: list[np.ndarray] = []
+    success_all: list[np.ndarray] = []
     episode_offsets = [0]
     success_count = 0
     unwrapped = env.unwrapped
@@ -149,6 +150,7 @@ def evaluate(args: argparse.Namespace) -> dict:
             ep_qpos: list[np.ndarray] = [qpos]
             ep_qvel: list[np.ndarray] = [qvel]
             ep_phase: list[int] = [PHASES["approach"]]
+            ep_success: list[bool] = [bool(getattr(unwrapped, "_success", False))]
             grasp_steps: list[int] = []
             release_errors: list[float] = []
             release_distances: list[float] = []
@@ -182,7 +184,7 @@ def evaluate(args: argparse.Namespace) -> dict:
                     ever_grasped = True
                 prior_grasp_active = grasp_active
                 cube0_left_goal |= bool(np.linalg.norm(cubes[0] - goals[0]) > 0.04)
-                success |= bool(float(reward) > 0.5)
+                success |= bool(getattr(unwrapped, "_success", False))
                 phase = (PHASES["transport"] if grasp_active else
                          PHASES["other"] if ever_grasped else PHASES["approach"])
                 ep_obs.append(observation.copy())
@@ -190,6 +192,7 @@ def evaluate(args: argparse.Namespace) -> dict:
                 ep_qpos.append(qpos)
                 ep_qvel.append(qvel)
                 ep_phase.append(phase)
+                ep_success.append(bool(getattr(unwrapped, "_success", False)))
 
             timed_out = bool(truncated)
             classification = _classify_episode(
@@ -206,6 +209,7 @@ def evaluate(args: argparse.Namespace) -> dict:
             qpos_all.append(ep_qpos_array)
             qvel_all.append(ep_qvel_array)
             phase_all.append(ep_phase_array)
+            success_all.append(np.asarray(ep_success, dtype=np.uint8))
             episode_offsets.append(episode_offsets[-1] + len(ep_obs_array))
             episodes.append({
                 "seed": seed,
@@ -231,6 +235,7 @@ def evaluate(args: argparse.Namespace) -> dict:
         flat_qpos = np.concatenate(qpos_all, axis=0)
         flat_qvel = np.concatenate(qvel_all, axis=0)
         flat_phase = np.concatenate(phase_all, axis=0)
+        flat_success = np.concatenate(success_all, axis=0)
         _, cubes, effector = _observation_fields(flat_obs[0])
         del cubes, effector
         all_contact = flat_obs[:, 18] > 0.5
@@ -246,6 +251,7 @@ def evaluate(args: argparse.Namespace) -> dict:
             cube_positions_m=all_cubes.astype(np.float32),
             effector_positions_m=all_effector.astype(np.float32),
             phases=flat_phase,
+            task_success=flat_success,
             episode_offsets=np.asarray(episode_offsets, dtype=np.int64),
             episode_seeds=np.arange(args.episodes, dtype=np.int32),
         )
@@ -701,7 +707,7 @@ def _rollout_candidate(env, t_agent, seed: int, qpos: np.ndarray, qvel: np.ndarr
     for action in flat:
         obs, reward, terminated, truncated, _ = env.step(np.clip(action, -1.0, 1.0))
         total_steps += 1
-        success |= float(reward) > 0.5
+        success |= bool(getattr(env.unwrapped, "_success", False))
         done = bool(terminated or truncated)
         if success or done:
             return total_steps if success else 400
@@ -720,7 +726,7 @@ def _rollout_candidate(env, t_agent, seed: int, qpos: np.ndarray, qvel: np.ndarr
             np.clip(action_queue.pop(0), -1.0, 1.0)
         )
         total_steps += 1
-        success |= float(reward) > 0.5
+        success |= bool(getattr(env.unwrapped, "_success", False))
         if success:
             return total_steps
         if terminated or truncated:

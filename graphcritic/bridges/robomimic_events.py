@@ -15,6 +15,8 @@ GRID_M = 0.02
 STOP_POSITION_M = 0.002
 STOP_ROTATION_DEG = 2.0
 FIRST_MOVE_M = 0.005
+SETTLE_DELTA_M = 0.001
+SETTLE_FRAMES = 10
 CLOSE_DELTA = 1e-4
 YAW_BIN_DEG = 15.0
 
@@ -33,6 +35,8 @@ class DemoEvent:
     grasp_definition: str = "A"
     first_move: int | None = None
     grasp_row: int | None = None
+    settling_frame: int | None = None
+    pre_settle_max_displacement: float | None = None
 
 
 def normalize_quaternion(quat: np.ndarray) -> np.ndarray:
@@ -43,6 +47,18 @@ def normalize_quaternion(quat: np.ndarray) -> np.ndarray:
     if np.any(norm < 1e-12):
         raise ValueError("quaternion norm is zero")
     return q / norm
+
+
+def rotate_vector_xyzw(quat: np.ndarray, vector: np.ndarray) -> np.ndarray:
+    """Rotate vectors by normalized xyzw quaternions (broadcasting supported)."""
+    q = normalize_quaternion(np.asarray(quat, dtype=np.float64))
+    v = np.asarray(vector, dtype=np.float64)
+    if q.shape[:-1] != v.shape[:-1] or q.shape[-1] != 4 or v.shape[-1] != 3:
+        raise ValueError("quaternion and vector batch shapes must match")
+    xyz = q[..., :3]
+    w = q[..., 3:4]
+    # Equivalent to q * [v, 0] * conjugate(q), with fewer temporary arrays.
+    return v + 2.0 * np.cross(xyz, np.cross(xyz, v) + w * v)
 
 
 def quaternion_angle(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -86,11 +102,30 @@ def _opening(gripper_qpos: np.ndarray) -> np.ndarray:
     return qpos[..., 0] - qpos[..., 1]
 
 
-def _first_object_motion(position: np.ndarray) -> int | None:
+def _settling_frame(position: np.ndarray) -> tuple[int | None, float | None]:
+    """Return the end frame of the first ten-transition <1 mm settling run."""
+    pos = np.asarray(position, dtype=np.float64)
+    if len(pos) <= SETTLE_FRAMES:
+        return None, None
+    step = np.linalg.norm(np.diff(pos, axis=0), axis=1)
+    quiet = step < SETTLE_DELTA_M
+    if len(quiet) < SETTLE_FRAMES:
+        return None, None
+    windows = np.convolve(quiet.astype(np.int8), np.ones(SETTLE_FRAMES, dtype=np.int8), mode="valid")
+    starts = np.flatnonzero(windows == SETTLE_FRAMES)
+    if not len(starts):
+        return None, None
+    end_frame = int(starts[0] + SETTLE_FRAMES)
+    pre_settle = np.linalg.norm(pos[:end_frame + 1] - pos[0], axis=1)
+    return end_frame, float(np.max(pre_settle))
+
+
+def _first_object_motion(position: np.ndarray, *, after_frame: int = 0) -> int | None:
     if len(position) <= WINDOW:
         return None
     displacement = np.linalg.norm(position[WINDOW:] - position[:-WINDOW], axis=1)
-    hits = np.flatnonzero(displacement > FIRST_MOVE_M)
+    endpoints = np.arange(WINDOW, len(position))
+    hits = np.flatnonzero((displacement > FIRST_MOVE_M) & (endpoints >= int(after_frame)))
     return int(hits[0] + WINDOW) if len(hits) else None
 
 
@@ -100,7 +135,8 @@ def _closing_segment_starts(opening: np.ndarray) -> np.ndarray:
     return starts.astype(np.int64)
 
 
-def _event_for_definition(data: RobomimicMH, demo_id: int, definition: str) -> DemoEvent:
+def _event_for_definition(data: RobomimicMH, demo_id: int, definition: str, *,
+                          ignore_initial_settling: bool = False) -> DemoEvent:
     if definition not in {"A", "B"}:
         raise ValueError("grasp definition must be A or B")
     start, end = map(int, data.demo_offsets[demo_id:demo_id + 2])
@@ -110,21 +146,26 @@ def _event_for_definition(data: RobomimicMH, demo_id: int, definition: str) -> D
     first_success = int(first_success_rows[0]) if len(first_success_rows) else len(obs)
     obj = obs[:, 9:23]
     position = obj[:, :3]
-    first_move = _first_object_motion(position)
+    settling_frame, pre_settle_max = _settling_frame(position) if ignore_initial_settling else (0, None)
+    first_move = None if (ignore_initial_settling and settling_frame is None) else _first_object_motion(
+        position, after_frame=(int(settling_frame or 0) + WINDOW if ignore_initial_settling else 0)
+    )
     opening = _opening(obs[:, 7:9])
     close_segments = _closing_segment_starts(opening)
     if definition == "A":
-        close_hits = close_segments if first_move is None else close_segments[close_segments < first_move]
+        close_hits = close_segments[:0] if first_move is None else close_segments[close_segments < first_move]
         grasp_row = int(close_hits[0]) if len(close_hits) else None
         close_start = grasp_row
     else:
         # The B definition combines a low opening percentile with object motion
         # and a stable object-to-effector distance across the same five frames.
-        relative = obs[:, 16:19]
-        distance = np.linalg.norm(relative, axis=1)
+        # The v2.0c predicate uses the coordinate-invariant world EEF-object
+        # distance. Relative-position frame/sign are audited separately in S1.
+        distance = np.linalg.norm(position - obs[:, :3], axis=1)
         opening_floor = float(np.quantile(opening, 0.20))
         grasp_row = None
-        for row in range(WINDOW, len(obs)):
+        first_row = max(WINDOW, int(settling_frame or 0) + WINDOW)
+        for row in range(first_row, len(obs)):
             if opening[row] <= opening_floor and first_move is not None and row >= first_move:
                 if (np.linalg.norm(position[row] - position[row - WINDOW]) > FIRST_MOVE_M
                         and abs(float(distance[row] - distance[row - WINDOW])) < 0.01):
@@ -136,11 +177,13 @@ def _event_for_definition(data: RobomimicMH, demo_id: int, definition: str) -> D
         )
     if grasp_row is None or close_start is None:
         return DemoEvent(demo_id, int(data.demo_skill[demo_id]), len(obs), first_success,
-                         None, None, None, None, False, definition, first_move, grasp_row)
+                         None, None, None, None, False, definition, first_move, grasp_row,
+                         settling_frame, pre_settle_max)
     pre_end = close_start - WINDOW
     if pre_end < WINDOW - 1 or first_success >= len(obs) or first_success < pre_end:
         return DemoEvent(demo_id, int(data.demo_skill[demo_id]), len(obs), first_success,
-                         close_start, None, None, None, False, definition, first_move, grasp_row)
+                         close_start, None, None, None, False, definition, first_move, grasp_row,
+                         settling_frame, pre_settle_max)
     cell = object_cell(obj[grasp_row], data.task)
     return DemoEvent(
         demo_id=demo_id,
@@ -155,15 +198,22 @@ def _event_for_definition(data: RobomimicMH, demo_id: int, definition: str) -> D
         grasp_definition=definition,
         first_move=first_move,
         grasp_row=grasp_row,
+        settling_frame=settling_frame,
+        pre_settle_max_displacement=pre_settle_max,
     )
 
 
-def detect_demo_event(data: RobomimicMH, demo_id: int, *, definition: str = "A") -> DemoEvent:
-    return _event_for_definition(data, demo_id, definition)
+def detect_demo_event(data: RobomimicMH, demo_id: int, *, definition: str = "A",
+                      ignore_initial_settling: bool = False) -> DemoEvent:
+    return _event_for_definition(data, demo_id, definition,
+                                 ignore_initial_settling=ignore_initial_settling)
 
 
-def detect_events(data: RobomimicMH, *, definition: str = "A") -> tuple[DemoEvent, ...]:
-    return tuple(detect_demo_event(data, demo_id, definition=definition) for demo_id in range(len(data.demo_names)))
+def detect_events(data: RobomimicMH, *, definition: str = "A",
+                  ignore_initial_settling: bool = False) -> tuple[DemoEvent, ...]:
+    return tuple(detect_demo_event(data, demo_id, definition=definition,
+                                   ignore_initial_settling=ignore_initial_settling)
+                 for demo_id in range(len(data.demo_names)))
 
 
 def robot_frame(obs: np.ndarray) -> np.ndarray:

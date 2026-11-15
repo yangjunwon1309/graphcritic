@@ -276,11 +276,11 @@ for TASK in 1 2; do
     --cube-double-dataset "$DATA" --primitives "$PRIM" --task "$TASK" --seed 0 --primitive-fraction 1 \
     --transplant-penalty 10.5 --include-effector-path --clearance-m 0.06 \
     --memory-cap-bytes "$CAP_BYTES" --stage "S2b-full-task${TASK}" \
-    --out "$VB/layout_r${R}cm/task${TASK}" 2>&1 | tee "$VB/logs/S2b-task${TASK}.time.log"
+    --out "$V/layout_r${R}cm/task${TASK}" 2>&1 | tee "$VB/logs/S2b-task${TASK}.time.log"
 done
 ```
 
-Use `v19b/layout_r6cm` as the S4 layout root. S4 combines it with the
+Use `layout_r6cm` as the S4 layout root. S4 combines it with the
 unchanged v1.8b task-1/2 graphs; run the existing G4 diagnostics unchanged.
 S5 QC graph runs are permitted only when G4 passes. Keep one process at a time,
 retain the 5-second RSS watchdog and `/usr/bin/time -v` records, and set

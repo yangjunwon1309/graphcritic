@@ -14,8 +14,9 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import numpy as np
-from graphcritic.bridges.cube_graph import build_cube_graph_with_layout_potential
+from graphcritic.bridges.cube_graph import build_cube_graph_with_layout_potential, load_cube_context
 from graphcritic.bridges.layout_graph import GRID_M, support_states
+from graphcritic.bridges.windows import puzzle_state_windows
 from v19_memory import RSSWatch
 
 
@@ -47,6 +48,51 @@ def _release_layouts(observation: np.ndarray) -> np.ndarray:
     return result
 
 
+def _node_stationary_mask(ctx: dict, node_ids: np.ndarray) -> np.ndarray:
+    """Return nodes with a contact-free, <1 cm, table/stacked trailing window."""
+    states = np.asarray(ctx["states"], dtype=np.float32)
+    objects = np.asarray(ctx["objects"], dtype=np.float64)
+    frame = np.concatenate((
+        objects[:, :, :3].reshape(len(objects), 6).astype(np.float32),
+        (states[:, 18:19] > 0.5).astype(np.float32),
+    ), axis=1)
+    windows = puzzle_state_windows(
+        frame, ctx["transitions"], ctx["terminal_state_index"], window=5,
+    ).reshape(len(states), 5, 7)[np.asarray(node_ids, dtype=np.int64)]
+    positions = windows[:, :, :6].reshape(len(windows), 5, 2, 3).astype(np.float64)
+    no_contact = np.all(windows[:, :, 6] == 0.0, axis=1)
+    movement = np.max(np.linalg.norm(positions - positions[:, :1], axis=-1), axis=1)
+    stationary = np.all(movement < 0.01, axis=1)
+
+    z = positions[:, :, :, 2]
+    xy_gap = np.linalg.norm(positions[:, :, 0, :2] - positions[:, :, 1, :2], axis=-1)
+    z01 = z[:, :, 0] - z[:, :, 1]
+    z10 = -z01
+    stacked0 = (xy_gap < 0.02) & (z01 >= 0.03) & (z01 <= 0.05)
+    stacked1 = (xy_gap < 0.02) & (z10 >= 0.03) & (z10 <= 0.05)
+    supported0 = (z[:, :, 0] < 0.03) | stacked0
+    supported1 = (z[:, :, 1] < 0.03) | stacked1
+    table_or_stacked = np.all(supported0 & supported1, axis=1)
+    return no_contact & stationary & table_or_stacked
+
+
+def _layout_costs(layouts: np.ndarray, cells0: np.ndarray, cells1: np.ndarray,
+                  state_indices: np.ndarray, layout_cost: np.ndarray) -> np.ndarray:
+    id0, found0 = _cell_ids_allow_missing(cells0, layouts[:, 0, :2])
+    id1, found1 = _cell_ids_allow_missing(cells1, layouts[:, 1, :2])
+    n1 = len(cells1)
+    code = (((id0.astype(np.int64) * 4 + layouts[:, 0, 2]) * n1 + id1) * 4 + layouts[:, 1, 2])
+    result = np.full(len(layouts), np.inf, dtype=np.float32)
+    found = found0 & found1
+    if np.any(found) and len(state_indices):
+        pos = np.searchsorted(state_indices, code[found])
+        valid_pos = pos < len(state_indices)
+        valid_pos &= state_indices[np.minimum(pos, len(state_indices) - 1)] == code[found]
+        rows = np.flatnonzero(found)
+        result[rows[valid_pos]] = layout_cost[pos[valid_pos]]
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cube-double-dataset", type=Path, required=True)
@@ -56,6 +102,7 @@ def main() -> int:
     parser.add_argument("--task", type=int, choices=range(1, 6), required=True)
     parser.add_argument("--gamma", type=float, default=0.99)
     parser.add_argument("--transplant-penalty", type=float, default=10.5)
+    parser.add_argument("--potential-scope", choices=("release", "release+stationary"), default="release")
     parser.add_argument("--memory-cap-bytes", type=int, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -70,8 +117,6 @@ def main() -> int:
             raise ValueError("layout state indices and C_layout arrays differ in shape")
         cells0 = np.asarray(layout_meta["cell_xy_0"], dtype=np.int32)
         cells1 = np.asarray(layout_meta["cell_xy_1"], dtype=np.int32)
-        n1 = len(cells1)
-
         with np.load(args.primitives, allow_pickle=False) as p:
             raw_to_state = np.asarray(p["raw_state_to_graph_state"], dtype=np.int64)
             release_source = np.asarray(p["release_boundary_raw_state_ids"], dtype=np.int64)
@@ -87,41 +132,67 @@ def main() -> int:
 
         with np.load(args.cube_double_dataset, allow_pickle=False) as dataset:
             raw_observations = np.asarray(dataset["observations"], dtype=np.float32)
-            event_obs = raw_observations[release_post[eligible]]
+        event_obs = raw_observations[release_post[eligible]]
         event_layout = _release_layouts(event_obs)
         del event_obs, raw_observations
-        id0, found0 = _cell_ids_allow_missing(cells0, event_layout[:, 0, :2])
-        id1, found1 = _cell_ids_allow_missing(cells1, event_layout[:, 1, :2])
-        found = found0 & found1
-        code = (((id0.astype(np.int64) * 4 + event_layout[:, 0, 2]) * n1 + id1) * 4 + event_layout[:, 1, 2])
-        position = np.searchsorted(state_indices, code)
-        in_layout = position < len(state_indices)
-        in_layout &= state_indices[np.minimum(position, len(state_indices) - 1)] == code
-        costs = np.full(len(eligible), np.inf, dtype=np.float32)
-        valid = found & in_layout
-        costs[valid] = c_layout[position[valid]]
-        finite = np.isfinite(costs)
-        costs[finite] += np.float32(args.transplant_penalty)
-        kept = np.flatnonzero(source_is_graph)
-        source_values = source_state[kept]
+        event_cost = _layout_costs(event_layout, cells0, cells1, state_indices, c_layout)
+        event_finite = np.isfinite(event_cost)
+        event_cost[event_finite] += np.float32(args.transplant_penalty)
+        event_source = source_state[eligible]
+        potential_sources = [event_source]
+        potential_costs = [event_cost]
+
+        stationary_candidate_count = 0
+        stationary_potential_count = 0
+        if args.potential_scope == "release+stationary":
+            ctx = load_cube_context(args.cube_double_dataset)
+            node_ids = np.asarray(ctx["graph_node_state_ids"], dtype=np.int64)
+            stationary = _node_stationary_mask(ctx, node_ids)
+            stationary_ids = node_ids[stationary]
+            stationary_candidate_count = int(len(stationary_ids))
+            node_layout = np.zeros((len(stationary_ids), 2, 3), dtype=np.int32)
+            node_objects = ctx["objects"][stationary_ids]
+            node_layout[:, :, :2] = np.rint(node_objects[:, :, :2] / GRID_M).astype(np.int32)
+            for row, state_id in enumerate(stationary_ids):
+                node_layout[row, :, 2] = support_states(
+                    node_objects[row], contact=False, robot_xyz=ctx["robot"][state_id, 12:15]
+                )
+            stationary_cost = _layout_costs(node_layout, cells0, cells1, state_indices, c_layout)
+            stationary_finite = np.isfinite(stationary_cost)
+            stationary_potential_count = int(np.count_nonzero(stationary_finite))
+            stationary_cost[stationary_finite] += np.float32(args.transplant_penalty)
+            potential_sources.append(stationary_ids)
+            potential_costs.append(stationary_cost)
+            del ctx, node_layout, node_objects, stationary_cost, stationary_finite, stationary
+
+        source_values = np.concatenate(potential_sources)
+        cost_values = np.concatenate(potential_costs)
         order = np.argsort(source_values, kind="stable")
         source_sorted = source_values[order]
-        cost_sorted = costs[order]
+        cost_sorted = cost_values[order]
         unique_source, first = np.unique(source_sorted, return_index=True)
         selected_cost = np.minimum.reduceat(cost_sorted, first)
+        # Keep the source kind aligned with the minimum-cost seed.
+        selected_kind = np.full(len(unique_source), 2, dtype=np.uint8)
+        finite = np.isfinite(selected_cost)
+        event_unique = np.unique(event_source[np.isfinite(event_cost)])
         potential_path = args.out / "layout_potential.npz"
         np.savez_compressed(
             potential_path, state_ids=unique_source.astype(np.int64),
             cost_steps=selected_cost.astype(np.float64),
-            potential_kind=np.full(len(unique_source), 2, dtype=np.uint8),
+            potential_kind=selected_kind,
         )
         potential_meta = {
             "spec_version": "v1.9", "task": args.task,
             "release_event_count": int(len(release_source)),
             "release_event_graph_nodes": int(len(eligible)),
-            "unique_potential_nodes": int(len(unique_source)),
-            "unreachable_layout_event_count": int(np.count_nonzero(~finite)),
+            "placement_event_potential_nodes": int(len(event_unique)),
+            "noncontact_stationary_candidate_nodes": stationary_candidate_count,
+            "noncontact_stationary_potential_nodes": stationary_potential_count,
+            "unique_potential_nodes": int(np.count_nonzero(finite)),
+            "unreachable_layout_event_count": int(np.count_nonzero(~event_finite)),
             "transplant_penalty_steps": float(args.transplant_penalty),
+            "potential_scope": args.potential_scope,
         }
         (args.out / "layout_potential.json").write_text(json.dumps(potential_meta, indent=2, sort_keys=True) + "\n")
         watch.check()

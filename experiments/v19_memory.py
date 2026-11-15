@@ -18,7 +18,7 @@ class RSSWatch:
 
     def __init__(self, stage: str, memory_cap_bytes: int, abort_json: str | Path,
                  state_count: Callable[[], int] | None = None,
-                 queue_size: Callable[[], int] | None = None, interval_s: float = 5.0):
+                 queue_size: Callable[[], int] | None = None, interval_s: float = 1.0):
         if memory_cap_bytes <= 0 or interval_s <= 0:
             raise ValueError("memory cap and monitor interval must be positive")
         self.stage = str(stage)

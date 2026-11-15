@@ -310,3 +310,115 @@ done
 If the corrected G4 result passes, the S5 commands in section 5 use
 `TARGET="$VB/graphs/task${TASK}"` and save to
 `"$VB/runs/QC_graph/task${TASK}/seed0"`. Otherwise stop without launching QC.
+
+## 7. v1.9c — potential coverage, direct layout starts, and 1 mm control
+
+This continuation preserves all v1.9b outputs. It reuses the fixed 40k dθ
+checkpoint, the v1.8b node graphs, primitives, and `layout_r6cm`. Every command
+runs alone under the current `min(40% of MemAvailable, 12 GiB)` process cap,
+`/usr/bin/time -v`, and a 1-second recursive RSS watchdog. The v1.9c graph
+builder seeds release-event nodes as before and additionally seeds every graph
+node whose trailing five-frame window is contact-free, both cubes move less
+than 1 cm, and both cubes are table-supported or stacked. Reset starts are
+scored directly in the layout graph; the old node-match statistic is retained
+as a comparison. QC starts only if the direct-start G4 passes.
+
+```bash
+set -euo pipefail
+ROOT=/home/url/graphcritic
+PY=$ROOT/.pixi/envs/bench/bin/python
+DATA=/home/url/.ogbench/data/cube-double-play-v0.npz
+V=$ROOT/outputs/cube-double-play/v19
+VB=$V/v19b
+VC=$V/v19c
+V18=$ROOT/outputs/cube-double-play/v18/v18b
+STATE=$ROOT/outputs/cube-double-play/v18/dtheta_robot_window5_r40k/step_040000
+PRIM=$V/primitives/primitives.npz
+mkdir -p "$VC/logs"
+free -g | tee "$VC/free_before_v19c.txt"
+AVAILABLE_KB=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)
+CAP_BYTES=$($PY -c 'import sys; a=int(sys.argv[1])*1024; print(min(int(a*.40),12*1024**3))' "$AVAILABLE_KB")
+printf 'MemAvailable_kB=%s MemoryMax_bytes=%s\n' "$AVAILABLE_KB" "$CAP_BYTES" | tee "$VC/memory_cap.txt"
+```
+
+Add stationary-node potentials to the unchanged `layout_r6cm` layouts and
+re-solve each v1.8b graph independently:
+
+```bash
+set -euo pipefail
+cd /home/url/graphcritic
+for TASK in 1 2; do
+  /usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
+    "$PY" experiments/build_v19_graph.py --cube-double-dataset "$DATA" \
+    --primitives "$PRIM" --layout-graph "$V/layout_r6cm/task${TASK}" \
+    --reference-graph "$V18/graphs/task${TASK}" --task "$TASK" \
+    --gamma 0.99 --transplant-penalty 10.5 --potential-scope release+stationary \
+    --memory-cap-bytes "$CAP_BYTES" --out "$VC/graphs/task${TASK}" \
+    2>&1 | tee "$VC/logs/S1-graph-task${TASK}.time.log"
+done
+```
+
+Measure direct reset-layout costs and retain the previous node-match result for
+comparison. The script uses the existing v18b QC TD checkpoints only as fixed
+success-step references (64 frames for task 1, 140 for task 2); it does not
+restore or evaluate those policies.
+
+```bash
+set -euo pipefail
+TASK1_TD="$V18/runs/QC_td/task1/seed0/qc/v18b-cube-t1-qc-td-s0/cube-double-play-singletask-task1-v0/sd00020261114_121009"
+TASK2_TD="$V18/runs/QC_td/task2/seed0/qc/v18b-cube-t2-qc-td-s0/cube-double-play-singletask-task2-v0/sd00020261114_134342"
+/usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
+  env PYTHONPATH="$ROOT:$ROOT/third_party/qc" MUJOCO_GL=egl \
+  "$PY" experiments/v19c_diagnostics.py --cube-double-dataset "$DATA" \
+    --graph-root "$VC/graphs" --layout-root "$V/layout_r6cm" \
+    --old-match-graph-root "$VB/graphs" --checkpoint "$STATE" --episodes 50 \
+    --memory-cap-bytes "$CAP_BYTES" --out "$VC/g4_direct_starts.json" \
+    2>&1 | tee "$VC/logs/S2-direct-starts.time.log"
+```
+
+Run the fixed seed-1 100-per-cube sample's 1 mm context control. Same-context
+and r=6 cm transplanted rows are reused from the v1.9b audit; this command
+executes only the additional 1 mm replays.
+
+```bash
+set -euo pipefail
+/usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" env MUJOCO_GL=egl \
+  "$PY" experiments/v19c_g2_control.py --cube-double-dataset "$DATA" \
+    --primitives "$PRIM" --historical-rows "$VB/g2_r6cm.rows.jsonl" --seed 1 \
+    --memory-cap-bytes "$CAP_BYTES" --out "$VC/g2_one_mm_control.json" \
+    2>&1 | tee "$VC/logs/S3-g2-one-mm.time.log"
+```
+
+Run the two QC graph jobs sequentially only when `g4_direct_starts.json`
+contains `G4_passed=true`. Each task uses its own γ selected by the prescribed
+`exp(-1/C_start,p50)` rule and matching agent/environment discount.
+
+```bash
+set -euo pipefail
+test "$("$PY" -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["G4_passed"]).lower())' "$VC/g4_direct_starts.json")" = true
+cd "$ROOT/third_party/qc"
+for TASK in 1 2; do
+  ENV="cube-double-play-singletask-task${TASK}-v0"
+  TARGET="$VC/graphs/task${TASK}"
+  DATASET_ID=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["config"]["dataset_id"])' "$TARGET/targets.json")
+  GAMMA=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["tasks"][sys.argv[2]]["gamma_rule"]["selected"])' "$VC/g4_direct_starts.json" "$TASK")
+  /usr/bin/time -v systemd-run --user --scope -p "MemoryMax=$CAP_BYTES" \
+    env MUJOCO_GL=egl WANDB_MODE=offline JAX_PLATFORMS=cuda \
+    XLA_PYTHON_CLIENT_PREALLOCATE=false PYTHONPATH="$ROOT:$ROOT/third_party/qc" \
+    "$PY" experiments/v19_run_with_watch.py --stage "S4-QC-graph-task${TASK}" \
+      --memory-cap-bytes "$CAP_BYTES" --abort-json "$VC/runs/QC_graph/task${TASK}/seed0/memory_abort.json" -- \
+      "$PY" main.py --run_group="v19c-cube-t${TASK}-qc-graph-s0" \
+      --agent.actor_type=best-of-n --agent.actor_num_samples=32 \
+      --agent.action_chunking=True --agent.critic_mode=graph \
+      --agent.graph_target_kind=discounted --agent.graph_target_unit=steps \
+      --agent.graph_target_gamma="$GAMMA" --agent.discount="$GAMMA" \
+      --agent.alpha=100 --agent.batch_size=256 --agent.lr=0.0003 \
+      --agent.num_qs=2 --agent.layer_norm=True --agent.q_agg=mean \
+      --env_name="$ENV" --ogbench_dataset_path="$DATA" --sparse=False \
+      --discount="$GAMMA" --horizon_length=5 --offline_steps=300000 --online_steps=0 \
+      --eval_interval=25000 --eval_episodes=50 --save_interval=25000 --seed=0 \
+      --graph_targets="$TARGET/targets.npz" --graph_dataset_id="$DATASET_ID" \
+      --save_dir="$VC/runs/QC_graph/task${TASK}/seed0" \
+      2>&1 | tee "$VC/logs/S4-qc-task${TASK}.time.log"
+done
+```

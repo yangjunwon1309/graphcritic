@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one v1.9 subprocess with a 5-second recursive RSS watchdog."""
+"""Run one v1.9 subprocess with a 1-second recursive RSS watchdog."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ def main() -> int:
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
             return 75
-        time.sleep(5.0)
+        time.sleep(1.0)
     return int(child.returncode)
 
 

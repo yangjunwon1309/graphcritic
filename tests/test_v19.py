@@ -192,6 +192,49 @@ def test_compact_layout_precomputed_interference_and_stacked_support_are_respect
     assert stacked_start in stacked.state_indices
 
 
+def test_compact_layout_checks_effector_path_for_noninterference():
+    from graphcritic.bridges.layout_graph import reverse_layout_dijkstra_compact
+
+    result = reverse_layout_dijkstra_compact(
+        primitive_cube=np.asarray([0], np.uint8),
+        primitive_start_cell=np.asarray([[0, 0]], np.int32),
+        primitive_end_cell=np.asarray([[10, 0]], np.int32),
+        primitive_start_support=np.asarray([0], np.uint8),
+        primitive_end_support=np.asarray([0], np.uint8),
+        primitive_length_frames=np.asarray([3], np.int32),
+        path_xy=np.asarray([[0.00, 0.00], [0.10, 0.00]], np.float32),
+        path_offsets=np.asarray([0, 2], np.int64),
+        effector_path_xy=np.asarray([[0.10, 0.00], [0.10, 0.00]], np.float32),
+        extra_cells_0=np.asarray([[0, 0], [10, 0]], np.int32),
+        extra_cells_1=np.asarray([[5, 0]], np.int32),
+        goal_layouts=np.asarray([[[10, 0, 0], [5, 0, 0]]], np.int32),
+    )
+    c0 = int(np.flatnonzero(np.all(result.cell_xy_0 == [0, 0], axis=1))[0])
+    c1 = int(np.flatnonzero(np.all(result.cell_xy_1 == [5, 0], axis=1))[0])
+    blocked_state = (((c0 * 4) * len(result.cell_xy_1) + c1) * 4)
+    assert blocked_state not in result.state_indices
+
+
+def test_compact_layout_requires_frame_aligned_effector_path():
+    from graphcritic.bridges.layout_graph import reverse_layout_dijkstra_compact
+
+    with np.testing.assert_raises_regex(ValueError, "frame-aligned"):
+        reverse_layout_dijkstra_compact(
+            primitive_cube=np.asarray([0], np.uint8),
+            primitive_start_cell=np.asarray([[0, 0]], np.int32),
+            primitive_end_cell=np.asarray([[5, 0]], np.int32),
+            primitive_start_support=np.asarray([0], np.uint8),
+            primitive_end_support=np.asarray([0], np.uint8),
+            primitive_length_frames=np.asarray([3], np.int32),
+            path_xy=np.asarray([[0.00, 0.00], [0.10, 0.00]], np.float32),
+            path_offsets=np.asarray([0, 2], np.int64),
+            effector_path_xy=np.asarray([[0.04, 0.00]], np.float32),
+            extra_cells_0=np.asarray([[0, 0], [5, 0]], np.int32),
+            extra_cells_1=np.asarray([[20, 20]], np.int32),
+            goal_layouts=np.asarray([[[5, 0, 0], [20, 20, 0]]], np.int32),
+        )
+
+
 def test_puzzle_graph_artifact_hash_regression_unchanged():
     from graphcritic.config import FeatureConfig, GraphConfig
     from graphcritic.types import EdgeSet, GraphArtifact, NodeSet

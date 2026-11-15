@@ -357,6 +357,7 @@ def reverse_layout_dijkstra_compact(
     extra_cells_0: np.ndarray,
     extra_cells_1: np.ndarray,
     goal_layouts: np.ndarray,
+    effector_path_xy: np.ndarray | None = None,
     transplant_penalty: float = 10.5,
     clearance_m: float = CLEARANCE_M,
     rss_watch=None,
@@ -377,12 +378,15 @@ def reverse_layout_dijkstra_compact(
     length = np.asarray(primitive_length_frames, dtype=np.int32)
     paths = np.asarray(path_xy, dtype=np.float32).reshape(-1, 2)
     offsets = np.asarray(path_offsets, dtype=np.int64)
+    effector_paths = None if effector_path_xy is None else np.asarray(effector_path_xy, dtype=np.float32).reshape(-1, 2)
     goals = np.asarray(goal_layouts, dtype=np.int32).reshape(-1, 2, 3)
     n_primitive = len(cube)
     if not (len(start_xy) == len(end_xy) == len(start_support) == len(end_support) == len(length) == n_primitive):
         raise ValueError("primitive columns must have equal row counts")
     if offsets.shape != (n_primitive + 1,) or offsets[0] != 0 or offsets[-1] != len(paths):
         raise ValueError("primitive path offsets do not align with path_xy")
+    if effector_paths is not None and len(effector_paths) != len(paths):
+        raise ValueError("effector_path_xy must be frame-aligned with path_xy")
     if n_primitive == 0 or np.any(cube > 1) or np.any(start_support > 3) or np.any(end_support > 3):
         raise ValueError("compact layout search requires valid non-empty primitive columns")
     if not np.isfinite(transplant_penalty) or transplant_penalty < 0 or not np.isfinite(clearance_m) or clearance_m <= 0:
@@ -440,6 +444,7 @@ def reverse_layout_dijkstra_compact(
         other_centers = centers1 if k == 0 else centers0
         first, last = int(offsets[primitive_id]), int(offsets[primitive_id + 1])
         primitive_path = paths[first:last]
+        effector_path = None if effector_paths is None else effector_paths[first:last]
         if not len(primitive_path):
             raise ValueError(f"primitive {primitive_id} has an empty path")
         forbidden = np.zeros(len(other_vocab), dtype=bool)
@@ -447,6 +452,11 @@ def reverse_layout_dijkstra_compact(
         for cell_ids in close_cells:
             if len(cell_ids):
                 forbidden[np.asarray(cell_ids, dtype=np.int32)] = True
+        if effector_path is not None:
+            effector_close_cells = other_trees[k].query_ball_point(effector_path.astype(np.float64), r=clearance_m)
+            for cell_ids in effector_close_cells:
+                if len(cell_ids):
+                    forbidden[np.asarray(cell_ids, dtype=np.int32)] = True
         destination = end_xy[primitive_id].astype(np.float64) * GRID_M
         destination_gap = np.linalg.norm(other_centers - destination[None, :], axis=1)
         forbidden |= destination_gap < clearance_m
@@ -458,6 +468,9 @@ def reverse_layout_dijkstra_compact(
             if supporter == 1 - k:
                 path_distance = np.linalg.norm(primitive_path.astype(np.float64) - destination[None, :], axis=1)
                 near = path_distance < clearance_m
+                if effector_path is not None:
+                    effector_distance = np.linalg.norm(effector_path.astype(np.float64) - destination[None, :], axis=1)
+                    near |= effector_distance < clearance_m
                 near_ids = np.flatnonzero(near)
                 suffix_ok = (not len(near_ids)) or (
                     near_ids[0] > 0 and near_ids[-1] == len(path_distance) - 1

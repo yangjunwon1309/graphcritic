@@ -75,7 +75,7 @@ def _task_cells_and_goals(dataset_path: Path, primitive_path: Path, task: int):
     return primitive_count, full_path_points, all_cube, all_start, all_end, all_end_support, extra0, extra1, goal_rows, reset_cells
 
 
-def _load_selected_primitive_columns(path: Path, selected: np.ndarray):
+def _load_selected_primitive_columns(path: Path, selected: np.ndarray, dataset_path: Path | None = None):
     with np.load(path, allow_pickle=False) as p:
         cube_all = np.asarray(p["cube"], dtype=np.uint8)
         start_all = np.asarray(p["start_cell"], dtype=np.int32)
@@ -83,6 +83,8 @@ def _load_selected_primitive_columns(path: Path, selected: np.ndarray):
         ss_all = np.asarray(p["start_support"], dtype=np.uint8)
         es_all = np.asarray(p["end_support"], dtype=np.uint8)
         length_all = np.asarray(p["length_frames"], dtype=np.int32)
+        raw_start_all = np.asarray(p["raw_start"], dtype=np.int64)
+        raw_end_all = np.asarray(p["raw_end"], dtype=np.int64)
         original_offsets = np.asarray(p["path_offsets"], dtype=np.int64)
         all_path_xy = np.asarray(p["path_xy"], dtype=np.float32)
         n_path = int(np.sum(original_offsets[selected + 1] - original_offsets[selected]))
@@ -96,10 +98,25 @@ def _load_selected_primitive_columns(path: Path, selected: np.ndarray):
             count = last - first
             selected_paths[cursor:cursor + count] = all_path_xy[first:last]
             cursor += count
+        selected_effector = None
+        if dataset_path is not None:
+            with np.load(dataset_path, allow_pickle=False) as dataset:
+                observations = np.asarray(dataset["observations"], dtype=np.float32)
+            selected_effector = np.empty_like(selected_paths)
+            cursor = 0
+            for primitive_id in selected:
+                first = int(raw_start_all[primitive_id])
+                last = int(raw_end_all[primitive_id]) + 1
+                count = last - first
+                selected_effector[cursor:cursor + count] = (
+                    observations[first:last, 12:14] / 10.0
+                    + np.asarray([0.425, 0.0], dtype=np.float32)
+                )
+                cursor += count
         return (
             cube_all[selected].copy(), start_all[selected].copy(), end_all[selected].copy(),
             ss_all[selected].copy(), es_all[selected].copy(), length_all[selected].copy(),
-            selected_paths, offsets,
+            selected_paths, offsets, selected_effector,
         )
 
 
@@ -119,6 +136,9 @@ def main() -> int:
     parser.add_argument("--primitives", type=Path, required=True)
     parser.add_argument("--task", type=int, choices=range(1, 6), required=True)
     parser.add_argument("--transplant-penalty", type=float, default=10.5)
+    parser.add_argument("--include-effector-path", action="store_true",
+                        help="include the recorded EE XY trajectory in non-interference checks")
+    parser.add_argument("--clearance-m", type=float, default=0.06)
     parser.add_argument("--primitive-fraction", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--memory-cap-bytes", type=int, required=True)
@@ -139,15 +159,19 @@ def main() -> int:
             selected = np.arange(n_all, dtype=np.int64)
         else:
             selected = np.sort(np.random.default_rng(args.seed).choice(n_all, size=n_selected, replace=False))
-        primitive = _load_selected_primitive_columns(args.primitives, selected)
+        primitive = _load_selected_primitive_columns(
+            args.primitives, selected,
+            args.cube_double_dataset if args.include_effector_path else None,
+        )
         watch.check()
         watch.mark_baseline()
         solution = reverse_layout_dijkstra_compact(
             primitive_cube=primitive[0], primitive_start_cell=primitive[1], primitive_end_cell=primitive[2],
             primitive_start_support=primitive[3], primitive_end_support=primitive[4],
             primitive_length_frames=primitive[5], path_xy=primitive[6], path_offsets=primitive[7],
+            effector_path_xy=primitive[8],
             extra_cells_0=extra0, extra_cells_1=extra1, goal_layouts=goals,
-            transplant_penalty=args.transplant_penalty, rss_watch=watch,
+            transplant_penalty=args.transplant_penalty, clearance_m=args.clearance_m, rss_watch=watch,
         )
         watch.check()
         np.savez_compressed(
@@ -165,8 +189,10 @@ def main() -> int:
             "primitive_count_full": int(n_all), "primitive_count_used": int(n_selected),
             "primitive_path_points_full": int(full_path_points),
             "primitive_path_points_used": int(len(primitive[6])),
+            "effector_path_points_used": int(len(primitive[8])) if primitive[8] is not None else 0,
             "primitive_fraction": float(args.primitive_fraction), "sample_seed": int(args.seed),
-            "grid_m": GRID_M, "clearance_m": 0.06,
+            "grid_m": GRID_M, "clearance_m": float(args.clearance_m),
+            "noninterference_path": "cube_union_effector_xy" if args.include_effector_path else "cube_only",
             "transplant_penalty_steps": float(args.transplant_penalty),
             "state_encoding": "(((cell0*4+support0)*n_cell1+cell1)*4+support1)",
             "cell_xy_0": solution.cell_xy_0.tolist(), "cell_xy_1": solution.cell_xy_1.tolist(),

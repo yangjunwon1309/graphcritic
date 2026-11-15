@@ -20,14 +20,17 @@ from v19_g2_revision import _historical_rows, _replay_trace, _stats
 from v19_memory import RSSWatch
 
 
-def _summary(rows: list[dict]) -> dict:
+def _summary(rows: list[dict], *, require_other_stays: bool) -> dict:
     errors = [float(row.get("target_error_m", np.nan)) * 100 for row in rows]
-    success = [bool(float(row.get("target_error_m", np.inf)) <= .04 and
-                    float(row.get("other_cube_displacement_m", np.inf)) < .01) for row in rows]
+    endpoint_success = [bool(float(row.get("target_error_m", np.inf)) <= .04) for row in rows]
+    other_stayed = [bool(float(row.get("other_cube_displacement_m", np.inf)) < .01) for row in rows]
+    success = [endpoint_success[i] and (other_stayed[i] if require_other_stays else True)
+               for i in range(len(rows))]
     early = [bool(row.get("contact_broke_before_final_action", False)) for row in rows]
     return {
         "n": len(rows), "successes": int(sum(success)),
         "success_rate": float(np.mean(success)) if rows else None,
+        "other_cube_stayed_rate": float(np.mean(other_stayed)) if rows else None,
         "early_contact_break_count": int(sum(early)),
         "early_contact_break_rate": float(np.mean(early)) if rows else None,
         "endpoint_error_cm": _stats(errors),
@@ -74,9 +77,9 @@ def run(dataset: Path, primitives_path: Path, historical_rows: Path, out: Path,
     same_rows = [row["same"] for row in historical]
     transplant_rows = [row["transplanted"] for row in historical]
     summaries = {
-        "same_context": _summary(same_rows),
-        "one_mm_control": _summary(control_rows),
-        "transplanted_r6cm": _summary(transplant_rows),
+        "same_context": _summary(same_rows, require_other_stays=False),
+        "one_mm_control": _summary(control_rows, require_other_stays=True),
+        "transplanted_r6cm": _summary(transplant_rows, require_other_stays=True),
     }
     base = summaries["one_mm_control"]["success_rate"]
     moved = summaries["transplanted_r6cm"]["success_rate"]
@@ -85,7 +88,10 @@ def run(dataset: Path, primitives_path: Path, historical_rows: Path, out: Path,
         "primitive_artifact": str(primitives_path.resolve()),
         "historical_seed1_rows": str(historical_rows.resolve()),
         "seed": int(seed), "sample_count": len(historical), "count_per_cube": 100,
-        "success_definition": "moved endpoint within 4 cm and other-cube displacement below 1 cm",
+        "success_definition": {
+            "same_context": "moved endpoint within 4 cm (as in the original v1.9 audit)",
+            "one_mm_control_and_transplant": "moved endpoint within 4 cm and other-cube displacement below 1 cm",
+        },
         "contexts": summaries,
         "transplanted_over_one_mm_success_ratio": moved / base if base else None,
         "per_primitive_rows_jsonl": str(out.with_suffix(".rows.jsonl").resolve()),

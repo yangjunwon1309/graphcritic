@@ -393,13 +393,151 @@ Artifacts: `outputs/cube-double-play/v19/v19c/` (graphs, targets, direct-start
 diagnostics, G2″ 1 mm rows, memory records, and timing logs). Commands are in
 [RUN_v1.9.md](RUN_v1.9.md).
 
+## v1.9d continuation — height-aware non-interference and QC graph runs
+
+The v1.9d work reused the fixed 40k robot-only `dθ` model, v1.8b node graphs,
+v1.9 primitives, and the v1.9c stationary-layout potential and direct-start
+method. New artifacts are under `outputs/cube-double-play/v19/v19d/`.
+
+### Commits, clean state, and checks
+
+| Item | Result |
+|---|---|
+| Root execution commit | `aba8734e032d5b9060c147dc9624219efa2f0e7c` (`quasi_develop`) |
+| Root implementation commits | `71dc663` height-aware paths; `446501d` bitset cleanup; `fa58297` route cell lookup; `12ee9fb` route start/goal layouts; `aba8734` target row validation |
+| `git_dirty` before every v1.9d stage and both QC runs | `false` |
+| QC / FQL / DQC | Clean and unchanged; QC `f12e624ff62a23c77366e751832361fe8a017f79`, FQL detached at `e8cd16eb490332924dfa2492097219f181765933`, DQC `341c52956ac445238cf95d71817451c4531efd7e` |
+| Tests | Pytest not run; `py_compile` and `git diff --check` passed |
+| Target verification | Both targets loaded and matched expected task dataset IDs, graph hashes, `h=5`, gamma, and 1,000,000 rows |
+| Process policy | One stage at a time, `systemd-run --user --scope`, 1-second RSS watch, and `/usr/bin/time -v` |
+
+The pre-run `free -g` record was 15 GiB total and 11 GiB available
+(`MemAvailable=12,112,320 KiB`). `MemoryMax` was 4,961,206,272 bytes
+(4.62 GiB), equal to 40% of available RAM. No stage wrote a memory-abort
+record. The first task-1 layout attempt stopped on a cleanup-variable bug
+(16.59 s, max RSS 725,196 KiB); the fix was committed before the successful
+task-1 rerun.
+
+| Stage | Elapsed wall time | Maximum RSS | Exit |
+|---|---:|---:|---:|
+| G2″ height-aware audit | 74.81 s | 920,972 KiB | 0 |
+| S2′ layout task 1 | 39.04 s | 724,880 KiB | 0 |
+| S2′ layout task 2 | 39.31 s | 725,128 KiB | 0 |
+| Combined graph/target task 1 | 13.28 s | 1,360,276 KiB | 0 |
+| Combined graph/target task 2 | 13.40 s | 1,358,896 KiB | 0 |
+| Direct starts, G4, provisional target selection | 9.96 s | 2,183,668 KiB | 0 |
+| Target reload validation | 0.47 s | 105,352 KiB | 0 |
+| Task-1 shortest-route diagnostic | 2.49 s | 818,896 KiB | 0 |
+| QC graph task 1, 300k | 25:41.14 | 2,965,652 KiB | 0 |
+| QC graph task 2, 300k | 25:18.46 | 2,891,148 KiB | 0 |
+
+### Height-aware blocked paths and G2″ audit
+
+The low-frame rule was: the moved cube bottom is less than 2 cm above the
+other cube's top, or the effector is less than 4 cm above the other cube's
+top. Only the moved-cube and effector XY paths in low frames contribute to
+the 6 cm blocked-cell mask. High carry frames are excluded.
+
+| Blocked cells per primitive | Existing full XY path p50 / p90 | Height-aware low path p50 / p90 |
+|---|---:|---:|
+| Task 1 layout | 144 / 209 | 111 / 170 |
+| Task 2 layout | 144 / 209 | 111 / 170 |
+
+| Context | Success | Early contact break | Endpoint error cm p10 / p50 / p90 / max |
+|---|---:|---:|---|
+| Same context | 200/200 (1.000) | 3/200 (0.015) | 0.000337 / 0.005238 / 0.056813 / 3.911 |
+| Other cube shifted 1 mm | 197/200 (0.985) | 8/200 (0.040) | 0.000580 / 0.009353 / 0.112367 / 15.286 |
+| Transplant, prior full XY rule | 175/200 (0.875) | 17/200 (0.085) | 0.000454 / 0.018906 / 9.842 / 47.858 |
+| Transplant, height-aware rule | 177/200 (0.885) | 13/200 (0.065) | 0.000332 / 0.013439 / 10.671 / 47.858 |
+| Height-aware, other cube under high carry path | 170/193 (0.8808) | 12/193 (0.0622) | 0.000408 / 0.013181 / 11.475 / 47.858 |
+
+Height-aware transplant success divided by the 1 mm control success was
+`177/197 = 0.898477`. Seven sampled cases had no available placement with the
+other cube under the high carry path. G2″ is reported for this experiment; it
+did not gate graph construction or training.
+
+### S2′ — layout graphs
+
+Both searches used 10,452 primitives and an encoded state space of 3,625,072.
+
+| Task | Goal layouts | Goal-reachable layouts | Max queue | Evaluated edges | Graph-search max RSS | Time |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 49 | 542,381 | 209,497 | 4,999,171 | 597,553,152 B | 39.04 s |
+| 2 | 30 | 542,379 | 213,784 | 4,999,150 | 597,204,992 B | 39.31 s |
+
+### Combined graphs and direct-start G4
+
+Each graph used `B*=6`, `Λ_T=10.5`, all accepted bridges, and potentials on
+release-event plus eligible non-contact stationary nodes. A stationary node
+has no contact during the full trailing five-frame window, both cubes move
+less than 1 cm within that window, and both support classes are table or
+stacked.
+
+| Task | Graph hash | Accepted / retained bridges | Graph reachability | Potential nodes: placement / stationary / unique | Route ending at data / bridge / layout |
+|---:|---|---:|---:|---|---|
+| 1 | `7830c01290dddef88be8aed99a20a29088d28472fce4d79b2179810975392990` | 519,769 / 33,691 | 0.987387 | 1,950 / 84,547 / 86,497 | 0.483% / 5.229% / 94.288% |
+| 2 | `22ac49021cde082ee1251e342707cbba9f2504ff9c2b2dcf2732e3c504188bfa` | 519,769 / 34,932 | 0.987478 | 1,950 / 84,547 / 86,497 | 0.736% / 6.039% / 93.225% |
+
+| Task | Start reachable | Unreachable / OOV | `C_start` p10 / p50 / p90 | p50 / TD success median | γ | Prior node-match rate / distinct nodes / matched C p50 |
+|---:|---:|---:|---|---:|---:|---|
+| 1 | 50/50 | 0 / 0 | 162.5 / 162.5 / 288.0 | 2.539× (TD p50 64) | 0.995 | 39/50 (0.78) / 2 / 474.0 |
+| 2 | 50/50 | 0 / 0 | 482.0 / 482.0 / 483.0 | 3.443× (TD p50 140) | 0.999 | 27/50 (0.54) / 1 / 714.885 |
+
+The v1.9d G4 report values passed: unreachable plus out-of-vocabulary starts
+were 0 for both tasks, and task-1 `C_start` p50 / TD success-step p50 was
+`162.5/64 = 2.539`, within the limit of 3. The user specified G4 as
+report-only for this revision; both training runs were executed regardless.
+
+Task-1 start layout was `[[21,0,0],[21,-5,0]]`. Its shortest layout route
+reached `[[21,0,0],[22,6,0]]` in two primitives. The first primitive moved
+cube 1; both route primitives moved cube 1. The route did not first clear
+cube 0.
+
+### h=5 discounted targets
+
+Target statistics are over loss-mask rows. Normalized quantiles are
+`y × (1−γ)`; capped fraction is `source == 2` among loss-mask rows.
+
+| Task | γ | Valid / loss mask | Capped | y mean / p50 / p90 / max | `(1−γ)y` p10 / p50 / p90 | Data / bridge / layout route nodes | Target SHA256 |
+|---:|---:|---:|---|---|---|---|---|
+| 1 | 0.995 | 0.996 / 0.996 | 0.012677 | 172.949 / 175.515 / 185.893 / 200 | 0.789633 / 0.877575 / 0.929464 | 0.483% / 5.229% / 94.288% | `33dc2ed7d5a5f15480efbde4e497cdf6923d7d0162e7a2d0fad082287a2d4dc3` |
+| 2 | 0.999 | 0.996 / 0.996 | 0.012585 | 346.294 / 341.446 / 407.415 / 1,000 | 0.267400 / 0.341446 / 0.407415 | 0.736% / 6.039% / 93.225% | `bd9fb61fd90912ab4b3f0cdfd2f665cdbd833d16e954e8efd75dd24bbfe66f83` |
+
+### QC graph results
+
+Each evaluation used 50 episodes. Final success is the mean of the last four
+evaluations (225k–300k); AUC is trapezoidal area normalized over 25k–300k;
+threshold steps use strict `success > threshold`.
+
+| Task | Success 25k / 50k / 75k / 100k / 125k / 150k / 175k / 200k / 225k / 250k / 275k / 300k | Last 4 mean | First >0.5 / >0.9 | AUC | Critic loss / target Spearman | Training wall time |
+|---:|---|---:|---|---:|---|---:|
+| 1 | 0.00 / 0.00 / 0.00 / 0.02 / 0.06 / 0.04 / 0.08 / 0.14 / 0.08 / 0.12 / 0.04 / 0.12 | 0.090 | — / — | 0.05818 | 0.804500 / 0.997127 | 25:41.14 |
+| 2 | 0.00 / 0.00 / 0.00 / 0.00 / 0.00 / 0.00 / 0.00 / 0.00 / 0.00 / 0.00 / 0.00 / 0.04 | 0.010 | — / — | 0.00182 | 49.078650 / 0.988210 | 25:18.46 |
+
+| Reference | Task 1 final success | Task 2 final success |
+|---|---:|---:|
+| QC TD, v1.8b | 0.755 | 0.405 |
+| QC graph, v1.8b | 0.145 | 0.000 |
+| QC graph γ=0.999, v1.8c | 0.045 | Not run |
+| QC graph, v1.9d | 0.090 | 0.010 |
+
+Run directories:
+
+- Task 1: `outputs/cube-double-play/v19/v19d/runs/QC_graph/task1/seed0/qc/v19d-cube-t1-qc-graph-s0/cube-double-play-singletask-task1-v0/sd00020261115_123356/`
+- Task 2: `outputs/cube-double-play/v19/v19d/runs/QC_graph/task2/seed0/qc/v19d-cube-t2-qc-graph-s0/cube-double-play-singletask-task2-v0/sd00020261115_130006/`
+
+Other v1.9d artifacts: `g2_height_aware.json`, `layout/task{1,2}/`,
+`graphs/task{1,2}/`, `g4_direct_starts.json`, `task1_start_route.json`,
+`target_validation.json`, `logs/`, and `memory_cap.txt` under
+`outputs/cube-double-play/v19/v19d/`. Commands are in [RUN_v1.9.md](RUN_v1.9.md).
+
 ## Push 명령
 
 - QC (`graph-critic`): 변경 없음.
-- FQL (`master`): 변경 없음; worktree remains detached at
+- FQL (`master`): 변경 없음; detached at
   `e8cd16eb490332924dfa2492097219f181765933`, equal to `origin/master`.
 - DQC (`graph-critic`): 변경 없음.
-- Root (`quasi_develop`) pending commits: `8bc4893 Extend v1.9 transplant clearance to effector path`; `205c69d Apply effector clearance in v1.9 layout search`; `2de526a Use versioned v1.9b layout output path`; `d138b12 Match v1.9 starts by upper layout cells`; `5512105 Record v1.9b G4 gate results`; `58d2448 Implement v1.9c direct layout potentials and diagnostics`; `1af45f4 Match v1.9c replay control success definitions`; the final report commit is shown by the root command output.
+- Root (`quasi_develop`) pending implementation commits: `8bc4893 Extend v1.9 transplant clearance to effector path`; `205c69d Apply effector clearance in v1.9 layout search`; `2de526a Use versioned v1.9b layout output path`; `d138b12 Match v1.9 starts by upper layout cells`; `5512105 Record v1.9b G4 gate results`; `58d2448 Implement v1.9c direct layout potentials and diagnostics`; `1af45f4 Match v1.9c replay control success definitions`; `e35fb63 Record v1.9c direct layout gate results`; `71dc663 Implement v1.9d height-aware cube paths`; `446501d Fix height-aware layout bitset cleanup`; `fa58297 Fix v1.9d route cell lookup`; `12ee9fb Report v1.9d route start and goal layouts`; `aba8734 Fix v1.9d target row validation`. The results-report commit is the current root `HEAD` and is listed by the command below.
 
 ```bash
 cd /home/url/graphcritic/third_party/qc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic

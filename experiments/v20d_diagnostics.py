@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Memory-capped v2.0d robomimic MH contract and graph diagnostics."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import h5py
+import numpy as np
+
+from experiments.v19_memory import RSSWatch
+
+
+QC_OBS_ORDER = (
+    ("robot0_eef_pos", "obs[0:3]", 3),
+    ("robot0_eef_quat", "obs[3:7]", 4),
+    ("robot0_gripper_qpos", "obs[7:9]", 2),
+    ("object", "obs[9:23]", 14),
+)
+SKILLS = ("better", "okay", "worse")
+
+
+def _decode(value):
+    if isinstance(value, bytes):
+        return value.decode("utf-8")
+    if isinstance(value, np.ndarray):
+        return [_decode(item) for item in value.tolist()]
+    if isinstance(value, np.generic):
+        return _decode(value.item())
+    return value
+
+
+def _env_args(value):
+    decoded = _decode(value)
+    return json.loads(decoded) if isinstance(decoded, str) else decoded
+
+
+def _dataset_path(task: str) -> Path:
+    return Path.home() / ".robomimic" / task / "mh" / "low_dim_v15.hdf5"
+
+
+def _output(task: str) -> Path:
+    return ROOT / "outputs" / "robomimic" / f"{task}_mh" / "v20d"
+
+
+def _demo_skill(source: h5py.File, demos: list[str]) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for skill in SKILLS:
+        for raw in source[f"mask/{skill}"][:]:
+            name = _decode(raw)
+            if name in mapping:
+                raise ValueError(f"demo {name} appears in multiple skill masks")
+            mapping[str(name)] = skill
+    if set(mapping) != set(demos):
+        raise ValueError("worker skill masks do not partition demos")
+    return mapping
+
+
+def stage_contract(task: str, watch: RSSWatch) -> dict:
+    path = _dataset_path(task)
+    output = _output(task)
+    output.mkdir(parents=True, exist_ok=True)
+    with h5py.File(path, "r") as source:
+        data = source["data"]
+        demos = sorted(data.keys(), key=lambda name: int(name.removeprefix("demo_")))
+        skill_by_demo = _demo_skill(source, demos)
+        selected = []
+        for skill in SKILLS:
+            ids = [name for name in demos if skill_by_demo[name] == skill]
+            selected.append(ids[0])
+
+        env_args = _env_args(data.attrs.get("env_args", "{}"))
+        sample_data = []
+        early_jump_demo_count = 0
+        early_jump_count = 0
+        total_demos = 0
+        for demo_name in demos:
+            obs_group = data[f"{demo_name}/obs"]
+            obj = np.asarray(obs_group["object"][:, :7], dtype=np.float64)
+            n = len(obj)
+            early = min(n, 10)
+            jumps = np.linalg.norm(np.diff(obj[:early, :3], axis=0), axis=1) > 0.05
+            demo_has_jump = bool(np.any(jumps))
+            early_jump_demo_count += int(demo_has_jump)
+            early_jump_count += int(np.count_nonzero(jumps))
+            total_demos += 1
+
+        for demo_name in selected:
+            obs_group = data[f"{demo_name}/obs"]
+            keys = sorted(obs_group.keys())
+            shapes = {key: list(obs_group[key].shape) for key in keys}
+            n = len(obs_group["robot0_eef_pos"])
+            mid = sorted({int(round((n - 1) * k / 6.0)) for k in range(1, 6)})
+            frames = list(range(min(10, n))) + [frame for frame in mid if frame >= 10]
+            rows = []
+            eef = np.asarray(obs_group["robot0_eef_pos"])
+            object_pose = np.asarray(obs_group["object"][:, :7])
+            for frame in frames:
+                rows.append({
+                    "frame": int(frame),
+                    "robot0_eef_pos": np.asarray(eef[frame], dtype=np.float64).tolist(),
+                    "object_0_7": np.asarray(object_pose[frame], dtype=np.float64).tolist(),
+                })
+            sample_data.append({
+                "demo": demo_name,
+                "skill": skill_by_demo[demo_name],
+                "length": int(n),
+                "obs_keys": keys,
+                "obs_shapes": shapes,
+                "sampled_frames": rows,
+            })
+
+        result = {
+            "task": task,
+            "dataset_path": str(path.resolve()),
+            "dataset_sha256": _sha256(path),
+            "demo_count": total_demos,
+            "data_attrs": {str(k): _decode(v) for k, v in data.attrs.items()},
+            "env_args": env_args,
+            "qc_observation_concatenation": [
+                {"hdf5_key": key, "qc_slice": slice_name, "dimension": dim}
+                for key, slice_name, dim in QC_OBS_ORDER
+            ],
+            "samples": sample_data,
+            "first_10_frame_jumps_over_5cm": {
+                "demos_with_at_least_one_jump": early_jump_demo_count,
+                "demo_fraction": early_jump_demo_count / total_demos,
+                "jump_transitions": early_jump_count,
+                "transitions_checked": total_demos * 9,
+            },
+        }
+    watch.set_counts(state_count=total_demos, queue_size=0)
+    target = output / "data_contract.json"
+    target.write_text(json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    return result
+
+
+def _sha256(path: Path) -> str:
+    import hashlib
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("stage", choices=("contract",))
+    parser.add_argument("--task", choices=("can", "square"), required=True)
+    parser.add_argument("--abort-json", type=Path, required=True)
+    parser.add_argument("--memory-cap-bytes", type=int, required=True)
+    args = parser.parse_args()
+    with RSSWatch(args.stage, args.memory_cap_bytes, args.abort_json,
+                  interval_s=1.0) as watch:
+        result = stage_contract(args.task, watch)
+    print(json.dumps({
+        "task": result["task"],
+        "dataset_sha256": result["dataset_sha256"],
+        "demo_count": result["demo_count"],
+        "env_args": result["env_args"],
+        "samples": result["samples"],
+        "early_jumps": result["first_10_frame_jumps_over_5cm"],
+        "output": str(_output(args.task) / "data_contract.json"),
+    }, indent=2, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

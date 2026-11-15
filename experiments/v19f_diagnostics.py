@@ -621,6 +621,8 @@ def _select_states(arrays: dict[str, np.ndarray], episodes: list[dict], count_pe
     for phase_id, phase_name in PHASE_NAMES.items():
         per_episode_candidates = []
         for ep_index, episode in enumerate(episodes):
+            if not failed_first and not episode["success"]:
+                continue
             if failed_first and episode["success"]:
                 priority = 1
             else:

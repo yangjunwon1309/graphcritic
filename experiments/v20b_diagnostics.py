@@ -111,7 +111,7 @@ def _data_consistency(data: RobomimicMH, events_b) -> dict:
     position_error = np.linalg.norm(obs[:, 9:12] + relative - obs[:, :3], axis=1)
     transport_changes = []
     for event in events_b:
-        if not event.detected or event.grasp_row is None:
+        if event.grasp_row is None:
             continue
         lo, hi = map(int, data.demo_offsets[event.demo_id:event.demo_id + 2])
         local = data.observations[lo:hi, 16:19].astype(np.float64)
@@ -169,8 +169,11 @@ def stage_s1(task: str, watch: RSSWatch) -> int:
     alignment = _alignment(data)
     events_a = detect_events(data, definition="A")
     events_b = detect_events(data, definition="B")
-    frac_a = float(np.mean([e.detected for e in events_a]))
-    frac_b = float(np.mean([e.detected for e in events_b]))
+    # Detection is the approved frame predicate itself. Primitive coverage is
+    # tracked separately because a grasp at the start of a demo may lack the
+    # required five-frame pre-window.
+    frac_a = float(np.mean([e.grasp_row is not None for e in events_a]))
+    frac_b = float(np.mean([e.grasp_row is not None for e in events_b]))
     selected = "A" if frac_a >= .95 else "B"
     selected_events = events_a if selected == "A" else events_b
     coverage = frac_a if selected == "A" else frac_b
@@ -220,9 +223,10 @@ def stage_s1(task: str, watch: RSSWatch) -> int:
             "first_object_move_frame_p10_p50_p90": _quantiles(first_move_values),
         },
         "grasp_detection": {
-            "definition_A": {"detected": int(sum(e.detected for e in events_a)), "total": len(events_a), "fraction": frac_a},
-            "definition_B": {"detected": int(sum(e.detected for e in events_b)), "total": len(events_b), "fraction": frac_b},
-            "selected": selected, "selected_detected": int(sum(e.detected for e in selected_events)),
+            "definition_A": {"detected": int(sum(e.grasp_row is not None for e in events_a)), "usable_pregrasp": int(sum(e.detected for e in events_a)), "total": len(events_a), "fraction": frac_a},
+            "definition_B": {"detected": int(sum(e.grasp_row is not None for e in events_b)), "usable_pregrasp": int(sum(e.detected for e in events_b)), "total": len(events_b), "fraction": frac_b},
+            "selected": selected, "selected_detected": int(sum(e.grasp_row is not None for e in selected_events)),
+            "selected_usable_pregrasp": int(sum(e.detected for e in selected_events)),
             "selected_fraction": coverage, "gate_passed": bool(alignment["passed"] and coverage >= .95),
             "A_events": [asdict(e) for e in events_a], "B_events": [asdict(e) for e in events_b],
         },

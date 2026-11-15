@@ -366,6 +366,7 @@ def reverse_layout_dijkstra_compact(
     transplant_penalty: float = 10.5,
     clearance_m: float = CLEARANCE_M,
     rss_watch=None,
+    destination_only_noninterference: bool = False,
 ) -> CompactLayoutSolution:
     """Build exact reverse costs with numeric vocabularies and an indexed heap.
 
@@ -489,8 +490,12 @@ def reverse_layout_dijkstra_compact(
                         result[np.asarray(cell_ids, dtype=np.int32)] = True
             return result
 
-        full_forbidden = path_forbidden(primitive_path, effector_path)
-        forbidden = path_forbidden(blocking_path, blocking_effector_path)
+        if destination_only_noninterference:
+            full_forbidden = np.zeros(len(other_vocab), dtype=bool)
+            forbidden = np.zeros(len(other_vocab), dtype=bool)
+        else:
+            full_forbidden = path_forbidden(primitive_path, effector_path)
+            forbidden = path_forbidden(blocking_path, blocking_effector_path)
         destination = end_xy[primitive_id].astype(np.float64) * GRID_M
         destination_gap = np.linalg.norm(other_centers - destination[None, :], axis=1)
         forbidden |= destination_gap < clearance_m
@@ -503,17 +508,20 @@ def reverse_layout_dijkstra_compact(
         if end_kind in (STACKED_ON_0, STACKED_ON_1):
             supporter = 0 if end_kind == STACKED_ON_0 else 1
             if supporter == 1 - k:
-                path_distance = np.linalg.norm(primitive_path.astype(np.float64) - destination[None, :], axis=1)
-                near = path_distance < clearance_m
-                if effector_path is not None:
-                    effector_distance = np.linalg.norm(effector_path.astype(np.float64) - destination[None, :], axis=1)
-                    near |= effector_distance < clearance_m
-                near_ids = np.flatnonzero(near)
-                suffix_ok = (not len(near_ids)) or (
-                    near_ids[0] > 0 and near_ids[-1] == len(path_distance) - 1
-                    and np.all(np.diff(near_ids) == 1)
-                )
-                stack_eligible[primitive_id] = bool(suffix_ok and path_distance[-1] <= 0.02 + 1e-12)
+                if destination_only_noninterference:
+                    stack_eligible[primitive_id] = True
+                else:
+                    path_distance = np.linalg.norm(primitive_path.astype(np.float64) - destination[None, :], axis=1)
+                    near = path_distance < clearance_m
+                    if effector_path is not None:
+                        effector_distance = np.linalg.norm(effector_path.astype(np.float64) - destination[None, :], axis=1)
+                        near |= effector_distance < clearance_m
+                    near_ids = np.flatnonzero(near)
+                    suffix_ok = (not len(near_ids)) or (
+                        near_ids[0] > 0 and near_ids[-1] == len(path_distance) - 1
+                        and np.all(np.diff(near_ids) == 1)
+                    )
+                    stack_eligible[primitive_id] = bool(suffix_ok and path_distance[-1] <= 0.02 + 1e-12)
                 end_cell_other[primitive_id] = _cell_ids(other_vocab, end_xy[primitive_id:primitive_id + 1])[0]
     del forbidden, packed, full_forbidden
 

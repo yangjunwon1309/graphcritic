@@ -175,6 +175,8 @@ def main() -> int:
     parser.add_argument("--height-aware-noninterference", action="store_true",
                         help="block only low-height cube/effector XY path frames")
     parser.add_argument("--clearance-m", type=float, default=0.06)
+    parser.add_argument("--destination-only-noninterference", action="store_true",
+                        help="ignore primitive paths; retain destination clearance and support constraints only")
     parser.add_argument("--primitive-fraction", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--memory-cap-bytes", type=int, required=True)
@@ -213,6 +215,7 @@ def main() -> int:
             low_effector_path_xy=primitive[11],
             extra_cells_0=extra0, extra_cells_1=extra1, goal_layouts=goals,
             transplant_penalty=args.transplant_penalty, clearance_m=args.clearance_m, rss_watch=watch,
+            destination_only_noninterference=args.destination_only_noninterference,
         )
         watch.check()
         np.savez_compressed(
@@ -235,6 +238,7 @@ def main() -> int:
             "primitive_fraction": float(args.primitive_fraction), "sample_seed": int(args.seed),
             "grid_m": GRID_M, "clearance_m": float(args.clearance_m),
             "noninterference_path": "cube_union_effector_xy" if args.include_effector_path else "cube_only",
+            "destination_only_noninterference": bool(args.destination_only_noninterference),
             "height_aware_noninterference": bool(args.height_aware_noninterference),
             "low_frame_rule": (
                 "(moved_cube_bottom < other_cube_top + 0.02m) or "

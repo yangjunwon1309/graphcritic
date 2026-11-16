@@ -518,12 +518,180 @@ Artifacts: [Can v20d](../outputs/robomimic/can_mh/v20d/),
 hashes, rate estimates, start diagnostics, and F3 status; `g1.json` files
 contain the per-episode sampled C traces and gate calculations.
 
+## v2.0e continuation — exclude initial teleport frames
+
+Date: 2026-11-16. New diagnostics are under
+`outputs/robomimic/{can,square}_mh/v20e/`; previous v2.0 artifacts were not
+overwritten. Can passed transition alignment and first-movement detection, but
+had no eligible pre-movement chunk nodes and failed the additional S1 timing
+gate. Per that stop gate, the canonical run stopped before graph construction;
+Square contract and reset diagnostics were completed, but Square S1 and all
+later stages were not started.
+
+### Data contract and reset diagnostics
+
+The datasets were opened with h5py directly, without the QC loader. Both use
+the `robot0_eef_pos`, `robot0_eef_quat`, `robot0_gripper_qpos`, and `object`
+fields for the QC 23D observation. Full `data.attrs` / `env_args`, sampled
+observation keys and shapes, and `object[0:7]` plus EEF positions at frames
+0–9 and five intermediate frames for three demonstrations are in each linked
+contract artifact. The observation mapping is:
+
+| HDF5 key | Field | QC observation slice |
+|---|---|---|
+| `robot0_eef_pos` | EEF position (3) | `obs[0:3]` |
+| `robot0_eef_quat` | EEF quaternion (4) | `obs[3:7]` |
+| `robot0_gripper_qpos` | Gripper qpos (2) | `obs[7:9]` |
+| `object` | Object block (14; position 3, quaternion 4 first) | `obs[9:23]` |
+
+| Task | HDF5 dataset / SHA256 | Environment / version / type | Demos / transitions | Obs / action | First 10 frames: demos with >5 cm jump; transitions |
+|---|---|---|---:|---:|---|
+| Can | MH low_dim / `c4a34c837913446d295c6ca38f2b31888d69812198478af470ecb84a99e9f7d7` | `PickPlaceCan` / `1.5.1` / 1 | 300 / 62,756 | 23 / 7 | 300/300; 300/2,700 |
+| Square | MH low_dim / `da7dee0b6da49feae81dbde8fc6508660788e2131098f72ca44f60528405172d` | `NutAssemblySquare` / `1.5.1` / 1 | 300 / 80,731 | 23 / 7 | 300/300; 300/2,700 |
+
+Both `env_args` have the same configuration: Panda, `BASIC` controller with
+`OSC_POSE` and `GRIP`, 20 Hz, object observations enabled, camera observations
+and renderers disabled, and `reward_shaping=false`; the complete attributes
+and controller arguments are preserved in the JSON files. Sampled demos were
+`demo_0`, `demo_100`, and `demo_50` (better / okay / worse), with lengths
+118 / 156 / 310 frames for Can and 127 / 258 / 503 for Square. Their per-key
+shapes and all requested frame samples are in the artifacts.
+
+Reset checks used seeds 0–49 and ten zero-action environment steps after
+reset. A stable frame is the end of the first five-transition window with
+position span under 3 mm and orientation span under 3 degrees.
+
+| Task | Per-step object displacement p50 / p90 | Per-seed max displacement p50 / p90 | Any step >5 cm | Stable frame found | Stable frame index p10 / p50 / p90 | `C_start` |
+|---|---:|---:|---:|---:|---|---|
+| Can | 0.028 / 0.057 mm | 0.055 / 0.082 mm | 0/50 | 50/50 | 5 / 5 / 5 | N/A; no source potentials |
+| Square | 1.541 / 23.401 mm | 35.010 / 35.010 mm | 0/50 | 0/50 | N/A | N/A; graph not built |
+
+Can `C_start` would use the first stable reset observation (frame 5), but could
+not be computed because S1 produced no source nodes. Square had no stable
+window in its first ten zero-action steps, and its graph stage was not run.
+
+### S1 — initial jumps, valid start, and source nodes
+
+For each demo, `j*` is the destination frame of the last >5 cm adjacent
+position transition among the first 20 frames; `s0=j*+3`. The first movement
+is the endpoint of the first five-transition window starting at or after
+`s0` with displacement at least 5 mm. A source node must be a stationary
+(<3 mm position span, <3° orientation span) five-frame chunk-boundary window
+fully at/after `s0` and ending before first movement. Frames before `s0` were
+excluded from these checks and V2 rate estimates, while remaining in temporal
+edges and own-demo costs.
+
+| Can S1 metric | Result |
+|---|---:|
+| QC-aligned transitions | 62,756/62,756; observations, next observations, actions, rewards, terminals, and masks all equal |
+| `j*` frame p10 / p50 / p90; demos | 1 / 1 / 1; 300/300 |
+| Position difference across `j*` p50 | 0.909 m |
+| `s0` frame p10 / p50 / p90 | 4 / 4 / 4 |
+| Position std norm in first 10 frames after `s0`, p50 | 14.078 mm |
+| First movement detected | 300/300 (100%) |
+| First movement frame p10 / p50 / p90, better | 9 / 9 / 9 |
+| First movement frame p10 / p50 / p90, okay | 9 / 9 / 9 |
+| First movement frame p10 / p50 / p90, worse | 9 / 9 / 9 |
+| Pre-movement nodes per demo p10 / p50 / p90 | 0 / 0 / 0 |
+| Demos with at least one pre-movement node | 0/300 (0%) |
+| Demos excluded for movement not detected | 0 |
+
+| S1 gate | Required | Result |
+|---|---:|---|
+| QC row alignment | Exact | Pass |
+| First movement detected | ≥80% | 100% — Pass |
+| Demos with ≥1 source node | ≥80% | 0% — **Fail** |
+| Median first movement frame | ≥ median `s0` + 20 (≥24) | 9 — **Fail** |
+| Overall Can S1 | All gates | **Fail; stop** |
+
+The earliest chunk-boundary window wholly after `s0` ended at frame 10, while
+the movement window ended at frame 9. Thus no pre-movement source node could
+be assigned even though every demo had a detected first movement. The object
+also remained variable after `s0` (first-10-frame position std p50 14.078 mm).
+
+### Stop point and unrun stages
+
+Can failed the required source-node coverage and first-movement timing gates.
+The canonical workflow stopped before Can S2/G1 and before Square S1, as well
+as before both tasks' dθ training, V1/V2 graph and target builds, F3, D1/G1,
+gamma selection, or S4 policy training. Square's h5py contract and reset
+probe above are diagnostics only; its S1 scan was not started. No discounted
+targets or policy performance results are available for v2.0e.
+
+### Commits, checks, memory, and timing
+
+All experiment stages started with root, QC, FQL, and DQC worktrees clean.
+Root implementation revisions were `8c0f6cd` for the initial contract/reset
+workflow and `e9172dc` for the corrected QC import path used by the successful
+reset retry and Can S1. QC stayed clean at
+`66eb7f74884a0d1c49506fc33b22c052d5415af9`; FQL was clean and detached at
+`e8cd16eb490332924dfa2492097219f181765933` (equal to `origin/master`); DQC
+stayed clean at `341c52956ac445238cf95d71817451c4531efd7e`. No submodule
+source changed. `py_compile` and `git diff --check` passed; pytest was not
+run. An initial Can reset attempt failed at import before running the
+environment; its import path was corrected before the successful retry.
+
+Before execution `free -g` showed 15 GiB total and 11 GiB available. Each
+process ran alone in a user systemd scope with
+`MemoryMax=min(40% × MemAvailable, 12 GiB)`, a one-second psutil RSS watcher,
+`/usr/bin/time -v`, and `XLA_PYTHON_CLIENT_PREALLOCATE=false`. Caps were
+4.522–4.558 GiB; no RSS abort record was written.
+
+| Task / stage | MemoryMax | Wall time | Max RSS | Exit / note |
+|---|---:|---:|---:|---|
+| Can contract | 4,894,475,878 B | 1.04 s | 119,104 KiB | 0 |
+| Square contract | 4,889,849,036 B | 1.04 s | 119,704 KiB | 0 |
+| Can reset initial attempt | 4,886,942,515 B | 110,612 KiB | 1.04 s | 1; import error before environment steps |
+| Can reset, corrected import | 4,874,674,176 B | 21.15 s | 1,310,148 KiB | 0 |
+| Square reset, 50 seeds × 10 steps | 4,856,445,337 B | 22.16 s | 1,322,692 KiB | 0 |
+| Can S1, valid-start scan | 4,863,918,080 B | 7.07 s | 1,178,620 KiB | 2; S1 gates failed |
+
+Artifacts: [Can v20e](../outputs/robomimic/can_mh/v20e/) and
+[Square v20e](../outputs/robomimic/square_mh/v20e/). Contract JSON files hold
+the full environment attributes and sampled observations; reset diagnostics
+are in `reset_zero_action.json`, and Can's movement / gate details are in
+`s1_valid_start.json`. Commands are in [RUN_v2.0e.md](RUN_v2.0e.md).
+
 ## push 명령
 
 - QC (`graph-critic`): `66eb7f7 Add v2.0 robomimic BC evaluation and target checks`.
 - FQL (`master`): 변경 없음; detached at `e8cd16eb490332924dfa2492097219f181765933`, equal to `origin/master`.
 - DQC (`graph-critic`): 변경 없음.
-- Root (`quasi_develop`) pending commits: `62dccf5 Use direct potential for v2.0d pre-move G1 states`; `7966b15 Build v2.0d switch graph and G1 diagnostics`; `54f7564 Scan v2.0d first movement after frame three`; `f96c1c1 Add v2.0d pre-movement S1 gate`; `5949daa Add v2.0d robomimic contract inspection`; `7c14603 Record v2.0c Can S1 stop results`; `573611e Audit v2.0c relative position conventions`; `26f3fd6 Correct robomimic events for v2.0c`; `636b31a List v2.0b pending push commits`; `107a23c Record v2.0b robomimic S1 gate results`; `041dc2d Count v2.0b grasp predicates separately from primitives`; `900c7a9 Revise robomimic grasp events for v2.0b`; `7776f90 Record v2.0 S1 stop results`; `15add55 Copy v2.0 initial pose samples before state replay`; `71b7bd9 Replay v2.0 pose samples in demo-specific models`; `2a1007d Guard robomimic simulator cleanup in S1`; `c00535f Load v2.0 adapter outside QC env package shadowing`; `4f7e1dc Implement v2.0 robomimic MH graph workflow`; `eb57bfa Record v1.9g graph monotonicity results`; `1ab2395 Match v1.9g trajectory sampling to v1.9f`; `a7a1975 Implement v1.9g simplified cube graphs`; `4e998a4 Record v1.9f QC graph diagnostics`; `7ddcadb Restrict v1.9f T ranking states to successes`; `486b148 Serialize unmatched v1.9f costs as null`; `ba07e1e Record cube task success in v1.9f rollouts`; `4088258 Write v1.9f evaluation summary to file`; `fab3db3 Fix v1.9f evaluation artifact paths`; `4cbd490 Add v1.9f checkpoint diagnostics`; `96db121 Record v1.9e robot-conditioned graph results`; `18c21ef Implement v1.9e robot-conditioned layout potentials`; the v2.0d runbook/results commit is current `HEAD` and is printed by the root command below.
+- Root (`quasi_develop`) pending commits:
+  - `e9172dc Fix v2.0e QC import path`
+  - `8c0f6cd Add v2.0e robomimic reset movement diagnostics`
+  - `a7d911f Record v2.0d robomimic switch gate results`
+  - `62dccf5 Use direct potential for v2.0d pre-move G1 states`
+  - `7966b15 Build v2.0d switch graph and G1 diagnostics`
+  - `54f7564 Scan v2.0d first movement after frame three`
+  - `f96c1c1 Add v2.0d pre-movement S1 gate`
+  - `5949daa Add v2.0d robomimic contract inspection`
+  - `7c14603 Record v2.0c Can S1 stop results`
+  - `573611e Audit v2.0c relative position conventions`
+  - `26f3fd6 Correct robomimic events for v2.0c`
+  - `636b31a List v2.0b pending push commits`
+  - `107a23c Record v2.0b robomimic S1 gate results`
+  - `041dc2d Count v2.0b grasp predicates separately from primitives`
+  - `900c7a9 Revise robomimic grasp events for v2.0b`
+  - `7776f90 Record v2.0 S1 stop results`
+  - `15add55 Copy v2.0 initial pose samples before state replay`
+  - `71b7bd9 Replay v2.0 pose samples in demo-specific models`
+  - `2a1007d Guard robomimic simulator cleanup in S1`
+  - `c00535f Load v2.0 adapter outside QC env package shadowing`
+  - `4f7e1dc Implement v2.0 robomimic MH graph workflow`
+  - `eb57bfa Record v1.9g graph monotonicity results`
+  - `1ab2395 Match v1.9g trajectory sampling to v1.9f`
+  - `a7a1975 Implement v1.9g simplified cube graphs`
+  - `4e998a4 Record v1.9f QC graph diagnostics`
+  - `7ddcadb Restrict v1.9f T ranking states to successes`
+  - `486b148 Serialize unmatched v1.9f costs as null`
+  - `ba07e1e Record cube task success in v1.9f rollouts`
+  - `4088258 Write v1.9f evaluation summary to file`
+  - `fab3db3 Fix v1.9f evaluation artifact paths`
+  - `4cbd490 Add v1.9f checkpoint diagnostics`
+  - `96db121 Record v1.9e robot-conditioned graph results`
+  - `18c21ef Implement v1.9e robot-conditioned layout potentials`
+  - The v2.0e results-report commit is current `HEAD`; its hash and title are printed by the root command below.
 
 ```bash
 cd /home/url/graphcritic/third_party/qc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic

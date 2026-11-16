@@ -13,6 +13,9 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+QC_ROOT = ROOT / "third_party" / "qc"
+if str(QC_ROOT) not in sys.path:
+    sys.path.insert(0, str(QC_ROOT))
 
 from experiments import v20d_diagnostics as v20d
 from experiments.v19_memory import RSSWatch

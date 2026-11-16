@@ -19,7 +19,7 @@ mkdir -p "$V/logs"
 free -g | tee "$V/logs/free_before_contract.txt"
 CAP_BYTES=$("$PY" experiments/v20_memory.py --record "$V/logs/memory_caps.jsonl" --print-cap)
 systemd-run --user --scope -p "MemoryMax=${CAP_BYTES}B" \
-  /usr/bin/time -v env XLA_PYTHON_CLIENT_PREALLOCATE=false \
+  /usr/bin/time -v env XLA_PYTHON_CLIENT_PREALLOCATE=false PYTHONPATH="$ROOT:$ROOT/third_party/qc" \
   "$PY" experiments/v19_run_with_watch.py --stage "v20e-${TASK}-contract" \
   --memory-cap-bytes "$CAP_BYTES" --abort-json "$V/logs/memory_abort_contract.json" -- \
   "$PY" experiments/v20e_diagnostics.py contract --task "$TASK" \

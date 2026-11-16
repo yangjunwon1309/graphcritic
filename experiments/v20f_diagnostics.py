@@ -990,9 +990,13 @@ def _discounted_targets(data: RobomimicMH, cost: np.ndarray, included: np.ndarra
             else:
                 y[row] = 1.0 / (1.0 - gamma)
                 source[row] = 2
+    loss_mask = valid & np.asarray(included, dtype=np.bool_)
+    excluded_valid = valid & ~loss_mask
+    y[excluded_valid] = 0.0
+    source[excluded_valid] = 4
     return TargetSet(y=y, valid=valid, h=h, unit="steps", graph_hash=graph_hash,
                      dataset_id=data.dataset_id, source=source, kind="discounted",
-                     loss_mask=valid & included, discount_gamma=float(gamma))
+                     loss_mask=loss_mask, discount_gamma=float(gamma))
 
 
 def stage_graph(task: str, variant: str, watch: RSSWatch) -> dict:

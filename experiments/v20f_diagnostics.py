@@ -226,9 +226,13 @@ def stage_pose_validation(task: str, watch: RSSWatch) -> dict:
     """Validate corrected world-pose slices against MuJoCo body poses."""
     from robomimic.utils import env_utils as EnvUtils
     from robomimic.utils import file_utils as FileUtils
+    from robomimic.utils import obs_utils as ObsUtils
 
     path = _dataset_path(task)
     body_stem = "Can" if task == "can" else "SquareNut"
+    ObsUtils.initialize_obs_modality_mapping_from_dict({
+        "low_dim": ["robot0_eef_pos", "robot0_eef_quat", "robot0_gripper_qpos", "object"],
+    })
     rng = np.random.default_rng(0)
     with h5py.File(path, "r") as source:
         data_group = source["data"]

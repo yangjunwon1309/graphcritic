@@ -250,7 +250,52 @@ discounted h=5, γ=0.995 target.
 - QC (`graph-critic`) commits pending push: `2344dc3 Add graph-advantage BC weights for v2.0g`; `66eb7f7 Add v2.0 robomimic BC evaluation and target checks`.
 - FQL (`master`): 변경 없음; detached at `e8cd16eb490332924dfa2492097219f181765933`, equal to `origin/master`.
 - DQC (`graph-critic`): 변경 없음.
-- Root (`quasi_develop`): pending commits are listed by the command below; this report is current `HEAD`.
+- Root (`quasi_develop`) commits pending push:
+  - `fbaec2d Record v2.0g graph advantage and Square results`
+  - `c170078 Implement v2.0g weighted BC and Square settling`
+  - `30f3957 Record v2.0f corrected robomimic pose results`
+  - `87ca7be Collect v2.0f final success lengths`
+  - `08cace2 Align v2.0f targets with QC chunk validity`
+  - `6911a11 Handle empty v2.0f G1 source sets`
+  - `065382d Mask held-out v2.0f graph targets correctly`
+  - `49daf80 Read v2.0f pose from wrapped robosuite simulator`
+  - `0a6ca3c Initialize robomimic observations in v2.0f pose audit`
+  - `0c4a4f8 Implement v2.0f corrected robomimic pose workflow`
+  - `c93337b Record v2.0e reset and movement gate results`
+  - `e9172dc Fix v2.0e QC import path`
+  - `8c0f6cd Add v2.0e robomimic reset movement diagnostics`
+  - `a7d911f Record v2.0d robomimic switch gate results`
+  - `62dccf5 Use direct potential for v2.0d pre-move G1 states`
+  - `7966b15 Build v2.0d switch graph and G1 diagnostics`
+  - `54f7564 Scan v2.0d first movement after frame three`
+  - `f96c1c1 Add v2.0d pre-movement S1 gate`
+  - `5949daa Add v2.0d robomimic contract inspection`
+  - `7c14603 Record v2.0c Can S1 stop results`
+  - `573611e Audit v2.0c relative position conventions`
+  - `26f3fd6 Correct robomimic events for v2.0c`
+  - `636b31a List v2.0b pending push commits`
+  - `107a23c Record v2.0b robomimic S1 gate results`
+  - `041dc2d Count v2.0b grasp predicates separately from primitives`
+  - `900c7a9 Revise robomimic grasp events for v2.0b`
+  - `7776f90 Record v2.0 S1 stop results`
+  - `15add55 Copy v2.0 initial pose samples before state replay`
+  - `71b7bd9 Replay v2.0 pose samples in demo-specific models`
+  - `2a1007d Guard robomimic simulator cleanup in S1`
+  - `c00535f Load v2.0 adapter outside QC env package shadowing`
+  - `4f7e1dc Implement v2.0 robomimic MH graph workflow`
+  - `eb57bfa Record v1.9g graph monotonicity results`
+  - `1ab2395 Match v1.9g trajectory sampling to v1.9f`
+  - `a7a1975 Implement v1.9g simplified cube graphs`
+  - `4e998a4 Record v1.9f QC graph diagnostics`
+  - `7ddcadb Restrict v1.9f T ranking states to successes`
+  - `486b148 Serialize unmatched v1.9f costs as null`
+  - `ba07e1e Record cube task success in v1.9f rollouts`
+  - `4088258 Write v1.9f evaluation summary to file`
+  - `fab3db3 Fix v1.9f evaluation artifact paths`
+  - `4cbd490 Add v1.9f checkpoint diagnostics`
+  - `96db121 Record v1.9e robot-conditioned graph results`
+  - `18c21ef Implement v1.9e robot-conditioned layout potentials`
+  - This push-list update is current `HEAD`; its hash and title appear in the command output below.
 
 ```bash
 cd /home/url/graphcritic/third_party/qc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic

@@ -272,9 +272,10 @@ def stage_pose_validation(task: str, watch: RSSWatch) -> dict:
                     # reset_to handles model replacement for the first frame of
                     # each demonstration and state restore + forward thereafter.
                     sim_obs = env.reset_to(payload)
-                    resolved_body_name, body_id = _object_body_id(env.sim.model, body_stem)
-                    sim_pos = np.asarray(env.sim.data.body_xpos[body_id], dtype=np.float64).copy()
-                    sim_quat_wxyz = np.asarray(env.sim.data.body_xquat[body_id], dtype=np.float64).copy()
+                    sim = env.env.sim
+                    resolved_body_name, body_id = _object_body_id(sim.model, body_stem)
+                    sim_pos = np.asarray(sim.data.body_xpos[body_id], dtype=np.float64).copy()
+                    sim_quat_wxyz = np.asarray(sim.data.body_xquat[body_id], dtype=np.float64).copy()
                     raw_obj = np.asarray(obs_group["object"][frame], dtype=np.float64)
                     saved_pose = object_world_pose_from_block(raw_obj)
                     position_error = float(np.linalg.norm(saved_pose[:3] - sim_pos))

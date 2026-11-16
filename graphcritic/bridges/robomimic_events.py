@@ -91,6 +91,80 @@ def quaternion_angle(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return 2.0 * np.arccos(np.clip(dot, 0.0, 1.0))
 
 
+def settling_movement_nodes(
+    observations: np.ndarray,
+    *,
+    enabled: bool,
+    window: int = WINDOW,
+    position_threshold_m: float = 0.003,
+    rotation_threshold_deg: float = 3.0,
+    first_move_threshold_m: float = FIRST_MOVE_M,
+) -> tuple[int | None, int | None, list[int]]:
+    """Return settling frame, first post-settle move, and quiet chunk nodes.
+
+    When disabled, frame zero remains excluded as in the v2.0f movement scan.
+    With settling enabled, the first frame at or after one whose following
+    ``window`` observed frames stay inside the supplied pose spans is the
+    settle frame. Movement and candidate windows use ``window`` transitions.
+    """
+    values = np.asarray(observations, dtype=np.float64)
+    pose = object_world_pose(values)
+    position, quat = pose[:, :3], pose[:, 3:7]
+    if not enabled:
+        first_move = None
+        for end in range(1 + window, len(values)):
+            if np.linalg.norm(position[end] - position[end - window]) >= first_move_threshold_m:
+                first_move = end
+                break
+        pre_nodes: list[int] = []
+        for end in range(window, len(values), window):
+            start = end - window
+            if start < 1 or first_move is None or end >= first_move:
+                continue
+            pos_span = float(np.max(np.linalg.norm(position[start:end + 1] - position[start], axis=1)))
+            rot_span = float(np.max(quaternion_angle(
+                np.broadcast_to(quat[start], quat[start:end + 1].shape), quat[start:end + 1]
+            )))
+            if pos_span < position_threshold_m and rot_span < math.radians(rotation_threshold_deg):
+                pre_nodes.append(end)
+        return None, first_move, pre_nodes
+
+    settle = None
+    for start in range(1, max(1, len(values) - window + 1)):
+        end = start + window - 1
+        if end >= len(values):
+            break
+        pos_span = float(np.max(np.linalg.norm(position[start:end + 1] - position[start], axis=1)))
+        rot_span = float(np.max(quaternion_angle(
+            np.broadcast_to(quat[start], quat[start:end + 1].shape), quat[start:end + 1]
+        )))
+        if pos_span < position_threshold_m and rot_span < math.radians(rotation_threshold_deg):
+            settle = start
+            break
+    if settle is None:
+        return None, None, []
+
+    first_move = None
+    for end in range(settle + window, len(values)):
+        if np.linalg.norm(position[end] - position[end - window]) >= first_move_threshold_m:
+            first_move = end
+            break
+    pre_nodes = []
+    if first_move is not None:
+        first_boundary = ((settle + window - 1) // window) * window
+        for end in range(max(window, first_boundary), min(first_move, len(values)), window):
+            start = end - window
+            if start < settle or end >= first_move:
+                continue
+            pos_span = float(np.max(np.linalg.norm(position[start:end + 1] - position[start], axis=1)))
+            rot_span = float(np.max(quaternion_angle(
+                np.broadcast_to(quat[start], quat[start:end + 1].shape), quat[start:end + 1]
+            )))
+            if pos_span < position_threshold_m and rot_span < math.radians(rotation_threshold_deg):
+                pre_nodes.append(end)
+    return settle, first_move, pre_nodes
+
+
 def quaternion_yaw(quat_xyzw: np.ndarray) -> float:
     x, y, z, w = normalize_quaternion(np.asarray(quat_xyzw, dtype=np.float64))
     return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))

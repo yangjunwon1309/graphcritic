@@ -20,6 +20,30 @@ SETTLE_FRAMES = 10
 CLOSE_DELTA = 1e-4
 YAW_BIN_DEG = 15.0
 
+# QC concatenates the robomimic ``object`` observation unchanged. Its 14D
+# order is [eef-relative position (3), eef-relative quaternion (4), world
+# position (3), world quaternion (4)]. Do not treat obs[9:16] as world pose.
+OBJECT_REL_POS = slice(9, 12)
+OBJECT_REL_QUAT = slice(12, 16)
+OBJECT_WORLD_POS = slice(16, 19)
+OBJECT_WORLD_QUAT = slice(19, 23)
+
+
+def object_world_pose(observations: np.ndarray) -> np.ndarray:
+    """Return object world xyz + quaternion from a QC 23D observation."""
+    values = np.asarray(observations)
+    if values.shape[-1] != 23:
+        raise ValueError("robomimic QC observations must have width 23")
+    return np.concatenate((values[..., OBJECT_WORLD_POS], values[..., OBJECT_WORLD_QUAT]), axis=-1)
+
+
+def object_world_pose_from_block(object_block: np.ndarray) -> np.ndarray:
+    """Return object world xyz + quaternion from a raw 14D HDF5 object block."""
+    values = np.asarray(object_block)
+    if values.shape[-1] != 14:
+        raise ValueError("robomimic object observations must have width 14")
+    return np.concatenate((values[..., 7:10], values[..., 10:14]), axis=-1)
+
 
 @dataclass(frozen=True)
 class DemoEvent:
@@ -144,8 +168,8 @@ def _event_for_definition(data: RobomimicMH, demo_id: int, definition: str, *,
     reward = np.asarray(data.rewards[start:end], dtype=np.float64)
     first_success_rows = np.flatnonzero(reward > 0.0)
     first_success = int(first_success_rows[0]) if len(first_success_rows) else len(obs)
-    obj = obs[:, 9:23]
-    position = obj[:, :3]
+    obj_pose = object_world_pose(obs)
+    position = obj_pose[:, :3]
     settling_frame, pre_settle_max = _settling_frame(position) if ignore_initial_settling else (0, None)
     first_move = None if (ignore_initial_settling and settling_frame is None) else _first_object_motion(
         position, after_frame=(int(settling_frame or 0) + WINDOW if ignore_initial_settling else 0)
@@ -184,7 +208,7 @@ def _event_for_definition(data: RobomimicMH, demo_id: int, definition: str, *,
         return DemoEvent(demo_id, int(data.demo_skill[demo_id]), len(obs), first_success,
                          close_start, None, None, None, False, definition, first_move, grasp_row,
                          settling_frame, pre_settle_max)
-    cell = object_cell(obj[grasp_row], data.task)
+    cell = object_cell(obj_pose[grasp_row], data.task)
     return DemoEvent(
         demo_id=demo_id,
         worker_skill=int(data.demo_skill[demo_id]),
@@ -240,8 +264,8 @@ def stationary_nodes(obs: np.ndarray, event: DemoEvent) -> np.ndarray:
     result = np.zeros(n, dtype=np.bool_)
     if event.close_start is None:
         return result
-    obj = values[:, 9:23]
-    pos, quat = obj[:, :3], obj[:, 3:7]
+    obj_pose = object_world_pose(values)
+    pos, quat = obj_pose[:, :3], obj_pose[:, 3:7]
     opening = _opening(values[:, 7:9])
     for row in range(n):
         if row >= event.close_start:
@@ -280,8 +304,9 @@ def physical_time_reference_rates(data: RobomimicMH) -> dict[str, float | int]:
         eef_pos.append(obs[:, :3])
         eef_quat.append(obs[:, 3:7])
         grip.append(_opening(obs[:, 7:9]))
-        obj_pos.append(obs[:, 9:12])
-        obj_quat.append(obs[:, 12:16])
+        obj_pose = object_world_pose(obs)
+        obj_pos.append(obj_pose[:, :3])
+        obj_quat.append(obj_pose[:, 3:7])
     rates_pos: list[np.ndarray] = []
     rates_rot: list[np.ndarray] = []
     rates_grip: list[np.ndarray] = []

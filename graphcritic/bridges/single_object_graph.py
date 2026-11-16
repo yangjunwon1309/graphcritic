@@ -16,6 +16,7 @@ from graphcritic.bridges.robomimic_events import (
     WINDOW,
     cell_match,
     object_cell,
+    object_world_pose,
     quaternion_angle,
     robot_frame,
     stationary_nodes,
@@ -141,7 +142,7 @@ def node_potentials(
     phi = np.full(len(values), np.inf, dtype=np.float64)
     selected = np.full(len(values), -1, dtype=np.int32)
     selected_tau = np.full(len(values), np.nan, dtype=np.float32)
-    obj = values[:, 9:16]
+    obj = object_world_pose(values)
     robot = values[:, :9]
     primitive_by_cell = _primitive_key_index(primitives)
     node_cells = [object_cell(pose, task) for pose in obj]
@@ -350,7 +351,7 @@ def select_discount(c_start: np.ndarray) -> dict[str, float | list[float]]:
 
 def direct_start_cost(data: RobomimicMH, graph: SingleObjectGraph, obs: np.ndarray) -> tuple[float, bool]:
     row = np.asarray(obs, dtype=np.float32)
-    cell = object_cell(row[9:16], data.task)
+    cell = object_cell(object_world_pose(row), data.task)
     # A reset has no history; the initial observation is repeated to form its
     # five-frame window. Physical-time tau only uses the final observation.
     candidates = [i for i, key in enumerate(graph.primitive_table.start_cell) if tuple(key) == cell]

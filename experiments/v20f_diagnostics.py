@@ -1238,7 +1238,7 @@ def _g1_for_graph(task: str, variant: str, watch: RSSWatch) -> dict:
             global_row = lo + int(row)
             if first_move is not None and int(row) < int(first_move):
                 source_dtheta = None
-                if variant == "V1":
+                if variant == "V1" and dtheta_metadata is not None:
                     source_dtheta = _normalized_robot_window(
                         obs[max(0, int(row) - WINDOW + 1):int(row) + 1], dtheta_metadata,
                     )

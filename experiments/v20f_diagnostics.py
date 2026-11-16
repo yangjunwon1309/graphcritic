@@ -976,7 +976,10 @@ def _discounted_targets(data: RobomimicMH, cost: np.ndarray, included: np.ndarra
         lo, hi = map(int, data.demo_offsets[demo_id:demo_id + 2])
         for row in range(lo, max(lo, hi - h)):
             end = row + h
-            if end >= hi or np.any(data.terminals[row:end]):
+            # QC's sample_sequence validity excludes terminals before the
+            # final row of the h-step chunk, but allows a terminal on that
+            # final row. Match that contract so target.valid aligns exactly.
+            if end >= hi or np.any(data.terminals[row:end - 1]):
                 continue
             valid[row] = True
             hits = np.flatnonzero(data.rewards[row:end] > 0.0)

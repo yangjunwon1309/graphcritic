@@ -295,9 +295,11 @@ def _arc_length(roll: dict, start: int, horizon: int = HORIZON) -> float | None:
 def _chunk_info(chunk: np.ndarray, close_sign: int) -> dict:
     shaped = np.asarray(chunk, dtype=np.float64).reshape(HORIZON, ACTION_DIM)
     closing = close_sign * shaped[:, 6] > 0.0
+    closing_steps = np.flatnonzero(closing)
     return {
         "action6_mean": float(np.mean(shaped[:, 6])),
-        "closing_command_steps": int(np.count_nonzero(closing)),
+        "closing_command_steps": int(len(closing_steps)),
+        "first_closing_command_offset": int(closing_steps[0]) if len(closing_steps) else None,
         "eef_translation_action_norm_sum": float(np.sum(np.linalg.norm(shaped[:, :3], axis=1))),
     }
 

@@ -31,12 +31,16 @@ means and sample standard deviations.
 |---|---|---|---|
 | A2, A1, A3 graph, A3 TD | `eb39849` | `2344dc3b8d4bc9234137038c9f4eaf6f1ef08828` | Root, QC, FQL, DQC all clean |
 | A1 close-offset enrichment | `8255ec6` | unchanged | All four repositories clean |
+| A1 same-state comparison implementation | `b69fdd8` | unchanged | All four repositories clean |
+| Final A1 rerun with compact rollout summaries | `5f3c7af` | unchanged | All four repositories clean |
 
 An initial interpreter attempt used the base Python, which lacked `psutil` and
 exited before importing the analysis or reading data. The successful stages
-used `.pixi/envs/bench/bin/python`. The event-specific A1 enrichment only adds
-the first close-command offset within each candidate chunk; the original A1
-artifact is preserved under
+used `.pixi/envs/bench/bin/python`. The first A1 calculation used the later
+phase-label divergence, where paired rollout states had already separated. It
+is superseded by the same-reset decision comparison below and preserved at
+`outputs/robomimic/square_mh/v20j/intermediate/a1_phase_divergence_superseded.json`.
+The earlier close-offset artifact remains under
 `outputs/robomimic/square_mh/v20j/intermediate/a1_pre_close_offset/`.
 
 | Check | Result |
@@ -59,67 +63,63 @@ JSON before terminating above 80% of the cap. Each process used
 |---|---:|---:|---:|---:|
 | Base-Python interpreter failure | 4,770,452,275 B | 0.10 s | 30,568 KiB | 1; missing `psutil`, no data loaded |
 | A2 data baseline and rollout summaries | 4,773,283,430 B | 3.86 s | 196,768 KiB | 0 |
-| A1 paired divergence analysis | 4,783,187,558 B | 0.77 s | 78,324 KiB | 0 |
+| A1 phase-divergence comparison (superseded) | 4,783,187,558 B | 0.77 s | 78,324 KiB | 0 |
 | A3 graph V1 forward pass | 4,772,893,491 B | 3:01.39 | 2,148,100 KiB | 0 |
 | A3 TD forward pass | 4,786,298,880 B | 3:00.45 | 2,142,848 KiB | 0 |
 | A1 close-offset enrichment | 4,765,813,964 B | 0.76 s | 78,300 KiB | 0 |
+| A1 shared-reset decision comparison | 4,771,155,148 B | 0.86 s | 77,644 KiB | 0 |
 
 The largest process-tree readings from the one-second watcher were 191,848,448
 B (A2), 79,568,896 B (A1), 2,266,927,104 B (graph), 2,217,414,656 B (TD),
-and 79,601,664 B (A1 enrichment); all were below their 80% thresholds.
+and 79,601,664 B (A1 enrichment). The corrected A1 watcher peak was
+79,568,896 B; all were below their 80% thresholds.
 
-## A1 — graph N=1-success / N=32-failure paired seeds
+## A1 — same-state candidate choice at reset
 
-At the v2.0i phase-divergence step, N=32's selected candidate is compared with
-candidate 0 from that same N=32 candidate batch. Candidate index is zero-based.
-The N=32 candidate 0 is the N=1 proposal only at the same observation and
-decision index.
+The 24 paired seeds are the v2.0i graph episodes where N=1 succeeded and
+N=32 failed. Their reset observations are equal, so the first decision at step
+0 is the shared-state choice point. The selected N=32 candidate is compared
+with candidate 0 from its stored 32-candidate batch. Candidate 0 uses the same
+folded proposal-noise key as the N=1 proposal. Actor outputs are not
+bit-identical across batch sizes: the N=1 executed chunk versus N=32 candidate
+0 maximum absolute action difference had p50 / p90 / max
+`0.000491 / 0.000832 / 0.002200`; 22/24 were within `1e−3`, and 0/24
+within `1e−6`. Reset observations matched in 24/24 pairs, with max absolute
+difference 0. The later v2.0i phase-label divergence occurred at step p10 /
+p50 / p90 `42.2 / 59.5 / 78.1`; it is retained only as context and is not
+used for this same-state candidate comparison.
 
-| State / candidate check across 24 seeds | Result |
-|---|---:|
-| Full-observation L2 difference at divergence, p50 / p90 | 0.197 / 2.008 |
-| Full-observation L2 difference at chunk decision start, p50 / p90 | 0.188 / 2.010 |
-| Observation pairs within `1e−6` absolute tolerance at divergence | 0/24 |
-| Observation pairs within `1e−6` at chunk decision start | 1/24 |
-| Paired N=1 selected chunk matches N=32 candidate 0 within `1e−6` | 0/24 |
-
-Thus the recorded N=1 run was not the same-state candidate-0 action for these
-comparisons. The following candidate comparison is the stored N=32 decision
-itself; paired N=1 eef movement for candidate 0 is unavailable because no
-paired chunk and state matched.
-
-| Quantity at the N=32 decision | Selected candidate | Candidate 0 |
+| Quantity at shared reset decision (24 seeds) | N=32 selected | Candidate 0 |
 |---|---:|---:|
-| Candidate index p50 (selected only) | 14 (p10 / p90: 3.6 / 25.7) | 0 |
-| Chunk mean action[6] p50 | −0.148 | −0.991 |
-| Closing-command steps per 5-action chunk p50 / p90 | 2 / 5 | 0 / 4 |
-| Any closing command in chunk | 15/24 | 6/24 |
-| Translation command norm sum p50 / p90, converted with 0.05 m output scale | 0.071 / 0.136 m | 0.067 / 0.111 m |
-| Actual EEF path length p50 / p90 in executed chunk | 0.0087 / 0.0171 m | Not paired; no matching N=1 state/chunk |
-| N=32 critic score minus candidate-0 score p50 (p10 / p90) | +10.455 (+1.181 / +30.554) | — |
-| `|Q1−Q2|` p50 (p10 / p90) | 1.709 (0.384 / 7.794) | 3.947 (1.583 / 11.613) |
+| Candidate index, p10 / p50 / p90 | 5.3 / 17.5 / 30.7 | 0 |
+| Chunk mean action[6], p50 | −0.9910 | −0.9917 |
+| Closing-command steps per 5-action chunk, p50 / p90 | 0 / 0 | 0 / 0 |
+| Any closing command | 1/24 | 0/24 |
+| Translation command norm sum × 0.05 m, p50 / p90 | 0.122 / 0.195 m | 0.076 / 0.127 m |
+| Observed EEF path length, p50 / p90 | 0.0240 / 0.0333 m | 0.0155 / 0.0246 m* |
+| Critic score: selected − candidate 0, p10 / p50 / p90 | +5.054 / +11.337 / +21.452 | — |
+| `|Q1−Q2|`, p10 / p50 / p90 | 0.322 / 2.078 / 5.384 | 0.576 / 4.886 / 10.019 |
 
-Within the five-action chunks, the selected candidate's first close command
-was earlier than candidate 0 in 13 pairs, later in 1, and at the same offset
-in 2; neither chunk closed in the other 8 pairs. The N=32 selected chunk had
-more closing-command steps in 13 pairs, fewer in 1, and the same count in 10.
-The actual EEF path is measured from the executed N=32 chunk. Translation
-command norm is the sum of the first-three-action vector norms multiplied by
-the controller's 0.05 m per-axis output scale; it is a command magnitude, not
-a simulated counterfactual path.
+N=32 selected candidate index was nonzero in all 24 pairs. Its chunk had more
+closing-command steps than candidate 0 in 1 pair, the same count in 23, and
+fewer in 0. *Candidate 0 has no separately executed path in N=32; the listed
+path is the N=1 executed first-chunk path, whose action is the same-noise
+proposal with the numeric differences above. Translation command norm is a
+scaled command magnitude; the EEF path is measured from the recorded rollout.
 
-Mean relative-state curves around the recorded divergence step (all 24 seeds;
-the per-seed samples at every offset −10…+20 are in `a1_divergence.json`):
+Mean hand-relative position norm and relative yaw around the shared decision
+(all 24 seeds; offsets −10…−1 are unavailable because the decision is at reset;
+per-seed traces for all offsets are in `a1_divergence.json`):
 
-| Offset from divergence (steps) | N=1 relative-position norm mean (m) | N=1 relative yaw mean (rad) | N=32 relative-position norm mean (m) | N=32 relative yaw mean (rad) |
+| Offset from same-state decision (steps) | N=1 position norm mean (m) | N=32 position norm mean (m) | N=1 relative yaw mean (rad) | N=32 relative yaw mean (rad) |
 |---:|---:|---:|---:|---:|
-| −10 | 0.1158 | −0.5397 | 0.0740 | −0.0953 |
-| −5 | 0.1104 | −0.5474 | 0.0665 | −0.1023 |
-| 0 | 0.1084 | −0.5523 | 0.0664 | −0.1264 |
-| +5 | 0.1051 | −0.5514 | 0.0660 | −0.1297 |
-| +10 | 0.0976 | −0.8104 | 0.0669 | −0.1476 |
-| +15 | 0.0915 | −0.8125 | 0.0749 | +0.1365 |
-| +20 | 0.0880 | −0.8119 | 0.0786 | +0.1482 |
+| −10 | — | — | — | — |
+| −5 | — | — | — | — |
+| 0 | 0.2071 | 0.2071 | 0.0328 | 0.0328 |
+| +5 | 0.2424 | 0.2367 | 0.0125 | 0.0195 |
+| +10 | 0.2292 | 0.2104 | −0.2677 | −0.2842 |
+| +15 | 0.2071 | 0.1848 | −0.2928 | −0.3371 |
+| +20 | 0.1861 | 0.1622 | −0.3234 | −0.3959 |
 
 ## A2 — closing-state distance from demonstration data
 
@@ -170,7 +170,7 @@ C(previous row)`. There were 289 finite adjacent pairs; p10 / p50 / p90 was
 
 ## Observed facts
 
-- At the divergence decision, N=32's first close command was earlier than candidate 0 in 13 of 24 paired seeds, later in 1, equal in 2, and absent from both chunks in 8. The separate N=1 and N=32 rollout states failed the `1e−6` equality check in 23 of 24 chunk-start comparisons.
+- At the shared reset decision, N=32 selected a nonzero candidate in 24/24 pairs. Its selected chunk contained a close command in 1/24 pairs; candidate 0 contained one in 0/24. Reset observations matched in 24/24 pairs. The later phase-label divergence was at step p10 / p50 / p90 `42.2 / 59.5 / 78.1`.
 - Among failures, the fraction above the data closing-state LOO 95th percentile was 26.3% for graph N=1, 21.6% for graph N=32, and 42.2% for TD N=32.
 - Early-close counterfactuals scored higher than data chunks in 63.5–64.9% of graph states and 91.3–94.0% of TD states; critic-selected candidates contained a close command in 38.8–74.2% of graph states and 53.5–92.0% of TD states.
 
@@ -246,6 +246,9 @@ C(previous row)`. There were 289 finite adjacent pairs; p10 / p50 / p90 was
   - `b173638 Add v2.0j early-grasp analysis`
   - `eb39849 Use bench interpreter for v2.0j stages`
   - `8255ec6 Record v2.0j chunk close onset offsets`
+  - `255d52f Record v2.0j early-grasp analysis`
+  - `b69fdd8 Compare v2.0j choices at shared reset states`
+  - `5f3c7af Keep only v2.0j A1 rollout summaries`
   - This results-report commit is current `HEAD`; its hash and title are printed by the command below.
 
 ```bash

@@ -47,9 +47,12 @@ systemd-run --user --scope -p "MemoryMax=${CAP}B" \
   > "$OUT/logs/c0.time.log" 2>&1
 ```
 
-The pair manifest is
-`outputs/robomimic/square_mh/v20k/pairs/eps_<selected>/contrast_pairs.json`.
-Use its `pairs_content_sha256` as the expected pair hash. It records the
+The selected pair manifest is
+`outputs/robomimic/square_mh/v20k/pairs/eps_0.020/contrast_pairs.json`.
+The completed C0 audit selected `epsilon_p=0.020` m: no tested radius reached
+30% matched source nodes. The selected artifact has pair content SHA256
+`4093c62a462f38a20295cb88b0a656c42ede3cd3213ea5ca072c93c0c74217aa`. The
+manifest records the
 dataset ID, graph hash, QC observation-order hash, and hashes of all three
 arrays.
 
@@ -67,8 +70,8 @@ ROOT=/home/url/graphcritic
 QC=$ROOT/third_party/qc
 PY=$ROOT/.pixi/envs/bench/bin/python
 OUT=$ROOT/outputs/robomimic/square_mh/v20k
-PAIR=$OUT/pairs/eps_<selected>/contrast_pairs.json
-PAIR_HASH=<pairs_content_sha256>
+PAIR=$OUT/pairs/eps_0.020/contrast_pairs.json
+PAIR_HASH=4093c62a462f38a20295cb88b0a656c42ede3cd3213ea5ca072c93c0c74217aa
 DATASET_ID=robomimic:square-mh-low_dim:da7dee0b6da49feae81dbde8fc6508660788e2131098f72ca44f60528405172d
 GRAPH_HASH=a79eae6ef2e67c3ef72ec7138774386034e05f375e8e9882d0c9f82fef2eccd9
 TARGET=$ROOT/outputs/robomimic/square_mh/v20g/graphs/v1/targets.npz
@@ -117,7 +120,7 @@ under `runs/P1/seed0`. Run one checkpoint per process, in checkpoint order
 prefixes N=1,4,32 using the v2.0h evaluator.
 
 ```bash
-RUN_DIR=<directory-containing-flags.json>
+RUN_DIR=$OUT/runs/P1/seed0/qc/v20k-square-qc-contrast-s0/square-mh-low_dim/sd00020261117_232354
 for STEP in 200000 250000 300000; do
   # For each STEP: verify all four worktrees are clean, recalculate CAP, then:
   systemd-run --user --scope -p "MemoryMax=${CAP}B" \

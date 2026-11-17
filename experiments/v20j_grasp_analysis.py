@@ -327,7 +327,8 @@ def stage_a1(watch: ProcessTreeRSSWatch) -> dict:
         # state/action traces and the first decision summaries in memory.
         with np.load(files["graph_N1"], allow_pickle=False) as z:
             n1_initial = np.asarray(z["initial_observation"], dtype=np.float32).copy()
-            n1_obs = np.asarray(z["observations"][:, :], dtype=np.float32).copy()
+            n1_rel_norm = np.linalg.norm(np.asarray(z["observations"][:, 9:12], dtype=np.float32), axis=1)
+            n1_rel_yaw = np.asarray([_yaw_xyzw(q) for q in z["observations"][:, 12:16]], dtype=np.float64)
             n1_next_eef = np.asarray(z["next_observations"][:, :3], dtype=np.float32).copy()
             n1_eef = np.asarray(z["observations"][:, :3], dtype=np.float32).copy()
             n1_selected = np.asarray(z["selected_chunks"][0], dtype=np.float32).copy()
@@ -336,7 +337,8 @@ def stage_a1(watch: ProcessTreeRSSWatch) -> dict:
                 raise RuntimeError(f"N=1 first decision does not start at reset for seed {seed}")
         with np.load(files["graph_N32"], allow_pickle=False) as z:
             n32_initial = np.asarray(z["initial_observation"], dtype=np.float32).copy()
-            n32_obs = np.asarray(z["observations"][:, :], dtype=np.float32).copy()
+            n32_rel_norm = np.linalg.norm(np.asarray(z["observations"][:, 9:12], dtype=np.float32), axis=1)
+            n32_rel_yaw = np.asarray([_yaw_xyzw(q) for q in z["observations"][:, 12:16]], dtype=np.float64)
             n32_next_eef = np.asarray(z["next_observations"][:, :3], dtype=np.float32).copy()
             n32_eef = np.asarray(z["observations"][:, :3], dtype=np.float32).copy()
             n32_chunks = np.asarray(z["candidate_chunks"][0], dtype=np.float32).copy()
@@ -355,21 +357,24 @@ def stage_a1(watch: ProcessTreeRSSWatch) -> dict:
         n1_selected_flat = n1_selected.reshape(-1)
         n1_candidate_error = float(np.max(np.abs(n1_selected_flat - candidate0_flat)))
         n1_candidate_matches = bool(np.allclose(n1_selected_flat, candidate0_flat, atol=1e-6, rtol=0))
+        n1_candidate_matches_batch_tolerance = bool(np.allclose(n1_selected_flat, candidate0_flat, atol=1e-3, rtol=0))
         q32 = q_heads
         disagreement_chosen = float(abs(q32[0, chosen_index] - q32[1, chosen_index]))
         disagreement_zero = float(abs(q32[0, 0] - q32[1, 0]))
         rel_records = {}
-        for label, obs_trace in (("graph_N1", n1_obs), ("graph_N32", n32_obs)):
+        for label, norm_trace, yaw_trace in (
+            ("graph_N1", n1_rel_norm, n1_rel_yaw),
+            ("graph_N32", n32_rel_norm, n32_rel_yaw),
+        ):
             norm_curve, yaw_curve = [], []
             for delta in offsets:
                 frame = int(delta)
-                if frame < 0 or frame >= len(obs_trace):
+                if frame < 0 or frame >= len(norm_trace):
                     norm_curve.append(None)
                     yaw_curve.append(None)
                 else:
-                    obs = obs_trace[frame]
-                    norm_curve.append(float(np.linalg.norm(obs[9:12])))
-                    yaw_curve.append(float(_yaw_xyzw(obs[12:16])))
+                    norm_curve.append(float(norm_trace[frame]))
+                    yaw_curve.append(float(yaw_trace[frame]))
             curve_rows[label].append({"seed": seed, "relative_position_norm_m": norm_curve,
                                       "relative_yaw_rad": yaw_curve})
             rel_records[label] = {"relative_position_norm_m": norm_curve, "relative_yaw_rad": yaw_curve}
@@ -389,6 +394,7 @@ def stage_a1(watch: ProcessTreeRSSWatch) -> dict:
             "N1_phase_at_v20i_divergence": phase_pair["N1_phase"],
             "N32_phase_at_v20i_divergence": phase_pair["N32_phase"],
             "N1_selected_chunk_matches_N32_candidate0": n1_candidate_matches,
+            "N1_selected_chunk_matches_N32_candidate0_at_1e-3": n1_candidate_matches_batch_tolerance,
             "N1_selected_vs_candidate0_max_abs_action_difference": n1_candidate_error,
             "N32_selected_candidate_index": chosen_index,
             "N32_selected_candidate_minus_candidate0_score": float(scores[chosen_index] - scores[0]),
@@ -401,7 +407,8 @@ def stage_a1(watch: ProcessTreeRSSWatch) -> dict:
             "candidate0_head_disagreement": disagreement_zero,
             "relative_state_window": rel_records,
         })
-        del n1_obs, n32_obs, n1_next_eef, n1_eef, n32_next_eef, n32_eef
+        del n1_rel_norm, n1_rel_yaw, n32_rel_norm, n32_rel_yaw
+        del n1_next_eef, n1_eef, n32_next_eef, n32_eef
         watch.set_counts(state_count=index + 1, queue_size=0)
         watch.check()
         gc.collect()
@@ -427,6 +434,7 @@ def stage_a1(watch: ProcessTreeRSSWatch) -> dict:
             "paired_reset_observation_max_abs_difference_p50_p90": _quantile([r["paired_reset_observation_max_abs_difference"] for r in divergence_rows], (0.5, 0.9)),
             "paired_reset_observation_match_count": int(sum(r["paired_reset_observations_equal"] for r in divergence_rows)),
             "paired_N1_candidate0_match_count": int(sum(r["N1_selected_chunk_matches_N32_candidate0"] for r in divergence_rows)),
+            "paired_N1_candidate0_match_count_at_1e-3": int(sum(r["N1_selected_chunk_matches_N32_candidate0_at_1e-3"] for r in divergence_rows)),
             "N1_candidate0_max_abs_action_difference_p50_p90": _quantile([r["N1_selected_vs_candidate0_max_abs_action_difference"] for r in divergence_rows], (0.5, 0.9)),
             "N32_selected_nonzero_candidate_count": int(sum(r["N32_selected_candidate_index"] != 0 for r in divergence_rows)),
         },

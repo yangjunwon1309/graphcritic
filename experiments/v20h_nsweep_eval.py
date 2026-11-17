@@ -46,14 +46,17 @@ def _q_scores(agent, observations, actions):
     return qhat.reshape((-1,)), qs
 
 
-def _candidate_batch(agent, observation, episode_idx: int, decision_idx: int, action_size: int):
+def _candidate_batch(agent, observation, episode_idx: int, decision_idx: int, action_size: int, n: int):
     """Create 32 deterministic proposals; every N uses a prefix of this batch."""
     key = jax.random.PRNGKey(0)
     key = jax.random.fold_in(key, int(episode_idx))
     key = jax.random.fold_in(key, int(decision_idx))
     noises = jax.random.normal(key, (MAX_CANDIDATES, action_size))
     obs = jnp.asarray(observation, dtype=jnp.float32)
-    obs_batch = jnp.broadcast_to(obs, (MAX_CANDIDATES, *obs.shape))
+    # Keep the exact shared prefix, but avoid evaluating unused suffix
+    # proposals when measuring smaller N values.
+    noises = noises[:n]
+    obs_batch = jnp.broadcast_to(obs, (n, *obs.shape))
     chunks = agent.compute_flow_actions(obs_batch, noises)
     chunks = jnp.clip(chunks, -1.0, 1.0)
     qhat, qs = _q_scores(agent, obs_batch, chunks)
@@ -88,7 +91,7 @@ def _evaluate_n(agent, env, *, n: int, episodes: int, action_dim: int, horizon: 
         while not done:
             if not action_queue:
                 chunks, scores, qs = _candidate_batch(
-                    agent, observation, episode_idx, decision_idx, action_size
+                    agent, observation, episode_idx, decision_idx, action_size, n
                 )
                 candidate_scores = scores[:n]
                 selected_local = int(np.argmax(candidate_scores))

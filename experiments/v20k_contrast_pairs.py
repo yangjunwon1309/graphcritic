@@ -101,6 +101,8 @@ def _build_nodes(data, costs, valid, loss_mask, analysis):
             next_row = row + HORIZON
             if next_row >= hi or not valid[row] or not valid[next_row]:
                 continue
+            if not np.isfinite(costs[next_row]):
+                continue
             phase = _phase_at(frame, bounds)
             if phase not in PHASES:
                 continue
@@ -256,6 +258,7 @@ def _find_pairs(data, nodes, groups, trees, rates, epsilon: float, *, training_o
 
 def _q(values, ps=(10, 50, 90)):
     a = np.asarray(values, dtype=np.float64)
+    a = a[np.isfinite(a)]
     if not len(a):
         return None
     return [float(x) for x in np.percentile(a, ps)]

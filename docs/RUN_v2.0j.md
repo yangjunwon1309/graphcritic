@@ -11,6 +11,7 @@ SIGTERM above 80% of its stage cap. The systemd scope is the hard memory cap.
 
 ```bash
 cd /home/url/graphcritic
+BENCH_PY=/home/url/graphcritic/.pixi/envs/bench/bin/python
 
 check_clean() {
   test -z "$(git -C /home/url/graphcritic status --porcelain)" || return 1
@@ -33,8 +34,9 @@ run_stage() {
   if [ -n "$method" ]; then args+=(--method "$method"); fi
   systemd-run --user --scope -p "MemoryMax=${cap_bytes}B" -- \
     /usr/bin/time -v -o "outputs/robomimic/square_mh/v20j/logs/${stage}_${method:-all}.time.log" \
-    env XLA_PYTHON_CLIENT_PREALLOCATE=false \
-    python experiments/v20j_grasp_analysis.py "${args[@]}" \
+    env XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_PLATFORMS=cuda MUJOCO_GL=egl \
+    PYTHONPATH=/home/url/graphcritic:/home/url/graphcritic/third_party/qc \
+    "$BENCH_PY" experiments/v20j_grasp_analysis.py "${args[@]}" \
     > "outputs/robomimic/square_mh/v20j/logs/${stage}_${method:-all}.log" 2>&1
 }
 

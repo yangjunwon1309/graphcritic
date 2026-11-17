@@ -166,7 +166,11 @@ def main() -> None:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--episodes", type=int, default=50)
+    parser.add_argument("--candidate-counts", nargs="+", type=int, default=list(N_VALUES))
     args = parser.parse_args()
+    if not args.candidate_counts or any(n not in N_VALUES for n in args.candidate_counts):
+        raise ValueError(f"candidate counts must be selected from {N_VALUES}")
+    candidate_counts = tuple(dict.fromkeys(args.candidate_counts))
 
     run_dir = args.run_dir.resolve()
     checkpoint = args.checkpoint.resolve()
@@ -201,7 +205,7 @@ def main() -> None:
         "checkpoint_step": args.checkpoint_step,
         "evaluation_seed": args.seed,
         "reset_seeds": list(range(args.episodes)),
-        "candidate_counts": list(N_VALUES),
+        "candidate_counts": list(candidate_counts),
         "candidate_sampling": "one deterministic 32-noise batch per episode and decision; each N uses its prefix",
         "score_rule": (
             "argmax(-max(softplus(Q_ensemble), axis=0))" if args.run_label == "graph"
@@ -213,7 +217,7 @@ def main() -> None:
         },
         "by_n": {},
     }
-    for n in N_VALUES:
+    for n in candidate_counts:
         results["by_n"][str(n)] = _evaluate_n(
             agent,
             eval_env,

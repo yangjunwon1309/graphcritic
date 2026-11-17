@@ -453,7 +453,7 @@ def _checkpoint(task: str, method: str) -> tuple[Path, Path]:
     return run, run / "params_250000.pkl"
 
 
-def _load_agent(method: str):
+def _load_agent(method: str, run_override: Path | None = None, checkpoint_override: Path | None = None):
     qc = ROOT / "third_party/qc"
     if str(qc) not in sys.path:
         sys.path.insert(0, str(qc))
@@ -464,7 +464,9 @@ def _load_agent(method: str):
     from envs.env_utils import make_env_and_datasets
     from utils.flax_utils import restore_agent_with_file
 
-    run, checkpoint = _checkpoint("square", method)
+    default_run, default_checkpoint = _checkpoint("square", method)
+    run = Path(run_override).resolve() if run_override is not None else default_run
+    checkpoint = Path(checkpoint_override).resolve() if checkpoint_override is not None else default_checkpoint
     flags = json.loads((run / "flags.json").read_text(encoding="utf-8"))
     config = ConfigDict(flags["agent"])
     config["horizon_length"] = int(flags["horizon_length"])
@@ -488,7 +490,9 @@ def _critic_scores(jax, agent, obs: np.ndarray, flat_actions: np.ndarray, method
     return np.asarray(jax.device_get(scores)).reshape(-1), np.asarray(jax.device_get(qs))
 
 
-def stage_a3(method: str, watch: ProcessTreeRSSWatch) -> dict:
+def stage_a3(method: str, watch: ProcessTreeRSSWatch, *, run_override: Path | None = None,
+             checkpoint_override: Path | None = None, output_override: Path | None = None,
+             checkpoint_step: int = 250000) -> dict:
     data = load_robomimic_mh("square")
     sign = _infer_close_sign(data)
     close_sign = int(sign["close_sign"])
@@ -517,7 +521,9 @@ def stage_a3(method: str, watch: ProcessTreeRSSWatch) -> dict:
                 continue
             states_by_k[k].append((demo_id, state, lo + state, local_close))
 
-    jax, jnp, agent, env, eval_env, dataset, example, flags, config = _load_agent(method)
+    jax, jnp, agent, env, eval_env, dataset, example, flags, config = _load_agent(
+        method, run_override=run_override, checkpoint_override=checkpoint_override
+    )
     action_dim = int(example["actions"].shape[-1])
     if action_dim != ACTION_DIM:
         raise ValueError(f"unexpected action dimension {action_dim}")
@@ -580,8 +586,8 @@ def stage_a3(method: str, watch: ProcessTreeRSSWatch) -> dict:
     output = {
         "schema_version": "robomimic_v20j_a3_v1",
         "method": method,
-        "checkpoint_step": 250000,
-        "checkpoint": str(_checkpoint("square", method)[1]),
+        "checkpoint_step": int(checkpoint_step),
+        "checkpoint": str(checkpoint_override.resolve() if checkpoint_override else _checkpoint("square", method)[1]),
         "critic_score_rule": "graph=-max(softplus(Q heads)); TD=mean(Q heads)",
         "close_sign": close_sign,
         "candidate_seed": 2020,
@@ -590,7 +596,8 @@ def stage_a3(method: str, watch: ProcessTreeRSSWatch) -> dict:
         "data_graph_cost_delta_count": len(dcost),
         "by_chunks_before_close": by_k,
     }
-    _write(OUT / f"a3_{method}.json", output)
+    output_path = Path(output_override) if output_override is not None else OUT / f"a3_{method}.json"
+    _write(output_path, output)
     del data, costs
     gc.collect()
     return output
@@ -600,6 +607,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("a2", "a1", "a3"))
     parser.add_argument("--method", choices=("graph", "td"))
+    parser.add_argument("--run-dir", type=Path)
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--checkpoint-step", type=int, default=250000)
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--memory-cap-bytes", type=int, required=True)
     parser.add_argument("--abort-json", type=Path, required=True)
     args = parser.parse_args()
@@ -612,7 +623,9 @@ def main() -> None:
         elif args.stage == "a1":
             result = stage_a1(watch)
         else:
-            result = stage_a3(args.method, watch)
+            result = stage_a3(args.method, watch, run_override=args.run_dir,
+                              checkpoint_override=args.checkpoint, output_override=args.output,
+                              checkpoint_step=args.checkpoint_step)
         watch.check()
     print(json.dumps({"stage": args.stage, "method": args.method, "output": str(OUT),
                       "watchdog_max_rss_bytes": watch.max_rss_bytes,

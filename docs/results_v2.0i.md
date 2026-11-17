@@ -346,6 +346,7 @@ means for the selected action's `|Q1−Q2|`.
 - FQL (`master`): 변경 없음; detached at `e8cd16eb490332924dfa2492097219f181765933`, equal to `origin/master`.
 - DQC (`graph-critic`): 변경 없음.
 - Root (`quasi_develop`) pending commits:
+  - `61bf75a Record v2.0i stitching and failure analysis`
   - `fc27f8b Fix v2.0i pooled head disagreement indexing`
   - `9280d04 Record pooled v2.0i rollout diagnostics`
   - `f23e5e3 Fix v2.0i grasp phase threshold from observed data`
@@ -398,7 +399,7 @@ means for the selected action's `|Q1−Q2|`.
   - `4cbd490 Add v1.9f checkpoint diagnostics`
   - `96db121 Record v1.9e robot-conditioned graph results`
   - `18c21ef Implement v1.9e robot-conditioned layout potentials`
-  - This report commit is current `HEAD`; its hash/title is printed by the command below.
+  - This push-list update commit is current `HEAD`; its hash/title is printed by the command below.
 
 ```bash
 cd /home/url/graphcritic/third_party/qc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic

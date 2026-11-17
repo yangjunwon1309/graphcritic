@@ -74,7 +74,7 @@ def update_result(path: Path, target_xyz: np.ndarray) -> dict:
             ranges = np.max(scores, axis=1) - np.min(scores, axis=1)
             chosen = np.argmax(scores, axis=1)
             decision_ix = np.arange(len(chosen))
-            disagreements = np.abs(heads[decision_ix, chosen, 0] - heads[decision_ix, chosen, 1])
+            disagreements = np.abs(heads[decision_ix, 0, chosen] - heads[decision_ix, 1, chosen])
             row["qhat_range_mean"] = float(np.mean(ranges))
             row["qhat_range_p50"] = float(np.median(ranges))
             row["ensemble_disagreement_mean"] = float(np.mean(disagreements))

@@ -30,6 +30,7 @@ PHASES = ("approach", "grasp", "transport", "insertion")
 RECOVERY_TYPES = ("regrasp", "slip", "drop", "insertion_retry")
 LAMBDA = 10.5
 TAU_CAP = 80.0
+GRIPPER_CLOSED_OPENING_MAX = 0.06
 H5_ROOT = Path.home() / ".robomimic"
 
 
@@ -96,7 +97,7 @@ def _event_extract(obs: np.ndarray, success: int | None, task: str, target_xy: n
     if not len(rest_segment):
         rest_segment = xyz[valid_start:min(n, valid_start + 5), 2]
     rest_z = float(np.median(rest_segment)) if len(rest_segment) else float(xyz[0, 2])
-    closed = opening <= 0.02
+    closed = opening <= GRIPPER_CLOSED_OPENING_MAX
     lift = None
     if close is not None:
         hits = np.flatnonzero(closed[max(valid_start, close):limit + 1] &
@@ -117,7 +118,7 @@ def _event_extract(obs: np.ndarray, success: int | None, task: str, target_xy: n
         # Regrasp: after a low opening, a >=2 cm reopening followed by a new closing onset.
         cursor = lift
         while cursor < end:
-            low = np.flatnonzero(opening[cursor:end + 1] <= 0.02)
+            low = np.flatnonzero(opening[cursor:end + 1] <= GRIPPER_CLOSED_OPENING_MAX)
             if not len(low):
                 break
             lo = cursor + int(low[0])
@@ -500,7 +501,7 @@ def analyze(task: str, watch: RSSWatch) -> dict:
         "demo_count": len(demos), "row_count": int(len(data.observations)),
         "valid_start_frame": valid_start,
         "thresholds": {
-            "closed_opening_max": 0.02, "lift_above_rest_m": 0.01,
+            "closed_opening_max": GRIPPER_CLOSED_OPENING_MAX, "lift_above_rest_m": 0.01,
             "drop_within_rest_m": 0.005, "close_delta": CLOSE_DELTA,
             "slip_relative_position_m": 0.01, "slip_relative_rotation_deg": 10,
             "goal_xy_threshold_m": 0.05, "retry_goal_distance_reincrease_m": 0.02,

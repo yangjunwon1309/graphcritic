@@ -30,6 +30,7 @@ from experiments.v20h_nsweep_eval import _q_scores
 from graphcritic.bridges.robomimic_events import CLOSE_DELTA, object_world_pose, quaternion_angle
 
 MAX_CANDIDATES = 32
+GRIPPER_CLOSED_OPENING_MAX = 0.06
 
 
 def _candidate_batch(agent, observation, episode_idx: int, decision_idx: int,
@@ -66,7 +67,7 @@ def _phase_trace(observations: np.ndarray, target_xyz: np.ndarray) -> tuple[list
     rest_z = float(np.median(pos[:min(5, len(pos)), 2]))
     lift = None
     if close is not None:
-        hits = np.flatnonzero((opening[close:] <= 0.02) & (pos[close:, 2] >= rest_z + 0.01))
+        hits = np.flatnonzero((opening[close:] <= GRIPPER_CLOSED_OPENING_MAX) & (pos[close:, 2] >= rest_z + 0.01))
         if len(hits):
             lift = close + int(hits[0])
     distance = np.linalg.norm(pos[:, :2] - target_xyz[None, :2], axis=1)

@@ -13,6 +13,8 @@ Run from `/home/url/graphcritic`, serially:
 1. D-a--D-d Square, then Can.
 2. D-e Square graph checkpoint 250k at N=1 and N=32, then Square TD 250k at N=32.
 3. C Square TD checkpoints 200k, 250k, 300k, each with min(Q heads) at N=4 and N=32.
+4. Reclassify the already-recorded D-e rollout episodes using the same phase
+   detector as D-a; this reads the NPZ archives and does not rerun policies.
 
 Before every process, verify all four worktrees are clean. Recalculate
 `MemoryMax=min(40% × MemAvailable, 12 GiB)` immediately before launch. Run one
@@ -72,7 +74,14 @@ run_eval td 250000 "32" yes checkpoint
 run_eval td 200000 "4 32" no min
 run_eval td 250000 "4 32" no min
 run_eval td 300000 "4 32" no min
+run_stage "reclassify_rollouts" "$SQ" experiments/v20i_reclassify_rollouts.py
 ```
+
+The closed-gripper threshold is `q0-q1 <= 0.06`. Across the HDF5 demos,
+open plateaus are near 0.08 while object-held minima have p50 0.049 (Can) and
+0.030–0.049 (Square), so 0.06 separates the observed open and held ranges.
+Lift additionally requires a 1 cm rise from rest. This threshold is used for
+phase boundaries, regrasp, slip, and D-e failure labels.
 
 `data_analysis.json` contains D-a--D-d summaries and per-demonstration event
 counts. D-e rollout NPZ files are written below

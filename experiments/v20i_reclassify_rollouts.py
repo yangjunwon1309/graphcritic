@@ -62,15 +62,40 @@ def update_result(path: Path, target_xyz: np.ndarray) -> dict:
     rows_by_n = {}
     for n_text, aggregate in result["by_n"].items():
         rows = aggregate["episode_results"]
+        pooled_ranges = []
+        pooled_disagreements = []
         for row in rows:
             if not row.get("rollout_npz"):
                 continue
             with np.load(row["rollout_npz"]) as archive:
                 trace = np.concatenate((archive["initial_observation"][None], archive["next_observations"]), axis=0)
+                scores = np.asarray(archive["candidate_scores"], dtype=np.float64)
+                heads = np.asarray(archive["candidate_q_heads"], dtype=np.float64)
+            ranges = np.max(scores, axis=1) - np.min(scores, axis=1)
+            chosen = np.argmax(scores, axis=1)
+            decision_ix = np.arange(len(chosen))
+            disagreements = np.abs(heads[decision_ix, chosen, 0] - heads[decision_ix, chosen, 1])
+            row["qhat_range_mean"] = float(np.mean(ranges))
+            row["qhat_range_p50"] = float(np.median(ranges))
+            row["ensemble_disagreement_mean"] = float(np.mean(disagreements))
+            row["ensemble_disagreement_p50"] = float(np.median(disagreements))
+            pooled_ranges.extend(ranges.tolist())
+            pooled_disagreements.extend(disagreements.tolist())
             label, boundaries, phases = classify(trace, bool(row["success"]), target_xyz)
             row["failure_type"] = label
             row["phase_boundaries"] = boundaries
             row["phase_trace"] = phases
+        if pooled_ranges:
+            episode_range_means = [r["qhat_range_mean"] for r in rows]
+            episode_disagreement_means = [r["ensemble_disagreement_mean"] for r in rows]
+            aggregate["diagnostics_episode_mean_mean"] = float(np.mean(episode_range_means))
+            aggregate["diagnostics_episode_mean_p50"] = float(np.median(episode_range_means))
+            aggregate["disagreement_episode_mean_mean"] = float(np.mean(episode_disagreement_means))
+            aggregate["disagreement_episode_mean_p50"] = float(np.median(episode_disagreement_means))
+            aggregate["diagnostics_decision_mean"] = float(np.mean(pooled_ranges))
+            aggregate["diagnostics_decision_p50"] = float(np.median(pooled_ranges))
+            aggregate["disagreement_decision_mean"] = float(np.mean(pooled_disagreements))
+            aggregate["disagreement_decision_p50"] = float(np.median(pooled_disagreements))
         counts = {label: sum(row["failure_type"] == label for row in rows if not row["success"])
                   for label in ("failed_to_grasp", "dropped_after_lift", "never_within_5cm", "insertion_timeout", "other")}
         aggregate["failure_type_counts"] = counts

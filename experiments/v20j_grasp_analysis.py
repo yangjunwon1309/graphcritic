@@ -314,80 +314,94 @@ def stage_a1(watch: ProcessTreeRSSWatch) -> dict:
     divergence_rows = []
     for index, pair in enumerate(pairs):
         seed = int(pair["reset_seed"])
-        divergence = int(pair["first_divergence_step"])
+        # Both evaluations start from the same reset observation.  The first
+        # decision is therefore the only guaranteed same-state comparison in
+        # these independently executed N=1 and N=32 rollouts.  Later
+        # phase-label divergence is a consequence of already different
+        # trajectories and must not be used as the candidate-choice split.
         files = {
             "graph_N1": _rollout_root("graph", 1) / f"seed_{seed:02d}.npz",
             "graph_N32": _rollout_root("graph", 32) / f"seed_{seed:02d}.npz",
         }
-        loaded = {}
-        for label, path in files.items():
-            with np.load(path, allow_pickle=False) as z:
-                loaded[label] = {key: np.asarray(z[key]) for key in
-                                 ("observations", "next_observations", "actions", "step_decision_index",
-                                  "decision_start_steps", "selected_chunks", "candidate_chunks", "candidate_scores",
-                                  "candidate_q_heads")}
-        r1, r32 = loaded["graph_N1"], loaded["graph_N32"]
-        state_d = float(np.linalg.norm(r1["observations"][divergence] - r32["observations"][divergence])) if divergence < min(len(r1["observations"]), len(r32["observations"])) else None
-        d1 = int(r1["step_decision_index"][divergence]) if divergence < len(r1["step_decision_index"]) else None
-        d32 = int(r32["step_decision_index"][divergence]) if divergence < len(r32["step_decision_index"]) else None
-        if d32 is None or d32 >= len(r32["candidate_scores"]):
-            raise RuntimeError(f"no N32 candidate decision for seed {seed} at step {divergence}")
-        chosen_index = int(np.argmax(r32["candidate_scores"][d32]))
-        selected_flat = np.asarray(r32["candidate_chunks"][d32, chosen_index], dtype=np.float32)
-        candidate0_flat = np.asarray(r32["candidate_chunks"][d32, 0], dtype=np.float32)
-        start32 = int(r32["decision_start_steps"][d32])
-        n1_candidate_matches = False
-        paired_states_equal = False
-        start1 = None
-        if d1 is not None and d1 < len(r1["decision_start_steps"]):
-            start1 = int(r1["decision_start_steps"][d1])
-            n1_selected_flat = np.asarray(r1["selected_chunks"][d1]).reshape(-1)
-            n1_candidate_matches = bool(np.allclose(n1_selected_flat, candidate0_flat, atol=1e-6, rtol=0))
-        obs_start_diff = None
-        if start1 is not None and start32 < len(r32["observations"]) and start1 < len(r1["observations"]):
-            obs_start_diff = float(np.linalg.norm(r1["observations"][start1] - r32["observations"][start32]))
-            paired_states_equal = bool(np.allclose(r1["observations"][start1], r32["observations"][start32], atol=1e-6, rtol=0))
-        q32 = r32["candidate_q_heads"][d32]
+        # NPZ files are opened one at a time.  Retain only the requested
+        # state/action traces and the first decision summaries in memory.
+        with np.load(files["graph_N1"], allow_pickle=False) as z:
+            n1_initial = np.asarray(z["initial_observation"], dtype=np.float32).copy()
+            n1_obs = np.asarray(z["observations"][:, :], dtype=np.float32).copy()
+            n1_next_eef = np.asarray(z["next_observations"][:, :3], dtype=np.float32).copy()
+            n1_eef = np.asarray(z["observations"][:, :3], dtype=np.float32).copy()
+            n1_selected = np.asarray(z["selected_chunks"][0], dtype=np.float32).copy()
+            n1_start = int(z["decision_start_steps"][0])
+            if n1_start != 0:
+                raise RuntimeError(f"N=1 first decision does not start at reset for seed {seed}")
+        with np.load(files["graph_N32"], allow_pickle=False) as z:
+            n32_initial = np.asarray(z["initial_observation"], dtype=np.float32).copy()
+            n32_obs = np.asarray(z["observations"][:, :], dtype=np.float32).copy()
+            n32_next_eef = np.asarray(z["next_observations"][:, :3], dtype=np.float32).copy()
+            n32_eef = np.asarray(z["observations"][:, :3], dtype=np.float32).copy()
+            n32_chunks = np.asarray(z["candidate_chunks"][0], dtype=np.float32).copy()
+            scores = np.asarray(z["candidate_scores"][0], dtype=np.float32).copy()
+            q_heads = np.asarray(z["candidate_q_heads"][0], dtype=np.float32).copy()
+            n32_start = int(z["decision_start_steps"][0])
+            n32_selected = np.asarray(z["selected_chunks"][0], dtype=np.float32).copy()
+        if n32_start != 0:
+            raise RuntimeError(f"N=32 first decision does not start at reset for seed {seed}")
+        state_equal = bool(np.allclose(n1_initial, n32_initial, atol=1e-6, rtol=0))
+        if not state_equal:
+            raise RuntimeError(f"paired reset observations differ for seed {seed}")
+        chosen_index = int(np.argmax(scores))
+        selected_flat = n32_chunks[chosen_index].reshape(-1)
+        candidate0_flat = n32_chunks[0].reshape(-1)
+        n1_selected_flat = n1_selected.reshape(-1)
+        n1_candidate_error = float(np.max(np.abs(n1_selected_flat - candidate0_flat)))
+        n1_candidate_matches = bool(np.allclose(n1_selected_flat, candidate0_flat, atol=1e-6, rtol=0))
+        q32 = q_heads
         disagreement_chosen = float(abs(q32[0, chosen_index] - q32[1, chosen_index]))
         disagreement_zero = float(abs(q32[0, 0] - q32[1, 0]))
-        scores = r32["candidate_scores"][d32]
         rel_records = {}
-        for label, roll in (("graph_N1", r1), ("graph_N32", r32)):
+        for label, obs_trace in (("graph_N1", n1_obs), ("graph_N32", n32_obs)):
             norm_curve, yaw_curve = [], []
             for delta in offsets:
-                frame = divergence + int(delta)
-                if frame < 0 or frame >= len(roll["observations"]):
+                frame = int(delta)
+                if frame < 0 or frame >= len(obs_trace):
                     norm_curve.append(None)
                     yaw_curve.append(None)
                 else:
-                    obs = roll["observations"][frame]
+                    obs = obs_trace[frame]
                     norm_curve.append(float(np.linalg.norm(obs[9:12])))
                     yaw_curve.append(float(_yaw_xyzw(obs[12:16])))
             curve_rows[label].append({"seed": seed, "relative_position_norm_m": norm_curve,
                                       "relative_yaw_rad": yaw_curve})
             rel_records[label] = {"relative_position_norm_m": norm_curve, "relative_yaw_rad": yaw_curve}
-        selected_arc = _arc_length(r32, start32)
-        candidate0_arc = _arc_length(r1, start1) if n1_candidate_matches and paired_states_equal and start1 is not None else None
+        def eef_arc(pos: np.ndarray, next_pos: np.ndarray) -> float:
+            points = np.concatenate((pos[:1], next_pos[:HORIZON]), axis=0)
+            return float(np.sum(np.linalg.norm(np.diff(points, axis=0), axis=1)))
+
+        n1_arc = eef_arc(n1_eef, n1_next_eef)
+        n32_arc = eef_arc(n32_eef, n32_next_eef)
+        phase_pair = next(p for p in pairs if int(p["reset_seed"]) == seed)
         divergence_rows.append({
             "seed": seed,
-            "first_phase_divergence_step": divergence,
-            "N1_phase": pair["N1_phase"], "N32_phase": pair["N32_phase"],
-            "state_l2_difference_at_divergence": state_d,
-            "decision_start_N1": start1, "decision_start_N32": start32,
-            "state_l2_difference_at_decision_start": obs_start_diff,
-            "paired_decision_start_states_equal": paired_states_equal,
+            "same_state_choice_divergence_step": 0,
+            "paired_reset_observations_equal": state_equal,
+            "paired_reset_observation_max_abs_difference": float(np.max(np.abs(n1_initial - n32_initial))),
+            "v20i_first_phase_divergence_step": int(phase_pair["first_divergence_step"]),
+            "N1_phase_at_v20i_divergence": phase_pair["N1_phase"],
+            "N32_phase_at_v20i_divergence": phase_pair["N32_phase"],
             "N1_selected_chunk_matches_N32_candidate0": n1_candidate_matches,
+            "N1_selected_vs_candidate0_max_abs_action_difference": n1_candidate_error,
             "N32_selected_candidate_index": chosen_index,
             "N32_selected_candidate_minus_candidate0_score": float(scores[chosen_index] - scores[0]),
             "N32_selected_candidate": _chunk_info(selected_flat, close_sign),
             "candidate0": _chunk_info(candidate0_flat, close_sign),
-            "N32_selected_chunk_eef_path_m": selected_arc,
-            "candidate0_eef_path_m_from_paired_N1_rollout": candidate0_arc,
+            "N1_executed_chunk": _chunk_info(n1_selected_flat, close_sign),
+            "N32_selected_chunk_eef_path_m": n32_arc,
+            "N1_executed_chunk_eef_path_m_proxy_for_candidate0_m": n1_arc,
             "N32_selected_candidate_head_disagreement": disagreement_chosen,
             "candidate0_head_disagreement": disagreement_zero,
             "relative_state_window": rel_records,
         })
-        del loaded
+        del n1_obs, n32_obs, n1_next_eef, n1_eef, n32_next_eef, n32_eef
         watch.set_counts(state_count=index + 1, queue_size=0)
         watch.check()
         gc.collect()
@@ -404,16 +418,17 @@ def stage_a1(watch: ProcessTreeRSSWatch) -> dict:
                     "p50": float(np.median(vals)) if vals else None,
                 })
     output = {
-        "schema_version": "robomimic_v20j_a1_v1",
+        "schema_version": "robomimic_v20j_a1_v2",
         "paired_seed_count": len(pairs),
         "gripper_close_sign": close_sign,
-        "candidate_rule": "at N32 decision state, selected candidate is argmax stored graph score; candidate 0 is the N=1 prefix proposal at that same state",
-        "eef_path_note": "candidate0 path is measured from paired N1 rollout only when its selected chunk exactly matches N32 candidate0; selected path is measured from N32 rollout",
+        "candidate_rule": "At the shared reset state (decision 0), compare N32 argmax candidate against candidate 0, generated from the same folded noise key as the N1 proposal. Later rollout states are not used as same-state choice points.",
+        "eef_path_note": "N32 selected and N1 executed EEF path lengths are observed in their respective rollouts from the equal reset state; N1 path is a proxy for candidate 0 because batched actor inference differs numerically by a small amount.",
         "state_equality_check": {
-            "divergence_state_l2_p50_p90": _quantile([r["state_l2_difference_at_divergence"] for r in divergence_rows], (0.5, 0.9)),
-            "decision_start_state_l2_p50_p90": _quantile([r["state_l2_difference_at_decision_start"] for r in divergence_rows], (0.5, 0.9)),
+            "paired_reset_observation_max_abs_difference_p50_p90": _quantile([r["paired_reset_observation_max_abs_difference"] for r in divergence_rows], (0.5, 0.9)),
+            "paired_reset_observation_match_count": int(sum(r["paired_reset_observations_equal"] for r in divergence_rows)),
             "paired_N1_candidate0_match_count": int(sum(r["N1_selected_chunk_matches_N32_candidate0"] for r in divergence_rows)),
-            "paired_decision_start_state_match_count": int(sum(r["paired_decision_start_states_equal"] for r in divergence_rows)),
+            "N1_candidate0_max_abs_action_difference_p50_p90": _quantile([r["N1_selected_vs_candidate0_max_abs_action_difference"] for r in divergence_rows], (0.5, 0.9)),
+            "N32_selected_nonzero_candidate_count": int(sum(r["N32_selected_candidate_index"] != 0 for r in divergence_rows)),
         },
         "relative_state_curves_mean": curve_summary,
         "paired_seeds": divergence_rows,

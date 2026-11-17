@@ -5,7 +5,11 @@ dataset, and the v2.0g 250k graph/TD checkpoints. It creates only
 `outputs/robomimic/square_mh/v20j/`; no training or checkpoint writes occur.
 
 Run one stage at a time, in this order: A2, A1, A3 graph, A3 TD. Before every
-stage, verify that root, QC, FQL, and DQC are clean. The Python process has a
+stage, verify that root, QC, FQL, and DQC are clean. A1 compares the first
+decision at the shared reset observation; the later v2.0i phase-label
+divergence is reported only as context because those rollout states have
+already separated. N=1 and candidate 0 use the same folded proposal-noise key,
+while any batch-inference numeric difference is measured and reported. The Python process has a
 one-second psutil process-tree RSS watcher that writes an abort JSON and sends
 SIGTERM above 80% of its stage cap. The systemd scope is the hard memory cap.
 

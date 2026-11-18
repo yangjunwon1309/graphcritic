@@ -233,6 +233,7 @@ def history_mode(args):
     max_abs = 0.0
     per_demo = []
     offsets = 0
+    mismatch_count = 0
     with h5py.File(dataset_path, "r") as source:
         names = sorted(source["data"].keys(), key=lambda name: int(name.removeprefix("demo_")))
         chosen = [0, 100, 200]
@@ -249,6 +250,8 @@ def history_mode(args):
                 wrapped._previous_observation = None
                 demo_max = 0.0
                 first_reset_err = None
+                first_mismatch = None
+                demo_mismatch_count = 0
                 for frame in range(count):
                     row = start + frame
                     current = np.asarray(train_dataset["observations"][row], dtype=np.float32)
@@ -257,11 +260,28 @@ def history_mode(args):
                     error = float(np.max(np.abs(eval_history - train_history)))
                     max_abs = max(max_abs, error)
                     demo_max = max(demo_max, error)
+                    if error > 0:
+                        mismatch_count += 1
+                        demo_mismatch_count += 1
+                        if first_mismatch is None:
+                            previous_idx = int(max(row - 1, 0))
+                            if train_dataset.terminal_locs.size:
+                                starts = np.concatenate(([0], train_dataset.terminal_locs[:-1] + 1))
+                                demo_start = int(starts[np.searchsorted(starts, row, side="right") - 1])
+                                previous_idx = max(previous_idx, demo_start)
+                            first_mismatch = {
+                                "frame": int(frame), "flat_row": int(row),
+                                "expected_previous_flat_row": previous_idx,
+                                "previous_half_max_abs": float(np.max(np.abs(eval_history[:23] - train_history[:23]))),
+                                "current_half_max_abs": float(np.max(np.abs(eval_history[23:] - train_history[23:]))),
+                            }
                     if frame == 0:
                         first_reset_err = error
                     offsets += 1
                 per_demo.append({"demo": name, "frames_compared": int(count), "max_abs_difference": demo_max,
-                                 "reset_frame_max_abs_difference": first_reset_err})
+                                 "reset_frame_max_abs_difference": first_reset_err,
+                                 "mismatch_frames": demo_mismatch_count,
+                                 "first_mismatch": first_mismatch})
                 print(f"history {name}: frames={count} max_abs={demo_max:.9g}", flush=True)
         finally:
             _close(env)
@@ -269,6 +289,7 @@ def history_mode(args):
     result = {
         "sampled_demos": [names[index] for index in chosen],
         "frame_comparisons": offsets,
+        "frames_with_any_mismatch": mismatch_count,
         "max_abs_difference": max_abs,
         "evaluation_wrapper_and_training_batch_equal": bool(max_abs == 0),
         "per_demo": per_demo,

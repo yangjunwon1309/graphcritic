@@ -24,6 +24,7 @@ import numpy as np
 from ml_collections import ConfigDict
 
 import v20m_convert_actions as converter
+from v20m_revised_gate import _decode_absolute
 from envs.env_utils import make_env_and_datasets
 from envs.robomimic_utils import _check_dataset_exists
 from envs.v20m_utils import AbsoluteActionHistoryWrapper, load_action_override
@@ -195,7 +196,7 @@ def replay_mode(args):
 
 
 def decode_mode(args):
-    _, _, _, _, metadata, _ = _setup(add_history=False)
+    metadata = json.loads((OUT / "actions/action_metadata.json").read_text())
     normalized = np.load(OUT / "actions/absolute_actions_normalized.npy", mmap_mode="r", allow_pickle=False)
     rng = np.random.default_rng(20261118)
     indices = rng.choice(len(normalized), size=args.count, replace=False)
@@ -209,7 +210,7 @@ def decode_mode(args):
     for index in indices:
         action = np.asarray(normalized[index], dtype=np.float32)
         qc = AbsoluteActionHistoryWrapper._decode_action(wrapper_context, action)
-        gate = converter._decode_absolute(action, metadata)
+        gate = _decode_absolute(action, metadata)
         difference = np.abs(qc.astype(np.float64) - gate.astype(np.float64))
         maxima = np.maximum(maxima, difference)
         norm_max = max(norm_max, float(np.linalg.norm(difference[:6])))

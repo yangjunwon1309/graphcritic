@@ -7,6 +7,7 @@ import argparse
 import gc
 import json
 from pathlib import Path
+import shutil
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,6 +92,59 @@ def _paired_chunks(agent, observation: np.ndarray, seed: int, decision: int, act
     return chunks[0].reshape(5, -1), chunks[selected4].reshape(5, -1)
 
 
+def _run_panel(agent, dataset, *, run_dir: Path, condition: str, seed: int,
+               candidate_count: int, frame_dir: Path) -> dict:
+    flags = json.loads((run_dir / "flags.json").read_text())
+    horizon = int(flags["horizon_length"])
+    action_dim = int(dataset.actions.shape[-1])
+    action_size = action_dim * horizon
+    env = _make_render_env(dataset.path)
+    observation, _ = env.reset(options={"seed": seed})
+    queue: list[np.ndarray] = []
+    decision = 0
+    current = np.zeros(action_dim, dtype=np.float32)
+    success = False
+    done = False
+    length = 0
+    first_render_stats = None
+    frame_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        for t in range(400):
+            if not done and not queue:
+                chunk1, chunk4 = _paired_chunks(agent, observation, seed, decision, action_size)
+                queue.extend(chunk1 if candidate_count == 1 else chunk4)
+                decision += 1
+            if not done:
+                current = np.clip(queue.pop(0), -1.0, 1.0)
+                observation, _, terminated, truncated, info = env.step(current)
+                done = bool(terminated or truncated)
+                length += 1
+                success = bool(info.get("success", 0))
+            rendered = np.asarray(env.render(mode="rgb_array"))
+            raw_stats = _frame_stats(rendered)
+            frame = _frame_u8(rendered)
+            if frame.shape != (256, 256, 3):
+                raise ValueError(f"expected 256x256 RGB render, got {frame.shape}")
+            if first_render_stats is None:
+                first_render_stats = raw_stats
+            frame = _annotate(
+                frame, title=f"{condition} N={candidate_count}", step=length,
+                close=bool(current[6] > 0.0),
+                outcome="SUCCESS" if success else ("FAIL" if done else "RUNNING"),
+            )
+            imageio.imwrite(frame_dir / f"{t:04d}.png", frame)
+            if done:
+                break
+    finally:
+        _close_env(env)
+    return {
+        "success": success,
+        "length": length,
+        "frame_count": length,
+        "first_raw_render": first_render_stats,
+    }
+
+
 def _video(run_dir: Path, checkpoint: Path, *, condition: str, step: int,
            seed: int, output: Path, first_frame_output: Path) -> dict:
     flags = json.loads((run_dir / "flags.json").read_text())
@@ -103,77 +157,39 @@ def _video(run_dir: Path, checkpoint: Path, *, condition: str, step: int,
     example_actions = jnp.asarray(data.actions[:1], dtype=jnp.float32)
     agent = agents[config["agent_name"]].create(seed, example_obs, example_actions, config)
     agent = restore_agent_with_file(agent, checkpoint)
-    action_dim = int(data.actions.shape[-1])
-    horizon = int(flags["horizon_length"])
-    action_size = action_dim * horizon
-    env1 = _make_render_env(data.path)
-    env4 = _make_render_env(data.path)
     writer = None
-    length1 = length4 = 0
-    success1 = success4 = False
-    done1 = done4 = False
-    queue1: list[np.ndarray] = []
-    queue4: list[np.ndarray] = []
-    obs1, _ = env1.reset(options={"seed": seed})
-    obs4, _ = env4.reset(options={"seed": seed})
-    if not np.allclose(obs1, obs4, atol=1e-7, rtol=0.0):
-        raise ValueError("paired video environments did not reset to the same observation")
-    decision1 = decision4 = 0
-    current1 = np.zeros(action_dim, dtype=np.float32)
-    current4 = np.zeros(action_dim, dtype=np.float32)
-    info1: dict = {}
-    info4: dict = {}
     output.parent.mkdir(parents=True, exist_ok=True)
+    frame_root = output.parent / f".{output.stem}.frames"
+    shutil.rmtree(frame_root, ignore_errors=True)
     try:
-        for t in range(400):
-            if not done1 and not queue1:
-                chunk1, _ = _paired_chunks(agent, obs1, seed, decision1, action_size)
-                queue1.extend(chunk1)
-                decision1 += 1
-            if not done4 and not queue4:
-                _, chunk4 = _paired_chunks(agent, obs4, seed, decision4, action_size)
-                queue4.extend(chunk4)
-                decision4 += 1
-            if not done1:
-                current1 = np.clip(queue1.pop(0), -1.0, 1.0)
-                obs1, reward1, term1, trunc1, info1 = env1.step(current1)
-                done1 = bool(term1 or trunc1)
-                length1 += 1
-                success1 = bool(info1.get("success", 0))
-            if not done4:
-                current4 = np.clip(queue4.pop(0), -1.0, 1.0)
-                obs4, reward4, term4, trunc4, info4 = env4.step(current4)
-                done4 = bool(term4 or trunc4)
-                length4 += 1
-                success4 = bool(info4.get("success", 0))
-            frame1 = env1.render(mode="rgb_array")
-            frame4 = env4.render(mode="rgb_array")
-            frame1 = _frame_u8(frame1)
-            frame4 = _frame_u8(frame4)
-            if frame1.shape != (256, 256, 3) or frame4.shape != (256, 256, 3):
-                raise ValueError(f"expected two 256x256 RGB renders; got {frame1.shape} and {frame4.shape}")
-            frame1 = _annotate(frame1, title=f"{condition} N=1", step=length1,
-                               close=bool(current1[6] > 0.0),
-                               outcome="SUCCESS" if success1 else ("FAIL" if done1 else "RUNNING"))
-            frame4 = _annotate(frame4, title=f"{condition} N=4", step=length4,
-                                close=bool(current4[6] > 0.0),
-                                outcome="SUCCESS" if success4 else ("FAIL" if done4 else "RUNNING"))
+        n1_result = _run_panel(
+            agent, data, run_dir=run_dir, condition=condition, seed=seed,
+            candidate_count=1, frame_dir=frame_root / "n1",
+        )
+        n4_result = _run_panel(
+            agent, data, run_dir=run_dir, condition=condition, seed=seed,
+            candidate_count=4, frame_dir=frame_root / "n4",
+        )
+        frame_count = max(n1_result["frame_count"], n4_result["frame_count"])
+        first_frame_diagnostics = {
+            "N1_render": n1_result["first_raw_render"],
+            "N4_render": n4_result["first_raw_render"],
+            "vertical_flip_applied": False,
+            "panel_axis": 1,
+        }
+        for t in range(frame_count):
+            left_index = min(t, n1_result["frame_count"] - 1)
+            right_index = min(t, n4_result["frame_count"] - 1)
+            frame1 = _frame_u8(imageio.imread(frame_root / "n1" / f"{left_index:04d}.png"))
+            frame4 = _frame_u8(imageio.imread(frame_root / "n4" / f"{right_index:04d}.png"))
             composite = _frame_u8(np.concatenate((frame1, frame4), axis=1))
             if composite.shape != (256, 512, 3):
                 raise ValueError(f"expected 512x256 side-by-side RGB frame, got {composite.shape}")
             if t == 0:
                 first_frame_output.parent.mkdir(parents=True, exist_ok=True)
                 imageio.imwrite(first_frame_output, composite)
-                frame_diagnostics = {
-                    "N1_render": _frame_stats(frame1),
-                    "N4_render": _frame_stats(frame4),
-                    "composite": _frame_stats(composite),
-                    "vertical_flip_applied": False,
-                    "panel_axis": 1,
-                }
-                print(json.dumps({"first_frame_diagnostics": frame_diagnostics}), flush=True)
-                # Capture/save the first EGL frames before imageio starts its
-                # ffmpeg subprocess; this avoids perturbing active renderers.
+                first_frame_diagnostics["composite"] = _frame_stats(composite)
+                print(json.dumps({"first_frame_diagnostics": first_frame_diagnostics}), flush=True)
                 writer = imageio.get_writer(
                     str(output), fps=20, codec="libx264", pixelformat="yuv420p",
                     ffmpeg_params=["-preset", "veryfast"], macro_block_size=16,
@@ -181,28 +197,25 @@ def _video(run_dir: Path, checkpoint: Path, *, condition: str, step: int,
             if writer is None:
                 raise RuntimeError("video writer was not initialized")
             writer.append_data(composite)
-            if done1 and done4:
-                break
         result = {
             "condition": condition,
             "checkpoint_step": int(step),
             "reset_seed": int(seed),
-            "N1": {"success": success1, "length": length1},
-            "N4": {"success": success4, "length": length4},
+            "N1": {"success": n1_result["success"], "length": n1_result["length"]},
+            "N4": {"success": n4_result["success"], "length": n4_result["length"]},
             "video_path": str(output.relative_to(ROOT)),
             "first_frame_png": str(first_frame_output.relative_to(ROOT)),
             "codec": "H.264 / libx264",
             "fps": 20,
             "pixel_format": "yuv420p",
             "resolution": "512x256 side-by-side (two 256x256 agentview panels)",
-            "first_frame_diagnostics": frame_diagnostics,
+            "first_frame_diagnostics": first_frame_diagnostics,
         }
     finally:
         if writer is not None:
             writer.close()
-        _close_env(env1)
-        _close_env(env4)
-        del agent, env1, env4, data
+        shutil.rmtree(frame_root, ignore_errors=True)
+        del agent, data
         gc.collect()
         jax.clear_caches()
     return result

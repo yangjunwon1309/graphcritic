@@ -235,6 +235,9 @@ def history_mode(args):
     stack_only_max_abs = 0.0
     frame0_errors = []
     post_reset_errors = []
+    wrapper_return_errors = []
+    shifted_eef = {offset: [] for offset in (-2, -1, 0, 1, 2)}
+    shifted_object = {offset: [] for offset in (-2, -1, 0, 1, 2)}
     per_demo = []
     offsets = 0
     mismatch_count = 0
@@ -268,8 +271,18 @@ def history_mode(args):
                     # Reproduce the observation path from the evaluation environment
                     # at this saved state, then let its history wrapper append it.
                     state = np.asarray(source[f"data/{name}/states"][frame])
-                    eval_env.env.env.reset_to(converter._state_payload(source[f"data/{name}"], state) if frame == 0 else {"states": state})
+                    payload = converter._state_payload(source[f"data/{name}"], state) if frame == 0 else {"states": state}
+                    returned = eval_env.env.env.reset_to(payload)
+                    returned_flat = np.concatenate([np.asarray(returned[key], dtype=np.float32) for key in converter.OBS_KEYS])
                     eval_current = np.asarray(eval_env.env.get_observation(), dtype=np.float32)
+                    wrapper_return_errors.append(float(np.max(np.abs(eval_current - returned_flat))))
+                    stored_rows = train_dataset["observations"]
+                    for shift in (-2, -1, 0, 1, 2):
+                        shifted_frame = frame + shift
+                        if 0 <= shifted_frame < count:
+                            shifted = np.asarray(stored_rows[start + shifted_frame], dtype=np.float32)
+                            shifted_eef[shift].append(float(np.linalg.norm(eval_current[:3] - shifted[:3])))
+                            shifted_object[shift].append(float(np.linalg.norm(eval_current[16:19] - shifted[16:19])))
                     eval_history = wrapped._observation(eval_current)
                     error = float(np.max(np.abs(eval_history - train_history)))
                     max_abs = max(max_abs, error)
@@ -294,6 +307,8 @@ def history_mode(args):
                                 "current_half_max_abs": float(np.max(np.abs(eval_history[23:] - train_history[23:]))),
                                 "eval_current_vs_stored_current_max_abs": float(np.max(np.abs(eval_current - stored_current))),
                                 "stack_only_vs_training_max_abs": stack_only_error,
+                                "eval_current_first_9": eval_current[:9].tolist(),
+                                "stored_current_first_9": stored_current[:9].tolist(),
                             }
                     if frame == 0:
                         first_reset_err = error
@@ -311,9 +326,18 @@ def history_mode(args):
         "frame_comparisons": offsets,
         "reset_frame_max_abs_difference": float(np.max(frame0_errors)) if frame0_errors else None,
         "post_reset_max_abs_difference": float(np.max(post_reset_errors)) if post_reset_errors else None,
+        "eval_wrapper_vs_reset_to_return_max_abs_difference": float(np.max(wrapper_return_errors)) if wrapper_return_errors else None,
         "frames_with_any_mismatch": mismatch_count,
         "max_abs_difference": max_abs,
         "stack_only_max_abs_difference": stack_only_max_abs,
+        "shifted_state_observation_errors": {
+            str(offset): {
+                "eef_position_norm_m_p50_p90": [float(np.quantile(shifted_eef[offset], q)) for q in (0.5, 0.9)],
+                "object_world_position_norm_m_p50_p90": [float(np.quantile(shifted_object[offset], q)) for q in (0.5, 0.9)],
+                "samples": len(shifted_eef[offset]),
+            }
+            for offset in (-2, -1, 0, 1, 2)
+        },
         "evaluation_wrapper_and_training_batch_equal": bool(max_abs == 0),
         "per_demo": per_demo,
         "rule": "At every saved state in three demos, set the QC eval simulator state, take its raw 23D observation, stack via AbsoluteActionHistoryWrapper, and compare with QC Dataset.sample history for the matching row",

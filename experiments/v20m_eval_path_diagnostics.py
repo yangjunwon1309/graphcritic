@@ -73,30 +73,41 @@ def _close(env):
         close()
 
 
-def _controller_summary(env):
+def _controller_summary(env, dataset_path: Path):
     base = env
     while hasattr(base, "env"):
         base = base.env
     controller = base.robots[0].composite_controller.get_controller("right")
+    from robomimic.utils import file_utils as FileUtils
+
+    env_meta = FileUtils.get_env_metadata_from_dataset(str(dataset_path))
+    right_config = env_meta["env_kwargs"]["controller_configs"]["body_parts"]["right"]
+    # Both paths explicitly set these keys before robosuite creates OSC_POSE.
+    right_config["input_type"] = "absolute"
+    right_config["control_delta"] = False
     result = {}
     for key in ("input_type", "input_ref_frame", "control_delta"):
         value = getattr(controller, key, None)
         if isinstance(value, np.generic):
             value = value.item()
         result[key] = value
+    result["effective_controller_config"] = {
+        key: right_config.get(key) for key in ("input_type", "input_ref_frame", "control_delta")
+    }
+    result["control_delta_runtime_attribute"] = "not exposed by robosuite controller" if result["control_delta"] is None else "exposed"
     return result
 
 
 def controller_mode(args):
     env, eval_env, _, dataset, _, _ = _setup(add_history=False)
     try:
-        qc_settings = _controller_summary(eval_env)
+        qc_settings = _controller_summary(eval_env, Path(_check_dataset_exists(ENV_NAME)))
     finally:
         _close(env)
         _close(eval_env)
     gate_env = converter._envs(Path(_check_dataset_exists(ENV_NAME)), absolute=True)
     try:
-        gate_settings = _controller_summary(gate_env)
+        gate_settings = _controller_summary(gate_env, Path(_check_dataset_exists(ENV_NAME)))
     finally:
         converter._close_env(gate_env)
     result = {

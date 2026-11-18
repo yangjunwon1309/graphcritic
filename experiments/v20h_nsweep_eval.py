@@ -198,8 +198,8 @@ def main() -> None:
         from envs.robomimic_utils import _check_dataset_exists
         from envs.v20m_utils import (
             AbsoluteActionHistoryWrapper,
-            canonicalize_relative_quaternion_fields,
             load_action_override,
+            load_observation_override,
         )
 
         metadata_path = Path(flags["robomimic_action_metadata"])
@@ -215,19 +215,31 @@ def main() -> None:
         )
         fields = dict(train_dataset)
         fields["actions"] = override
-        canonicalize_relative_quat = bool(flags.get("robomimic_canonicalize_relative_quat", False))
-        if canonicalize_relative_quat:
-            fields = canonicalize_relative_quaternion_fields(fields)
+        canonicalize_relative_pose = bool(flags.get("robomimic_canonicalize_relative_pose", False))
+        observation_paths = (
+            flags.get("robomimic_observations"),
+            flags.get("robomimic_next_observations"),
+            flags.get("robomimic_observation_metadata"),
+        )
+        if canonicalize_relative_pose != all(path is not None for path in observation_paths):
+            raise ValueError("checkpoint pose-reconstruction flag and observation overrides disagree")
+        if canonicalize_relative_pose:
+            observations, next_observations, _ = load_observation_override(
+                *observation_paths, train_dataset["observations"],
+                train_dataset["next_observations"], dataset_id,
+            )
+            fields["observations"] = observations
+            fields["next_observations"] = next_observations
         train_dataset = Dataset.create(**fields)
         history = bool(flags.get("robomimic_two_frame_history", False))
         train_dataset.two_frame_history = history
         env = AbsoluteActionHistoryWrapper(
             env, metadata, two_frame_history=history,
-            canonicalize_relative_quat=canonicalize_relative_quat,
+            canonicalize_relative_pose=canonicalize_relative_pose,
         )
         eval_env = AbsoluteActionHistoryWrapper(
             eval_env, metadata, two_frame_history=history,
-            canonicalize_relative_quat=canonicalize_relative_quat,
+            canonicalize_relative_pose=canonicalize_relative_pose,
         )
     example = train_dataset.sample(())
     agent = agents[config["agent_name"]].create(

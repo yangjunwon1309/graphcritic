@@ -219,17 +219,22 @@ the corresponding per-component comparisons and summary values.
 
 ## Restart after relative-quaternion hemisphere correction
 
-The diagnosis found that data and live robosuite observations sometimes
-returned opposite signs for the same hand-relative quaternion. The rotation is
-equivalent, but the raw 4D actor input differs. The corrected QC flag
-`--robomimic_canonicalize_relative_quat=true` maps the quaternion to `w >= 0`
-in both dataset rows and online observations. This continuation uses new run
-directories so the stopped R1 and its partial checkpoint remain intact. Run
-the 50-demo wrapper replay and three-demo history comparison first; only then
-start R1 and R2. The graph target and AWR weights stay the same because row
-order and row count are unchanged.
+The diagnosis found hand-relative pose differences between HDF5 observations
+and simulator observations. Robosuite 1.5.1 uses an EEF-site position with an
+EEF-body xyzw quaternion, while relative fields were stored with small numeric
+differences and occasional quaternion sign flips. The preparation stage below
+rebuilds relative position and quaternion from the row's EEF and object world
+poses and writes both observation arrays to disk. QC and the nested evaluator
+read them as memmaps; the live wrapper applies the same transform. This
+continuation uses new run directories so the stopped R1 and its partial
+checkpoint remain intact. Run the 50-demo wrapper replay and three-demo
+history comparison first; the graph target and AWR weights stay the same
+because row order and row count are unchanged.
 
 ```bash
+run_stage evalfix_prepare_observations evalfix_prepare_observations "$PY" \
+  "$ROOT/experiments/v20m_eval_path_diagnostics.py" prepare-observations \
+  --output "$OUT/observations/observation_metadata.json"
 run_stage evalfix_replay evalfix_replay "$PY" \
   "$ROOT/experiments/v20m_eval_path_diagnostics.py" replay \
   --demos 50 --output "$OUT/eval_diagnostics/evalfix_data_replay_50.json"
@@ -247,7 +252,10 @@ run_stage r1_evalfix_train r1_evalfix_train "$PY" main.py \
   --run_group=v20m-square-r1-td-evalfix-s0 --seed=0 --env_name=square-mh-low_dim \
   --save_dir="$OUT/runs/R1_evalfix/seed0" --eval_bc_also=true \
   --robomimic_absolute_actions="$ACTIONS" --robomimic_action_metadata="$ACTION_META" \
-  --robomimic_two_frame_history=true --robomimic_canonicalize_relative_quat=true \
+  --robomimic_two_frame_history=true --robomimic_canonicalize_relative_pose=true \
+  --robomimic_observations="$OUT/observations/observations_relative_pose.npy" \
+  --robomimic_next_observations="$OUT/observations/next_observations_relative_pose.npy" \
+  --robomimic_observation_metadata="$OUT/observations/observation_metadata.json" \
   --offline_steps=300000 --online_steps=0 --eval_interval=25000 --save_interval=25000 \
   --eval_episodes=50 --discount=0.995 --horizon_length=5 --sparse=false \
   --agent=agents/acfql.py --agent.action_chunking=true --agent.actor_type=best-of-n \
@@ -259,7 +267,10 @@ run_stage r2_evalfix_train r2_evalfix_train "$PY" main.py \
   --run_group=v20m-square-r2-graph-awr-evalfix-s0 --seed=0 --env_name=square-mh-low_dim \
   --save_dir="$OUT/runs/R2_evalfix/seed0" --eval_bc_also=true \
   --robomimic_absolute_actions="$ACTIONS" --robomimic_action_metadata="$ACTION_META" \
-  --robomimic_two_frame_history=true --robomimic_canonicalize_relative_quat=true \
+  --robomimic_two_frame_history=true --robomimic_canonicalize_relative_pose=true \
+  --robomimic_observations="$OUT/observations/observations_relative_pose.npy" \
+  --robomimic_next_observations="$OUT/observations/next_observations_relative_pose.npy" \
+  --robomimic_observation_metadata="$OUT/observations/observation_metadata.json" \
   --graph_targets="$TARGET" --graph_target_values="$TARGET_VALUES" \
   --graph_dataset_id="$DATASET_ID" --graph_expected_hash="$GRAPH_HASH" \
   --bc_weights="$WEIGHTS" --bc_weight_expected_hash="$WEIGHT_HASH" \
@@ -275,7 +286,21 @@ run_stage r2_evalfix_train r2_evalfix_train "$PY" main.py \
 cd "$ROOT"
 ```
 
-For paired sweeps, set `RUN_GROUP` to `R1_evalfix` then `R2_evalfix`; the
-evaluator reads the canonicalization flag from each saved `flags.json`.
-Run each checkpoint in its own capped stage with `--candidate-counts 1 4`
-and its corresponding label (`td` or `graph`).
+```bash
+for RUN in R1_evalfix R2_evalfix; do
+  RUN_DIR=$(find "$OUT/runs/$RUN/seed0" -name flags.json -printf '%h\n' | head -1)
+  LABEL=td
+  test "$RUN" != R2_evalfix || LABEL=graph
+  for STEP in 200000 250000 300000; do
+    run_stage "${RUN,,}_${STEP}" "${RUN,,}_${STEP}" "$PY" \
+      "$ROOT/experiments/v20h_nsweep_eval.py" \
+        --run-dir "$RUN_DIR" --checkpoint "$RUN_DIR/params_${STEP}.pkl" \
+        --checkpoint-step "$STEP" --run-label "$LABEL" --seed 0 --episodes 50 \
+        --candidate-counts 1 4 \
+        --output "$OUT/eval/${RUN,,}_step_${STEP}.json"
+  done
+done
+```
+
+The nested evaluator reads the memmap paths and pose-reconstruction flag from
+each saved `flags.json`.

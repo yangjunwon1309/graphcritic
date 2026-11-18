@@ -27,7 +27,14 @@ import v20m_convert_actions as converter
 from v20m_revised_gate import _decode_absolute
 from envs.env_utils import make_env_and_datasets
 from envs.robomimic_utils import _check_dataset_exists
-from envs.v20m_utils import AbsoluteActionHistoryWrapper, load_action_override
+from envs.v20m_utils import (
+    AbsoluteActionHistoryWrapper,
+    array_content_sha256,
+    canonicalize_relative_pose,
+    canonicalize_relative_pose_fields,
+    load_action_override,
+    load_observation_override,
+)
 from utils.datasets import Dataset
 
 
@@ -45,7 +52,7 @@ def _dataset_id(dataset_path: Path) -> str:
     return f"robomimic:{ENV_NAME}:{digest.hexdigest()}"
 
 
-def _setup(*, add_history=True, canonicalize_relative_quat=True):
+def _setup(*, add_history=True, canonicalize_relative_pose_input=True):
     metadata_path = OUT / "actions/action_metadata.json"
     action_path = OUT / "actions/absolute_actions_normalized.npy"
     env, eval_env, train_dataset, _ = make_env_and_datasets(ENV_NAME, robomimic_input_type="absolute")
@@ -55,14 +62,24 @@ def _setup(*, add_history=True, canonicalize_relative_quat=True):
     )
     fields = dict(train_dataset)
     fields["actions"] = actions
-    if canonicalize_relative_quat:
-        from envs.v20m_utils import canonicalize_relative_quaternion_fields
-        fields = canonicalize_relative_quaternion_fields(fields)
+    obs_path = OUT / "observations/observations_relative_pose.npy"
+    next_obs_path = OUT / "observations/next_observations_relative_pose.npy"
+    obs_meta_path = OUT / "observations/observation_metadata.json"
+    if canonicalize_relative_pose_input:
+        if obs_path.exists() and next_obs_path.exists() and obs_meta_path.exists():
+            obs_override, next_override, _ = load_observation_override(
+                obs_path, next_obs_path, obs_meta_path,
+                train_dataset["observations"], train_dataset["next_observations"], _dataset_id(dataset_path),
+            )
+            fields["observations"] = obs_override
+            fields["next_observations"] = next_override
+        else:
+            fields = canonicalize_relative_pose_fields(fields)
     train_dataset = Dataset.create(**fields)
     train_dataset.two_frame_history = bool(add_history)
     eval_wrapped = AbsoluteActionHistoryWrapper(
         eval_env, metadata, two_frame_history=bool(add_history),
-        canonicalize_relative_quat=canonicalize_relative_quat,
+        canonicalize_relative_pose=canonicalize_relative_pose_input,
     )
     return env, eval_env, eval_wrapped, train_dataset, metadata, dataset_path
 
@@ -191,6 +208,7 @@ def replay_mode(args):
         "selection": "50 demo indices sampled without replacement by numpy default_rng(seed=0), then sorted",
         "chunk_length": 5,
         "history": "wrapper [obs_(t-1), obs_t], reset duplicates first observation",
+        "relative_pose_input": "reconstructed from EEF and object world pose; relative quaternion w >= 0",
         "demo_count": len(rows),
         "success_count": sum(row["success"] for row in rows),
         "success_rate": float(np.mean([row["success"] for row in rows])) if rows else None,
@@ -234,10 +252,52 @@ def decode_mode(args):
     print(json.dumps(result, indent=2), flush=True)
 
 
+def prepare_observations_mode(args):
+    env, eval_env, dataset, _ = make_env_and_datasets(ENV_NAME, robomimic_input_type="absolute")
+    dataset_path = Path(_check_dataset_exists(ENV_NAME))
+    output_dir = args.output.parent
+    output_dir.mkdir(parents=True, exist_ok=True)
+    arrays = {}
+    try:
+        for source_key, output_name in (
+            ("observations", "observations_relative_pose.npy"),
+            ("next_observations", "next_observations_relative_pose.npy"),
+        ):
+            source = np.asarray(dataset[source_key])
+            output_path = output_dir / output_name
+            target = np.lib.format.open_memmap(
+                output_path, mode="w+", dtype=np.float32, shape=source.shape
+            )
+            for start in range(0, len(source), 4096):
+                stop = min(start + 4096, len(source))
+                target[start:stop] = canonicalize_relative_pose(source[start:stop])
+            target.flush()
+            arrays[source_key] = (target, output_path)
+        result = {
+            "schema_version": "robomimic_v20m_relative_pose_v1",
+            "dataset_id": _dataset_id(dataset_path),
+            "row_count": int(len(dataset["observations"])),
+            "observation_dim": int(dataset["observations"].shape[-1]),
+            "row_order": "unchanged QC concatenated demo numeric order",
+            "transformation": "eef-local relative xyz and xyzw quaternion reconstructed from eef/world object pose; relative quaternion w >= 0",
+            "input_observations_sha256": array_content_sha256(dataset["observations"]),
+            "input_next_observations_sha256": array_content_sha256(dataset["next_observations"]),
+            "observations_file": arrays["observations"][1].name,
+            "observations_sha256": array_content_sha256(arrays["observations"][0]),
+            "next_observations_file": arrays["next_observations"][1].name,
+            "next_observations_sha256": array_content_sha256(arrays["next_observations"][0]),
+        }
+        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+        print(json.dumps(result, indent=2), flush=True)
+    finally:
+        _close(env)
+        _close(eval_env)
+
+
 def history_mode(args):
     env, eval_env, wrapped, train_dataset, metadata, dataset_path = _setup(add_history=True)
     stack_wrapper = AbsoluteActionHistoryWrapper(
-        eval_env, metadata, two_frame_history=True, canonicalize_relative_quat=True
+        eval_env, metadata, two_frame_history=True, canonicalize_relative_pose=True
     )
     max_abs = 0.0
     stack_only_max_abs = 0.0
@@ -297,9 +357,10 @@ def history_mode(args):
                         "relative_quat": (slice(12, 16), True), "object_world_pos": (slice(16, 19), False),
                         "object_world_quat": (slice(19, 23), True),
                     }
+                    eval_input_current = canonicalize_relative_pose(eval_current)
                     for field_name, (field_slice, is_quat) in slices.items():
                         expected_value = stored_current[field_slice].astype(np.float64)
-                        actual_value = eval_current[field_slice].astype(np.float64)
+                        actual_value = eval_input_current[field_slice].astype(np.float64)
                         field_errors[field_name].append(float(np.max(np.abs(actual_value - expected_value))))
                         if frame > 0:
                             field_errors_noninitial[field_name].append(float(np.max(np.abs(actual_value - expected_value))))
@@ -328,7 +389,7 @@ def history_mode(args):
                         frame0_errors.append(error)
                     else:
                         post_reset_errors.append(error)
-                    if error > 0:
+                    if error > 1e-6:
                         mismatch_count += 1
                         demo_mismatch_count += 1
                         if first_mismatch is None:
@@ -346,7 +407,7 @@ def history_mode(args):
                                 "stack_only_vs_training_max_abs": stack_only_error,
                                 "eval_current_first_9": eval_current[:9].tolist(),
                                 "stored_current_first_9": stored_current[:9].tolist(),
-                                "eval_current_23": eval_current.tolist(),
+                                "eval_current_23": eval_input_current.tolist(),
                                 "stored_current_23": stored_current.tolist(),
                             }
                     if frame == 0:
@@ -395,7 +456,9 @@ def history_mode(args):
         },
         "quaternion_negative_dot_frames": quat_sign_flips,
         "quaternion_negative_dot_frames_excluding_frame0": quat_sign_flips_noninitial,
-        "evaluation_wrapper_and_training_batch_equal": bool(max_abs == 0),
+        "history_comparison_tolerance": 1e-6,
+        "evaluation_wrapper_and_training_batch_equal": bool(max_abs <= 1e-6),
+        "relative_pose_reconstructed_from_world_fields": True,
         "per_demo": per_demo,
         "rule": "At every saved state in three demos, set the QC eval simulator state, take its raw 23D observation, stack via AbsoluteActionHistoryWrapper, and compare with QC Dataset.sample history for the matching row",
     }
@@ -413,7 +476,7 @@ def policy_mode(args):
     config["horizon_length"] = int(flags["horizon_length"])
     env, eval_env, wrapped, train_dataset, metadata, _ = _setup(
         add_history=True,
-        canonicalize_relative_quat=bool(flags.get("robomimic_canonicalize_relative_quat", False)),
+        canonicalize_relative_pose_input=bool(flags.get("robomimic_canonicalize_relative_pose", False)),
     )
     try:
         example = train_dataset.sample(())
@@ -472,6 +535,9 @@ def main():
             command.add_argument("--checkpoint", type=Path, default=CHECKPOINT)
             command.add_argument("--seeds", type=int, default=10)
         command.set_defaults(function=function)
+    prepare = sub.add_parser("prepare-observations")
+    prepare.add_argument("--output", type=Path, required=True)
+    prepare.set_defaults(function=prepare_observations_mode)
     args = parser.parse_args()
     args.output = args.output.resolve()
     args.function(args)

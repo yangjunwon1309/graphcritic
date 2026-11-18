@@ -16,6 +16,8 @@ from envs.v20m_utils import (
     array_content_sha256,
     canonicalize_relative_quaternion,
     canonicalize_relative_quaternion_fields,
+    canonicalize_relative_pose,
+    load_observation_override,
     load_action_override,
 )
 from utils.datasets import Dataset
@@ -131,3 +133,59 @@ def test_v20m_relative_quaternion_hemisphere_is_consistent_and_idempotent():
     np.testing.assert_array_equal(fields["observations"], canonical)
     assert np.all(fields["next_observations"][:, 15] >= 0)
     np.testing.assert_array_equal(fields["actions"], np.zeros((3, 2), dtype=np.float32))
+
+
+def test_v20m_relative_pose_reconstruction_uses_world_fields_and_fixed_quaternion_sign():
+    observations = np.zeros((2, 23), dtype=np.float32)
+    eef_rotations = Rotation.from_euler("z", [90.0, -45.0], degrees=True)
+    relative_rotations = Rotation.from_euler("x", [30.0, -20.0], degrees=True)
+    eef_positions = np.array([[0.2, -0.1, 0.7], [-0.3, 0.4, 0.8]], dtype=np.float32)
+    relative_positions = np.array([[0.03, -0.02, 0.08], [-0.01, 0.04, 0.06]], dtype=np.float32)
+    object_positions = eef_positions + eef_rotations.apply(relative_positions)
+    object_rotations = eef_rotations * relative_rotations
+    observations[:, 0:3] = eef_positions
+    observations[:, 3:7] = eef_rotations.as_quat()
+    observations[:, 16:19] = object_positions
+    observations[:, 19:23] = object_rotations.as_quat()
+    # Give one row an equivalent quaternion with the opposite sign.
+    observations[1, 19:23] *= -1
+    reconstructed = canonicalize_relative_pose(observations)
+    np.testing.assert_allclose(reconstructed[:, 9:12], relative_positions, atol=2e-7)
+    assert np.all(reconstructed[:, 15] >= 0)
+    for row in range(2):
+        actual = Rotation.from_quat(reconstructed[row, 12:16])
+        np.testing.assert_allclose(actual.as_matrix(), relative_rotations[row].as_matrix(), atol=1e-6)
+
+
+def test_v20m_observation_override_mmap_checks_source_order_and_hashes(tmp_path):
+    source = np.zeros((4, 23), dtype=np.float32)
+    source[:, 3] = 1.0
+    source[:, 19] = 1.0
+    following = source.copy()
+    following[:, 0] = np.arange(4, dtype=np.float32)
+    fixed = canonicalize_relative_pose(source)
+    fixed_next = canonicalize_relative_pose(following)
+    obs_path = tmp_path / "obs.npy"
+    next_path = tmp_path / "next.npy"
+    metadata_path = tmp_path / "obs.json"
+    np.save(obs_path, fixed)
+    np.save(next_path, fixed_next)
+    import json
+    metadata_path.write_text(json.dumps({
+        "schema_version": "robomimic_v20m_relative_pose_v1",
+        "dataset_id": "test-dataset",
+        "row_count": 4,
+        "input_observations_sha256": array_content_sha256(source),
+        "input_next_observations_sha256": array_content_sha256(following),
+        "observations_sha256": array_content_sha256(fixed),
+        "next_observations_sha256": array_content_sha256(fixed_next),
+    }))
+    loaded, loaded_next, _ = load_observation_override(
+        obs_path, next_path, metadata_path, source, following, "test-dataset"
+    )
+    assert isinstance(loaded, np.memmap)
+    assert isinstance(loaded_next, np.memmap)
+    np.testing.assert_array_equal(loaded, fixed)
+    np.testing.assert_array_equal(loaded_next, fixed_next)
+    with np.testing.assert_raises(ValueError):
+        load_observation_override(obs_path, next_path, metadata_path, source[::-1], following, "test-dataset")

@@ -12,6 +12,41 @@ OUT="$ROOT/outputs/robomimic/square_mh/v20m"
 DATA=/home/url/.robomimic/square/mh/low_dim_v15.hdf5
 ```
 
+## Common capped stage launcher
+
+Use this launcher for each process stage below. It verifies all worktrees,
+recomputes the memory cap, enables the one-second RSS watcher, and keeps
+W&B logs offline under the v2.0m output directory.
+
+```bash
+set -euo pipefail
+mkdir -p "$OUT/logs"
+QC=$ROOT/third_party/qc
+
+check_clean() {
+  for REPO in "$ROOT" "$QC" "$ROOT/third_party/fql" "$ROOT/third_party/dqc"; do
+    git -C "$REPO" status -sb
+    test -z "$(git -C "$REPO" status --porcelain)"
+  done
+}
+
+run_stage() {
+  local STAGE="$1" LOG="$2"; shift 2
+  check_clean
+  free -g > "$OUT/logs/free_before_${STAGE}.txt"
+  local CAP
+  CAP=$("$PY" "$ROOT/experiments/v20_memory.py" --record "$OUT/logs/memory_caps.jsonl" --print-cap)
+  systemd-run --user --scope -p "MemoryMax=${CAP}B" /usr/bin/time -v \
+    env MUJOCO_GL=egl PYOPENGL_PLATFORM=egl JAX_PLATFORMS=cuda \
+      XLA_PYTHON_CLIENT_PREALLOCATE=false WANDB_MODE=offline WANDB_DIR="$OUT/wandb" \
+      PYTHONPATH="$ROOT:$QC" \
+      "$PY" "$ROOT/experiments/v19_run_with_watch.py" \
+        --stage "v20m-${STAGE}" --memory-cap-bytes "$CAP" \
+        --abort-json "$OUT/logs/abort_${STAGE}_wrapper.json" -- \
+        "$@" > "$OUT/logs/${LOG}.time.log" 2>&1
+}
+```
+
 ## Convert delta actions
 
 This stage restores every saved demonstration state, sends its recorded action

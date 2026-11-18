@@ -103,6 +103,10 @@ def _obs_hash_hdf5(source: h5py.File) -> tuple[str, int]:
 def _envs(dataset_path: Path, *, absolute: bool):
     from robomimic.utils import env_utils as EnvUtils
     from robomimic.utils import file_utils as FileUtils
+    from robomimic.utils import obs_utils as ObsUtils
+    from robomimic.config import config_factory
+
+    ObsUtils.initialize_obs_utils_with_config(config_factory(algo_name="bc"))
 
     env_meta = FileUtils.get_env_metadata_from_dataset(str(dataset_path))
     if absolute:
@@ -119,6 +123,17 @@ def _envs(dataset_path: Path, *, absolute: bool):
     if controller.input_type != expected:
         raise RuntimeError(f"controller input_type is {controller.input_type!r}, expected {expected!r}")
     return env
+
+
+def _close_env(env) -> None:
+    close = getattr(env, "close", None)
+    if callable(close):
+        close()
+        return
+    nested = getattr(env, "env", None)
+    close = getattr(nested, "close", None)
+    if callable(close):
+        close()
 
 
 def _state_payload(group: h5py.Group, state: np.ndarray) -> dict:
@@ -167,7 +182,7 @@ def convert(args: argparse.Namespace) -> None:
                 raw_map.flush()
                 print(f"converted {demo_name} ({demo_index + 1}/{len(demo_names)}) rows={cursor - start}", flush=True)
         finally:
-            env.close()
+            _close_env(env)
         del raw_map
     raw = np.load(action_path, mmap_mode="r", allow_pickle=False)
     if raw.shape != (total_rows, 10) or not np.all(np.isfinite(raw)):
@@ -266,7 +281,7 @@ def replay(args: argparse.Namespace) -> None:
                 })
                 print(f"replayed {demo_name} ({demo_index + 1}/{len(demo_names)}) success={int(succeeded)} final_error_m={error:.6f}", flush=True)
     finally:
-        env.close()
+        _close_env(env)
     result = {
         "schema_version": "robomimic_v20m_action_replay_v1",
         "dataset_id": metadata["dataset_id"],

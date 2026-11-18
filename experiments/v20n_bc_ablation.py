@@ -378,6 +378,7 @@ def video_mode(args):
     action_size = action_dim * horizon
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
+    first_frame_png = args.first_frame_png.resolve() if args.first_frame_png else None
     writer = None
     success = False
     done = False
@@ -418,6 +419,9 @@ def video_mode(args):
             frame = np.ascontiguousarray(frame, dtype=np.uint8)
             if frame.shape != (256, 256, 3):
                 raise ValueError(f"expected 256x256 RGB render, got {frame.shape}")
+            if first_frame_png is not None and length <= 1:
+                first_frame_png.parent.mkdir(parents=True, exist_ok=True)
+                Image.fromarray(frame, mode="RGB").save(first_frame_png)
             outcome = "SUCCESS" if success else ("FAIL" if done else "RUNNING")
             frame = _annotate(
                 frame, condition=args.condition, step=length,
@@ -473,6 +477,7 @@ def main():
     video.add_argument("--seed", type=int, required=True)
     video.add_argument("--output", type=Path, required=True)
     video.add_argument("--result-json", type=Path, required=True)
+    video.add_argument("--first-frame-png", type=Path)
     video.set_defaults(function=video_mode)
     args = parser.parse_args()
     args.function(args)

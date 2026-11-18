@@ -80,3 +80,76 @@ Proceed to R1/R2 training only if both revised gates pass. If they pass, QC acce
 `--robomimic_absolute_actions`, `--robomimic_action_metadata`, and
 `--robomimic_two_frame_history=True`. The v2.0h nested evaluator reads the
 same flags and supports the configured proposal pool size.
+
+## R1/R2 training after both revised gates pass
+
+Both runs use the 10D normalized action memmap and batch-time two-frame history.
+The proposal pool is four, so training evaluations rank N=4 and `eval_bc_also`
+records the same actor's N=1 candidate. Each `run_stage` invocation is a fresh
+process and recomputes the cap.
+
+```bash
+set -euo pipefail
+DATASET_ID=robomimic:square-mh-low_dim:da7dee0b6da49feae81dbde8fc6508660788e2131098f72ca44f60528405172d
+ACTIONS=$OUT/actions/absolute_actions_normalized.npy
+ACTION_META=$OUT/actions/action_metadata.json
+TARGET=$ROOT/outputs/robomimic/square_mh/v20g/graphs/v1/targets.npz
+TARGET_VALUES=$ROOT/outputs/robomimic/square_mh/v20g/graphs/v1/target_values.npy
+GRAPH_HASH=a79eae6ef2e67c3ef72ec7138774386034e05f375e8e9882d0c9f82fef2eccd9
+WEIGHTS=$ROOT/outputs/robomimic/square_mh/v20l/weights/graph_adv.npy
+WEIGHT_HASH=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["weights_content_sha256"])' "$ROOT/outputs/robomimic/square_mh/v20l/weights/graph_adv.json")
+
+cd "$QC"
+run_stage r1_train r1_train "$PY" main.py \
+  --run_group=v20m-square-r1-td-s0 --seed=0 --env_name=square-mh-low_dim \
+  --save_dir="$OUT/runs/R1/seed0" --eval_bc_also=true \
+  --robomimic_absolute_actions="$ACTIONS" --robomimic_action_metadata="$ACTION_META" \
+  --robomimic_two_frame_history=true \
+  --offline_steps=300000 --online_steps=0 --eval_interval=25000 --save_interval=25000 \
+  --eval_episodes=50 --discount=0.995 --horizon_length=5 --sparse=false \
+  --agent=agents/acfql.py --agent.action_chunking=true --agent.actor_type=best-of-n \
+  --agent.actor_num_samples=4 --agent.batch_size=256 --agent.lr=0.0003 \
+  --agent.layer_norm=true --agent.alpha=100 --agent.num_qs=2 --agent.q_agg=mean \
+  --agent.critic_mode=td --agent.bc_weight_mode=none
+
+run_stage r2_train r2_train "$PY" main.py \
+  --run_group=v20m-square-r2-graph-awr-s0 --seed=0 --env_name=square-mh-low_dim \
+  --save_dir="$OUT/runs/R2/seed0" --eval_bc_also=true \
+  --robomimic_absolute_actions="$ACTIONS" --robomimic_action_metadata="$ACTION_META" \
+  --robomimic_two_frame_history=true \
+  --graph_targets="$TARGET" --graph_target_values="$TARGET_VALUES" \
+  --graph_dataset_id="$DATASET_ID" --graph_expected_hash="$GRAPH_HASH" \
+  --bc_weights="$WEIGHTS" --bc_weight_expected_hash="$WEIGHT_HASH" \
+  --bc_weight_dataset_id="$DATASET_ID" \
+  --offline_steps=300000 --online_steps=0 --eval_interval=25000 --save_interval=25000 \
+  --eval_episodes=50 --discount=0.995 --horizon_length=5 --sparse=false \
+  --agent=agents/acfql.py --agent.action_chunking=true --agent.actor_type=best-of-n \
+  --agent.actor_num_samples=4 --agent.batch_size=256 --agent.lr=0.0003 \
+  --agent.layer_norm=true --agent.alpha=100 --agent.num_qs=2 --agent.q_agg=mean \
+  --agent.critic_mode=graph --agent.graph_target_unit=steps \
+  --agent.graph_target_kind=discounted --agent.graph_target_gamma=0.995 \
+  --agent.bc_weight_mode=graph_adv
+cd "$ROOT"
+```
+
+## Paired nested N evaluations
+
+Run one checkpoint per capped process for each run at 200k, 250k, and 300k.
+The checkpoint's saved actor creates a deterministic four-proposal batch;
+the evaluator uses its nested prefixes N=1 and N=4 with reset seeds 0–49.
+
+```bash
+for RUN in R1 R2; do
+  RUN_DIR=$(find "$OUT/runs/$RUN/seed0" -name flags.json -printf '%h\n' | head -1)
+  LABEL=td
+  test "$RUN" != R2 || LABEL=graph
+  for STEP in 200000 250000 300000; do
+    run_stage "${RUN,,}_eval_${STEP}" "${RUN,,}_eval_${STEP}" "$PY" \
+      "$ROOT/experiments/v20h_nsweep_eval.py" \
+        --run-dir "$RUN_DIR" --checkpoint "$RUN_DIR/params_${STEP}.pkl" \
+        --checkpoint-step "$STEP" --run-label "$LABEL" --seed 0 --episodes 50 \
+        --candidate-counts 1 4 \
+        --output "$OUT/eval/${RUN,,}_step_${STEP}.json"
+  done
+done
+```

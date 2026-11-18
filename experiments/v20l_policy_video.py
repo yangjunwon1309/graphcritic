@@ -105,7 +105,7 @@ def _video(run_dir: Path, checkpoint: Path, *, condition: str, step: int,
     try:
         writer = imageio_ffmpeg.write_frames(
             str(output), (512, 256), fps=20, codec="libx264", pix_fmt_in="rgb24",
-            pix_fmt_out="yuv420p", quality=8, preset="veryfast",
+            pix_fmt_out="yuv420p", quality=8, output_params=["-preset", "veryfast"],
         )
         writer.send(None)
         for t in range(400):

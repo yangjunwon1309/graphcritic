@@ -229,8 +229,12 @@ def decode_mode(args):
 
 
 def history_mode(args):
-    env, eval_env, wrapped, train_dataset, _, dataset_path = _setup(add_history=True)
+    env, eval_env, wrapped, train_dataset, metadata, dataset_path = _setup(add_history=True)
+    stack_wrapper = AbsoluteActionHistoryWrapper(eval_env, metadata, two_frame_history=True)
     max_abs = 0.0
+    stack_only_max_abs = 0.0
+    frame0_errors = []
+    post_reset_errors = []
     per_demo = []
     offsets = 0
     mismatch_count = 0
@@ -248,18 +252,32 @@ def history_mode(args):
                 start = cursor_by_name[name]
                 count = len(source[f"data/{name}/actions"])
                 wrapped._previous_observation = None
+                stack_wrapper._previous_observation = None
                 demo_max = 0.0
                 first_reset_err = None
                 first_mismatch = None
                 demo_mismatch_count = 0
                 for frame in range(count):
                     row = start + frame
-                    current = np.asarray(train_dataset["observations"][row], dtype=np.float32)
-                    eval_history = wrapped._observation(current)
+                    stored_current = np.asarray(train_dataset["observations"][row], dtype=np.float32)
+                    stack_only_history = stack_wrapper._observation(stored_current)
                     train_history = np.asarray(train_dataset.sample(1, idxs=np.asarray([row]))["observations"][0], dtype=np.float32)
+                    stack_only_error = float(np.max(np.abs(stack_only_history - train_history)))
+                    stack_only_max_abs = max(stack_only_max_abs, stack_only_error)
+
+                    # Reproduce the observation path from the evaluation environment
+                    # at this saved state, then let its history wrapper append it.
+                    state = np.asarray(source[f"data/{name}/states"][frame])
+                    eval_env.env.env.reset_to(converter._state_payload(source[f"data/{name}"], state) if frame == 0 else {"states": state})
+                    eval_current = np.asarray(eval_env.env.get_observation(), dtype=np.float32)
+                    eval_history = wrapped._observation(eval_current)
                     error = float(np.max(np.abs(eval_history - train_history)))
                     max_abs = max(max_abs, error)
                     demo_max = max(demo_max, error)
+                    if frame == 0:
+                        frame0_errors.append(error)
+                    else:
+                        post_reset_errors.append(error)
                     if error > 0:
                         mismatch_count += 1
                         demo_mismatch_count += 1
@@ -274,6 +292,8 @@ def history_mode(args):
                                 "expected_previous_flat_row": previous_idx,
                                 "previous_half_max_abs": float(np.max(np.abs(eval_history[:23] - train_history[:23]))),
                                 "current_half_max_abs": float(np.max(np.abs(eval_history[23:] - train_history[23:]))),
+                                "eval_current_vs_stored_current_max_abs": float(np.max(np.abs(eval_current - stored_current))),
+                                "stack_only_vs_training_max_abs": stack_only_error,
                             }
                     if frame == 0:
                         first_reset_err = error
@@ -289,11 +309,14 @@ def history_mode(args):
     result = {
         "sampled_demos": [names[index] for index in chosen],
         "frame_comparisons": offsets,
+        "reset_frame_max_abs_difference": float(np.max(frame0_errors)) if frame0_errors else None,
+        "post_reset_max_abs_difference": float(np.max(post_reset_errors)) if post_reset_errors else None,
         "frames_with_any_mismatch": mismatch_count,
         "max_abs_difference": max_abs,
+        "stack_only_max_abs_difference": stack_only_max_abs,
         "evaluation_wrapper_and_training_batch_equal": bool(max_abs == 0),
         "per_demo": per_demo,
-        "rule": "QC Dataset._history_at vs AbsoluteActionHistoryWrapper._observation over the same QC observation rows",
+        "rule": "At every saved state in three demos, set the QC eval simulator state, take its raw 23D observation, stack via AbsoluteActionHistoryWrapper, and compare with QC Dataset.sample history for the matching row",
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")

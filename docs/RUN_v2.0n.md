@@ -98,7 +98,7 @@ run_stage train_absolute_2f "$PY" main.py "${COMMON[@]}" \
   --robomimic_observation_metadata="$OBS_META" --robomimic_two_frame_history=true
 
 find_run() {
-  find "$OUT/runs/$1/seed0/qc" -name params_100000.pkl -print -quit | sed 's#/params_100000.pkl##'
+  find "$OUT/runs/$1" -name params_100000.pkl -print -quit | sed 's#/params_100000.pkl##'
 }
 for condition in delta_1f delta_2f absolute_1f absolute_2f; do
   run_dir=$(find_run "$condition")

@@ -303,6 +303,53 @@ def replay(args: argparse.Namespace) -> None:
     print(json.dumps({k: v for k, v in result.items() if k != "episodes"}, indent=2), flush=True)
 
 
+def replay_original_deltas_for_failed(args: argparse.Namespace) -> None:
+    """Compare original delta playback on demos that failed absolute replay."""
+    absolute_result = json.loads(args.selection_json.read_text())
+    selected = {row["demo"]: row for row in absolute_result["episodes"] if not row["success"]}
+    env = _envs(args.dataset, absolute=False)
+    paired = []
+    try:
+        with h5py.File(args.dataset, "r") as source:
+            for demo_name, abs_row in selected.items():
+                group = source[f"data/{demo_name}"]
+                states = group["states"]
+                actions = group["actions"]
+                env.reset_to(_state_payload(group, states[0]))
+                succeeded = False
+                for row, action in enumerate(actions):
+                    _, reward, done, info = env.step(np.asarray(action, dtype=np.float32))
+                    succeeded = succeeded or _success(env, reward, info)
+                    if done:
+                        break
+                actual = np.asarray(env.get_observation()["object"], dtype=np.float64)[7:10]
+                expected = np.asarray(group["next_obs/object"][-1], dtype=np.float64)[7:10]
+                error = float(np.linalg.norm(actual - expected))
+                paired.append({
+                    "demo": demo_name,
+                    "absolute_success": bool(abs_row["success"]),
+                    "absolute_final_error_m": float(abs_row["final_object_position_error_m"]),
+                    "delta_success": bool(succeeded),
+                    "delta_final_error_m": error,
+                    "delta_steps_executed": int(row + 1),
+                    "steps_expected": int(len(actions)),
+                })
+                print(f"delta replay {demo_name}: success={int(succeeded)} final_error_m={error:.6f}", flush=True)
+    finally:
+        _close_env(env)
+    result = {
+        "schema_version": "robomimic_v20m_delta_failure_diagnostic_v1",
+        "selected_from_absolute_failures": len(selected),
+        "delta_success_count": sum(row["delta_success"] for row in paired),
+        "delta_final_error_m_p50": float(np.quantile([row["delta_final_error_m"] for row in paired], 0.5)) if paired else None,
+        "delta_final_error_m_p90": float(np.quantile([row["delta_final_error_m"] for row in paired], 0.9)) if paired else None,
+        "paired": paired,
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    print(json.dumps({k: v for k, v in result.items() if k != "paired"}, indent=2), flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="mode", required=True)
@@ -314,12 +361,18 @@ def main() -> None:
     replay_parser.add_argument("--actions", type=Path, required=True)
     replay_parser.add_argument("--metadata", type=Path, required=True)
     replay_parser.add_argument("--output", type=Path, required=True)
+    delta_parser = subparsers.add_parser("delta-failure-check")
+    delta_parser.add_argument("--dataset", type=Path, required=True)
+    delta_parser.add_argument("--selection-json", type=Path, required=True)
+    delta_parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.dataset = args.dataset.expanduser().resolve()
     if args.mode == "convert":
         convert(args)
-    else:
+    elif args.mode == "replay":
         replay(args)
+    else:
+        replay_original_deltas_for_failed(args)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,9 @@ and `experiments/v19_run_with_watch.py` (one-second recursive psutil RSS
 watch; terminate above 80% and write an abort JSON). Set
 `XLA_PYTHON_CLIENT_PREALLOCATE=false`; use `.pixi/envs/bench/bin/python`.
 Training loads row-aligned float32 weights through a read-only memmap.
-Video frames are streamed directly to imageio-ffmpeg's H.264 writer.
+Video frames are normalized to contiguous `uint8` RGB arrays and streamed
+directly to imageio's H.264 writer; first-frame PNGs are written alongside
+each movie.
 
 ## Common stage launcher
 
@@ -141,7 +143,11 @@ existing graph V1 run directory and `params_250000.pkl`. For AWR, choose the
 checkpoint with the highest training-curve policy success among 225k, 250k,
 275k, and 300k (ties: latest step); record that selection rule and result.
 Use seeds 5, 6, 8, and 0. Each output is one 512×256 H.264 video with N=1 and
-N=32 agentview panels at 256×256, 20 fps.
+N=4 agentview panels at 256×256, 20 fps. Both panels use the same deterministic
+four-proposal batch at each decision; N=1 takes proposal zero and N=4 selects
+from the full prefix. Frames use `imageio.get_writer(..., codec='libx264',
+pixelformat='yuv420p', ffmpeg_params=['-preset','veryfast'])`. Save the first
+composite frame to a sibling `_first_frame.png` file.
 
 ```bash
 V20G_RUN=$ROOT/outputs/robomimic/square_mh/v20g/runs/QC_graph/seed0/qc/v20g-square-qc-graph-v1-s0/square-mh-low_dim/sd00020261117_002805
@@ -153,12 +159,14 @@ for SEED in 5 6 8 0; do
       --checkpoint "$V20G_RUN/params_250000.pkl" --checkpoint-step 250000 \
       --condition v20g_graph_v1 --seed "$SEED" \
       --output "$OUT/videos/v20g_graph_v1_250000_seed${SEED}.mp4" \
+      --first-frame-output "$OUT/videos/v20g_graph_v1_250000_seed${SEED}_first_frame.png" \
       --result-json "$OUT/videos/v20g_graph_v1_250000_seed${SEED}.json"
   run_stage "video_v20l_seed${SEED}" "video_v20l_seed${SEED}" "$PY" \
     "$ROOT/experiments/v20l_policy_video.py" --run-dir "$V20L_RUN" \
       --checkpoint "$V20L_RUN/params_${V20L_STEP}.pkl" --checkpoint-step "$V20L_STEP" \
       --condition v20l_graph_adv --seed "$SEED" \
       --output "$OUT/videos/v20l_graph_adv_${V20L_STEP}_seed${SEED}.mp4" \
+      --first-frame-output "$OUT/videos/v20l_graph_adv_${V20L_STEP}_seed${SEED}_first_frame.png" \
       --result-json "$OUT/videos/v20l_graph_adv_${V20L_STEP}_seed${SEED}.json"
 done
 ```

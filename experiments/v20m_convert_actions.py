@@ -114,7 +114,7 @@ def _envs(dataset_path: Path, *, absolute: bool):
     env = EnvUtils.create_env_from_metadata(
         env_meta=env_meta, render=False, render_offscreen=False, use_image_obs=False
     )
-    controller = env.env.robots[0].controller
+    controller = env.env.robots[0].composite_controller.get_controller("right")
     expected = "absolute" if absolute else "delta"
     if controller.input_type != expected:
         raise RuntimeError(f"controller input_type is {controller.input_type!r}, expected {expected!r}")
@@ -154,7 +154,7 @@ def convert(args: argparse.Namespace) -> None:
                     raise ValueError(f"unexpected state/action shape for {demo_name}: {states.shape}, {actions.shape}")
                 env.reset_to(_state_payload(group, states[0]))
                 robot = env.env.robots[0]
-                controller = robot.controller
+                controller = robot.composite_controller.get_controller("right")
                 start = cursor
                 for row in range(len(actions)):
                     env.reset_to({"states": np.asarray(states[row])})

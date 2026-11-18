@@ -69,7 +69,7 @@ def _paired_chunks(agent, observation: np.ndarray, seed: int, decision: int, act
     return c1[0].reshape(5, -1), c32[int(np.argmax(s32))].reshape(5, -1)
 
 
-def _video(agent, run_dir: Path, checkpoint: Path, *, condition: str, step: int,
+def _video(run_dir: Path, checkpoint: Path, *, condition: str, step: int,
            seed: int, output: Path) -> dict:
     flags = json.loads((run_dir / "flags.json").read_text())
     config = ConfigDict(flags["agent"])

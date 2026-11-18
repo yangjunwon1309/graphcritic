@@ -253,10 +253,12 @@ def heldout_mode(args):
     pred_abs = np.empty((len(row_indices), 10), dtype=np.float32)
     if flags.get("robomimic_absolute_actions") is not None:
         for index, prediction in enumerate(predictions):
-            decoded = converter._decode_absolute(prediction, metadata)
+            decoded = converter.unnormalize_actions(
+                prediction, metadata["action_min"], metadata["action_max"],
+            )
             pred_abs[index, :3] = decoded[:3]
-            pred_abs[index, 3:9] = converter.matrix_to_rot6d(Rotation.from_rotvec(decoded[3:6]).as_matrix())
-            pred_abs[index, 9] = decoded[6]
+            pred_abs[index, 3:9] = decoded[3:9]
+            pred_abs[index, 9] = decoded[9]
     else:
         delta_env = converter._envs(dataset_path, absolute=False)
         try:

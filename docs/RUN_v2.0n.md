@@ -114,7 +114,8 @@ for condition in delta_1f delta_2f absolute_1f absolute_2f; do
       --run-dir "$run_dir" --checkpoint "$run_dir/params_100000.pkl" \
       --condition "$condition" --seed "$seed" \
       --output "$OUT/videos/${condition}_100000_seed${seed}.mp4" \
-      --result-json "$OUT/videos/${condition}_100000_seed${seed}.json"
+      --result-json "$OUT/videos/${condition}_100000_seed${seed}.json" \
+      --first-frame-png "$OUT/videos/${condition}_100000_seed${seed}_first_frame.png"
   done
 done
 ```
@@ -124,5 +125,5 @@ done
 - First-row observations: `analysis/frame0_history.json`
 - Held-out first-action errors: `analysis/{condition}_heldout.json`
 - Training curves and checkpoints: `runs/{condition}/seed0/`
-- Streamed 100k videos and episode results: `videos/`
+- Streamed 100k videos, first-frame PNGs, and episode results: `videos/`
 - Stage timing, memory caps, and abort records: `logs/`

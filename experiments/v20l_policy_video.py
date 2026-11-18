@@ -65,12 +65,22 @@ def _annotate(frame: np.ndarray, *, title: str, step: int, close: bool, outcome:
 
 
 def _frame_u8(frame: np.ndarray) -> np.ndarray:
-    result = np.ascontiguousarray(frame, dtype=np.uint8)
+    result = np.ascontiguousarray(frame, dtype=np.uint8).copy(order="C")
     if result.ndim != 3 or result.shape[-1] != 3:
         raise ValueError(f"expected RGB frame with shape (H,W,3), got {result.shape}")
     if not result.flags["C_CONTIGUOUS"]:
         raise ValueError("RGB frame is not C contiguous after normalization")
     return result
+
+
+def _frame_stats(frame: np.ndarray) -> dict:
+    return {
+        "dtype": str(frame.dtype),
+        "shape": list(frame.shape),
+        "C_CONTIGUOUS": bool(frame.flags["C_CONTIGUOUS"]),
+        "min": int(frame.min()),
+        "max": int(frame.max()),
+    }
 
 
 def _paired_chunks(agent, observation: np.ndarray, seed: int, decision: int, action_size: int):
@@ -115,10 +125,6 @@ def _video(run_dir: Path, checkpoint: Path, *, condition: str, step: int,
     info4: dict = {}
     output.parent.mkdir(parents=True, exist_ok=True)
     try:
-        writer = imageio.get_writer(
-            str(output), fps=20, codec="libx264", pixelformat="yuv420p",
-            ffmpeg_params=["-preset", "veryfast"], macro_block_size=16,
-        )
         for t in range(400):
             if not done1 and not queue1:
                 chunk1, _ = _paired_chunks(agent, obs1, seed, decision1, action_size)
@@ -158,6 +164,22 @@ def _video(run_dir: Path, checkpoint: Path, *, condition: str, step: int,
             if t == 0:
                 first_frame_output.parent.mkdir(parents=True, exist_ok=True)
                 imageio.imwrite(first_frame_output, composite)
+                frame_diagnostics = {
+                    "N1_render": _frame_stats(frame1),
+                    "N4_render": _frame_stats(frame4),
+                    "composite": _frame_stats(composite),
+                    "vertical_flip_applied": False,
+                    "panel_axis": 1,
+                }
+                print(json.dumps({"first_frame_diagnostics": frame_diagnostics}), flush=True)
+                # Capture/save the first EGL frames before imageio starts its
+                # ffmpeg subprocess; this avoids perturbing active renderers.
+                writer = imageio.get_writer(
+                    str(output), fps=20, codec="libx264", pixelformat="yuv420p",
+                    ffmpeg_params=["-preset", "veryfast"], macro_block_size=16,
+                )
+            if writer is None:
+                raise RuntimeError("video writer was not initialized")
             writer.append_data(composite)
             if done1 and done4:
                 break
@@ -173,6 +195,7 @@ def _video(run_dir: Path, checkpoint: Path, *, condition: str, step: int,
             "fps": 20,
             "pixel_format": "yuv420p",
             "resolution": "512x256 side-by-side (two 256x256 agentview panels)",
+            "first_frame_diagnostics": frame_diagnostics,
         }
     finally:
         if writer is not None:

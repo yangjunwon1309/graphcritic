@@ -11,9 +11,10 @@ and `experiments/v19_run_with_watch.py` (one-second recursive psutil RSS
 watch; terminate above 80% and write an abort JSON). Set
 `XLA_PYTHON_CLIENT_PREALLOCATE=false`; use `.pixi/envs/bench/bin/python`.
 Training loads row-aligned float32 weights through a read-only memmap.
-Video frames are normalized to contiguous `uint8` RGB arrays and streamed
-directly to imageio's H.264 writer; first-frame PNGs are written alongside
-each movie.
+Video frames are copied into contiguous `uint8` RGB arrays and joined along
+axis 1. The first composite is saved and diagnosed before the imageio H.264
+writer starts its ffmpeg process; frames are then streamed directly to the
+writer. First-frame PNGs are written alongside each movie.
 
 ## Common stage launcher
 

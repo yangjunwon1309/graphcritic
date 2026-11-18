@@ -22,6 +22,7 @@ from ml_collections import ConfigDict
 
 from agents import agents
 from envs.env_utils import make_env_and_datasets
+from utils.datasets import Dataset
 from utils.flax_utils import restore_agent_with_file
 
 
@@ -186,7 +187,33 @@ def main() -> None:
     if args.run_label == "td" and config.get("critic_mode", "td") != "td":
         raise ValueError("TD label does not match checkpoint critic_mode")
 
-    env, eval_env, train_dataset, _ = make_env_and_datasets(flags["env_name"])
+    v20m = flags.get("robomimic_absolute_actions") is not None
+    env, eval_env, train_dataset, _ = make_env_and_datasets(
+        flags["env_name"], robomimic_input_type=("absolute" if v20m else None)
+    )
+    if v20m:
+        import hashlib
+        from envs.robomimic_utils import _check_dataset_exists
+        from envs.v20m_utils import AbsoluteActionHistoryWrapper, load_action_override
+
+        metadata_path = Path(flags["robomimic_action_metadata"])
+        dataset_path = Path(_check_dataset_exists(flags["env_name"]))
+        file_digest = hashlib.sha256()
+        with dataset_path.open("rb") as dataset_file:
+            for block in iter(lambda: dataset_file.read(1024 * 1024), b""):
+                file_digest.update(block)
+        dataset_id = f"robomimic:{flags['env_name']}:{file_digest.hexdigest()}"
+        override, metadata = load_action_override(
+            flags["robomimic_absolute_actions"], metadata_path,
+            train_dataset["observations"], dataset_id,
+        )
+        fields = dict(train_dataset)
+        fields["actions"] = override
+        train_dataset = Dataset.create(**fields)
+        history = bool(flags.get("robomimic_two_frame_history", False))
+        train_dataset.two_frame_history = history
+        env = AbsoluteActionHistoryWrapper(env, metadata, two_frame_history=history)
+        eval_env = AbsoluteActionHistoryWrapper(eval_env, metadata, two_frame_history=history)
     example = train_dataset.sample(())
     agent = agents[config["agent_name"]].create(
         args.seed,

@@ -350,6 +350,10 @@ def video_mode(args):
     flags, config, env, eval_env, dataset, metadata, agent, dataset_path = _setup_from_flags(run_dir, args.seed)
     agent = restore_agent_with_file(agent, args.checkpoint.resolve())
     _close_env(eval_env)
+    _close_env(env)
+    eval_env = None
+    env = None
+    gc.collect()
     from envs.env_utils import EpisodeMonitor
     from envs.robomimic_utils import RobomimicLowdimWrapper
     from robomimic.utils import env_utils as EnvUtils
@@ -389,10 +393,6 @@ def video_mode(args):
     first_frame_stats = None
     try:
         observation, _ = eval_env.reset(options={"seed": args.seed})
-        writer = imageio.get_writer(
-            str(output), fps=20, codec="libx264", pixelformat="yuv420p",
-            ffmpeg_params=["-preset", "veryfast"], macro_block_size=16,
-        )
         while length < 400:
             if not done and not queue:
                 key = jax.random.fold_in(jax.random.PRNGKey(0), int(args.seed))
@@ -427,6 +427,11 @@ def video_mode(args):
                 frame, condition=args.condition, step=length,
                 closing=bool(current[6] > 0.0), outcome=outcome,
             )
+            if writer is None:
+                writer = imageio.get_writer(
+                    str(output), fps=20, codec="libx264", pixelformat="yuv420p",
+                    ffmpeg_params=["-preset", "veryfast"], macro_block_size=16,
+                )
             writer.append_data(frame)
             if done:
                 break

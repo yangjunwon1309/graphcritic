@@ -51,7 +51,7 @@ def main() -> int:
     first_left = frames[0][:, :256, :]
     compare = first_left[60:, :, :].astype(np.int16)
     reference = render[60:, :, :].astype(np.int16)
-    flipped = render[::-1, 60:, :].astype(np.int16)
+    flipped = render[::-1, :, :][60:, :, :].astype(np.int16)
     ma_normal = float(np.mean(np.abs(compare - reference)))
     ma_flip = float(np.mean(np.abs(compare - flipped)))
     comparison = np.concatenate((render, first_left, frames[0][:, 256:, :]), axis=1)

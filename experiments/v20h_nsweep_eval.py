@@ -27,7 +27,6 @@ from utils.flax_utils import restore_agent_with_file
 
 
 N_VALUES = (1, 4, 8, 32)
-MAX_CANDIDATES = 32
 
 
 def _q_scores(agent, observations, actions):
@@ -47,12 +46,13 @@ def _q_scores(agent, observations, actions):
     return qhat.reshape((-1,)), qs
 
 
-def _candidate_batch(agent, observation, episode_idx: int, decision_idx: int, action_size: int, n: int):
-    """Create 32 deterministic proposals; every N uses a prefix of this batch."""
+def _candidate_batch(agent, observation, episode_idx: int, decision_idx: int, action_size: int, n: int,
+                     proposal_count: int):
+    """Create deterministic proposals; every N uses a prefix of this batch."""
     key = jax.random.PRNGKey(0)
     key = jax.random.fold_in(key, int(episode_idx))
     key = jax.random.fold_in(key, int(decision_idx))
-    noises = jax.random.normal(key, (MAX_CANDIDATES, action_size))
+    noises = jax.random.normal(key, (proposal_count, action_size))
     obs = jnp.asarray(observation, dtype=jnp.float32)
     # Keep the exact shared prefix, but avoid evaluating unused suffix
     # proposals when measuring smaller N values.
@@ -74,7 +74,8 @@ def _close_env(env) -> None:
         close()
 
 
-def _evaluate_n(agent, env, *, n: int, episodes: int, action_dim: int, horizon: int) -> dict:
+def _evaluate_n(agent, env, *, n: int, episodes: int, action_dim: int, horizon: int,
+                proposal_count: int) -> dict:
     action_size = action_dim * horizon
     episode_rows = []
     all_ranges = []
@@ -92,7 +93,7 @@ def _evaluate_n(agent, env, *, n: int, episodes: int, action_dim: int, horizon: 
         while not done:
             if not action_queue:
                 chunks, scores, qs = _candidate_batch(
-                    agent, observation, episode_idx, decision_idx, action_size, n
+                    agent, observation, episode_idx, decision_idx, action_size, n, proposal_count
                 )
                 candidate_scores = scores[:n]
                 selected_local = int(np.argmax(candidate_scores))
@@ -180,8 +181,9 @@ def main() -> None:
     config["horizon_length"] = int(flags["horizon_length"])
     if config.get("actor_type") != "best-of-n" or not config.get("action_chunking"):
         raise ValueError("the sweep requires a chunked best-of-n checkpoint")
-    if int(config.get("actor_num_samples", 0)) != MAX_CANDIDATES:
-        raise ValueError("checkpoint must have been trained with 32 candidate proposals")
+    proposal_count = int(config.get("actor_num_samples", 0))
+    if proposal_count < max(candidate_counts):
+        raise ValueError("checkpoint proposal count is smaller than the requested candidate count")
     if args.run_label == "graph" and config.get("critic_mode") != "graph":
         raise ValueError("graph label does not match checkpoint critic_mode")
     if args.run_label == "td" and config.get("critic_mode", "td") != "td":
@@ -233,7 +235,7 @@ def main() -> None:
         "evaluation_seed": args.seed,
         "reset_seeds": list(range(args.episodes)),
         "candidate_counts": list(candidate_counts),
-        "candidate_sampling": "one deterministic 32-noise batch per episode and decision; each N uses its prefix",
+        "candidate_sampling": f"one deterministic {proposal_count}-noise batch per episode and decision; each N uses its prefix",
         "score_rule": (
             "argmax(-max(softplus(Q_ensemble), axis=0))" if args.run_label == "graph"
             else ("argmax(mean(Q_ensemble, axis=0))" if config["q_agg"] == "mean" else "argmax(min(Q_ensemble, axis=0))")
@@ -252,6 +254,7 @@ def main() -> None:
             episodes=args.episodes,
             action_dim=action_dim,
             horizon=int(flags["horizon_length"]),
+            proposal_count=proposal_count,
         )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)

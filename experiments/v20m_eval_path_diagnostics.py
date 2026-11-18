@@ -45,7 +45,7 @@ def _dataset_id(dataset_path: Path) -> str:
     return f"robomimic:{ENV_NAME}:{digest.hexdigest()}"
 
 
-def _setup(*, add_history=True):
+def _setup(*, add_history=True, canonicalize_relative_quat=True):
     metadata_path = OUT / "actions/action_metadata.json"
     action_path = OUT / "actions/absolute_actions_normalized.npy"
     env, eval_env, train_dataset, _ = make_env_and_datasets(ENV_NAME, robomimic_input_type="absolute")
@@ -55,9 +55,15 @@ def _setup(*, add_history=True):
     )
     fields = dict(train_dataset)
     fields["actions"] = actions
+    if canonicalize_relative_quat:
+        from envs.v20m_utils import canonicalize_relative_quaternion_fields
+        fields = canonicalize_relative_quaternion_fields(fields)
     train_dataset = Dataset.create(**fields)
     train_dataset.two_frame_history = bool(add_history)
-    eval_wrapped = AbsoluteActionHistoryWrapper(eval_env, metadata, two_frame_history=bool(add_history))
+    eval_wrapped = AbsoluteActionHistoryWrapper(
+        eval_env, metadata, two_frame_history=bool(add_history),
+        canonicalize_relative_quat=canonicalize_relative_quat,
+    )
     return env, eval_env, eval_wrapped, train_dataset, metadata, dataset_path
 
 
@@ -230,7 +236,9 @@ def decode_mode(args):
 
 def history_mode(args):
     env, eval_env, wrapped, train_dataset, metadata, dataset_path = _setup(add_history=True)
-    stack_wrapper = AbsoluteActionHistoryWrapper(eval_env, metadata, two_frame_history=True)
+    stack_wrapper = AbsoluteActionHistoryWrapper(
+        eval_env, metadata, two_frame_history=True, canonicalize_relative_quat=True
+    )
     max_abs = 0.0
     stack_only_max_abs = 0.0
     frame0_errors = []
@@ -403,7 +411,10 @@ def policy_mode(args):
     flags = json.loads((RUN_DIR / "flags.json").read_text())
     config = ConfigDict(flags["agent"])
     config["horizon_length"] = int(flags["horizon_length"])
-    env, eval_env, wrapped, train_dataset, metadata, _ = _setup(add_history=True)
+    env, eval_env, wrapped, train_dataset, metadata, _ = _setup(
+        add_history=True,
+        canonicalize_relative_quat=bool(flags.get("robomimic_canonicalize_relative_quat", False)),
+    )
     try:
         example = train_dataset.sample(())
         agent = agents[config["agent_name"]].create(0, example["observations"], example["actions"], config)

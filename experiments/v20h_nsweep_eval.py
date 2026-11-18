@@ -196,7 +196,11 @@ def main() -> None:
     if v20m:
         import hashlib
         from envs.robomimic_utils import _check_dataset_exists
-        from envs.v20m_utils import AbsoluteActionHistoryWrapper, load_action_override
+        from envs.v20m_utils import (
+            AbsoluteActionHistoryWrapper,
+            canonicalize_relative_quaternion_fields,
+            load_action_override,
+        )
 
         metadata_path = Path(flags["robomimic_action_metadata"])
         dataset_path = Path(_check_dataset_exists(flags["env_name"]))
@@ -211,11 +215,20 @@ def main() -> None:
         )
         fields = dict(train_dataset)
         fields["actions"] = override
+        canonicalize_relative_quat = bool(flags.get("robomimic_canonicalize_relative_quat", False))
+        if canonicalize_relative_quat:
+            fields = canonicalize_relative_quaternion_fields(fields)
         train_dataset = Dataset.create(**fields)
         history = bool(flags.get("robomimic_two_frame_history", False))
         train_dataset.two_frame_history = history
-        env = AbsoluteActionHistoryWrapper(env, metadata, two_frame_history=history)
-        eval_env = AbsoluteActionHistoryWrapper(eval_env, metadata, two_frame_history=history)
+        env = AbsoluteActionHistoryWrapper(
+            env, metadata, two_frame_history=history,
+            canonicalize_relative_quat=canonicalize_relative_quat,
+        )
+        eval_env = AbsoluteActionHistoryWrapper(
+            eval_env, metadata, two_frame_history=history,
+            canonicalize_relative_quat=canonicalize_relative_quat,
+        )
     example = train_dataset.sample(())
     agent = agents[config["agent_name"]].create(
         args.seed,

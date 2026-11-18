@@ -216,3 +216,66 @@ run_stage latest_policy_output latest_policy_output "$PY" "$DIAG" policy \
 The replay output records each selected demonstration's success and executed
 length. The config, decoder, history, and checkpoint-output JSON files retain
 the corresponding per-component comparisons and summary values.
+
+## Restart after relative-quaternion hemisphere correction
+
+The diagnosis found that data and live robosuite observations sometimes
+returned opposite signs for the same hand-relative quaternion. The rotation is
+equivalent, but the raw 4D actor input differs. The corrected QC flag
+`--robomimic_canonicalize_relative_quat=true` maps the quaternion to `w >= 0`
+in both dataset rows and online observations. This continuation uses new run
+directories so the stopped R1 and its partial checkpoint remain intact. Run
+the 50-demo wrapper replay and three-demo history comparison first; only then
+start R1 and R2. The graph target and AWR weights stay the same because row
+order and row count are unchanged.
+
+```bash
+run_stage evalfix_replay evalfix_replay "$PY" \
+  "$ROOT/experiments/v20m_eval_path_diagnostics.py" replay \
+  --demos 50 --output "$OUT/eval_diagnostics/evalfix_data_replay_50.json"
+run_stage evalfix_history evalfix_history "$PY" \
+  "$ROOT/experiments/v20m_eval_path_diagnostics.py" history \
+  --output "$OUT/eval_diagnostics/evalfix_history_compare.json"
+```
+
+Train from scratch with the same v2.0m settings and the canonicalized
+observation flag. The new run groups preserve the stopped original R1.
+
+```bash
+cd "$QC"
+run_stage r1_evalfix_train r1_evalfix_train "$PY" main.py \
+  --run_group=v20m-square-r1-td-evalfix-s0 --seed=0 --env_name=square-mh-low_dim \
+  --save_dir="$OUT/runs/R1_evalfix/seed0" --eval_bc_also=true \
+  --robomimic_absolute_actions="$ACTIONS" --robomimic_action_metadata="$ACTION_META" \
+  --robomimic_two_frame_history=true --robomimic_canonicalize_relative_quat=true \
+  --offline_steps=300000 --online_steps=0 --eval_interval=25000 --save_interval=25000 \
+  --eval_episodes=50 --discount=0.995 --horizon_length=5 --sparse=false \
+  --agent=agents/acfql.py --agent.action_chunking=true --agent.actor_type=best-of-n \
+  --agent.actor_num_samples=4 --agent.batch_size=256 --agent.lr=0.0003 \
+  --agent.layer_norm=true --agent.alpha=100 --agent.num_qs=2 --agent.q_agg=mean \
+  --agent.critic_mode=td --agent.bc_weight_mode=none
+
+run_stage r2_evalfix_train r2_evalfix_train "$PY" main.py \
+  --run_group=v20m-square-r2-graph-awr-evalfix-s0 --seed=0 --env_name=square-mh-low_dim \
+  --save_dir="$OUT/runs/R2_evalfix/seed0" --eval_bc_also=true \
+  --robomimic_absolute_actions="$ACTIONS" --robomimic_action_metadata="$ACTION_META" \
+  --robomimic_two_frame_history=true --robomimic_canonicalize_relative_quat=true \
+  --graph_targets="$TARGET" --graph_target_values="$TARGET_VALUES" \
+  --graph_dataset_id="$DATASET_ID" --graph_expected_hash="$GRAPH_HASH" \
+  --bc_weights="$WEIGHTS" --bc_weight_expected_hash="$WEIGHT_HASH" \
+  --bc_weight_dataset_id="$DATASET_ID" \
+  --offline_steps=300000 --online_steps=0 --eval_interval=25000 --save_interval=25000 \
+  --eval_episodes=50 --discount=0.995 --horizon_length=5 --sparse=false \
+  --agent=agents/acfql.py --agent.action_chunking=true --agent.actor_type=best-of-n \
+  --agent.actor_num_samples=4 --agent.batch_size=256 --agent.lr=0.0003 \
+  --agent.layer_norm=true --agent.alpha=100 --agent.num_qs=2 --agent.q_agg=mean \
+  --agent.critic_mode=graph --agent.graph_target_unit=steps \
+  --agent.graph_target_kind=discounted --agent.graph_target_gamma=0.995 \
+  --agent.bc_weight_mode=graph_adv
+cd "$ROOT"
+```
+
+For paired sweeps, set `RUN_GROUP` to `R1_evalfix` then `R2_evalfix`; the
+evaluator reads the canonicalization flag from each saved `flags.json`.
+Run each checkpoint in its own capped stage with `--candidate-counts 1 4`
+and its corresponding label (`td` or `graph`).

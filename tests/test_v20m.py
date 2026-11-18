@@ -12,7 +12,12 @@ QC = ROOT / "third_party" / "qc"
 if str(QC) not in sys.path:
     sys.path.insert(0, str(QC))
 
-from envs.v20m_utils import array_content_sha256, load_action_override
+from envs.v20m_utils import (
+    array_content_sha256,
+    canonicalize_relative_quaternion,
+    canonicalize_relative_quaternion_fields,
+    load_action_override,
+)
 from utils.datasets import Dataset
 
 _CONVERTER_SPEC = importlib.util.spec_from_file_location(
@@ -105,3 +110,24 @@ def test_v20m_action_override_checks_row_order_hash(tmp_path):
     np.testing.assert_array_equal(loaded, actions)
     with np.testing.assert_raises(ValueError):
         load_action_override(action_path, metadata_path, observations[::-1], "test-dataset")
+
+
+def test_v20m_relative_quaternion_hemisphere_is_consistent_and_idempotent():
+    observations = np.zeros((3, 23), dtype=np.float32)
+    observations[:, 12:16] = np.array([
+        [0.1, -0.2, 0.3, 0.9],
+        [-0.1, 0.2, -0.3, -0.9],
+        [1.0, 0.0, 0.0, 0.0],
+    ], dtype=np.float32)
+    canonical = canonicalize_relative_quaternion(observations)
+    assert np.all(canonical[:, 15] >= 0)
+    np.testing.assert_allclose(canonical[0, 12:16], canonical[1, 12:16])
+    np.testing.assert_array_equal(canonicalize_relative_quaternion(canonical), canonical)
+    fields = canonicalize_relative_quaternion_fields({
+        "observations": observations,
+        "next_observations": -observations,
+        "actions": np.zeros((3, 2), dtype=np.float32),
+    })
+    np.testing.assert_array_equal(fields["observations"], canonical)
+    assert np.all(fields["next_observations"][:, 15] >= 0)
+    np.testing.assert_array_equal(fields["actions"], np.zeros((3, 2), dtype=np.float32))

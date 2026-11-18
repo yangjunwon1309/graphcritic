@@ -90,26 +90,42 @@ values and checks are in
 ## 4. Policy videos
 
 All eight 100k, N=1 videos reached the 400-step limit without success. They
-are 256×256 H.264/yuv420p at 20 fps. The renderer returned uint8 RGB frames
-with shape 256×256×3; its arrays were non-contiguous and were converted to
-contiguous arrays before writing. The bundled imageio ffmpeg decoded all
-videos: 400 frames, 20 seconds each. The host `ffprobe` executable was
-unavailable, so stream verification used that bundled ffmpeg decoder.
+are 256×256 H.264/yuv420p at 20 fps. The renderer returned `uint8` RGB frames
+of shape 256×256×3, with `C_CONTIGUOUS=false`; each frame is converted with
+`np.ascontiguousarray` before it is written. Rendering used `MUJOCO_GL=egl` and
+`PYOPENGL_PLATFORM=egl`. The bundled imageio ffmpeg decoded all videos: 400
+frames, 20 seconds each. The host `ffprobe` executable was unavailable, so
+stream verification used that bundled ffmpeg decoder.
 
-| Condition | Seed | Success | Length | Video |
-|---|---:|---:|---:|---|
-| Delta, 1 frame | 0 | No | 400 | `outputs/robomimic/square_mh/v20n/videos/delta_1f_100000_seed0.mp4` |
-| Delta, 1 frame | 1 | No | 400 | `outputs/robomimic/square_mh/v20n/videos/delta_1f_100000_seed1.mp4` |
-| Delta, 2 frames | 0 | No | 400 | `outputs/robomimic/square_mh/v20n/videos/delta_2f_100000_seed0.mp4` |
-| Delta, 2 frames | 1 | No | 400 | `outputs/robomimic/square_mh/v20n/videos/delta_2f_100000_seed1.mp4` |
-| Absolute, 1 frame | 0 | No | 400 | `outputs/robomimic/square_mh/v20n/videos/absolute_1f_100000_seed0.mp4` |
-| Absolute, 1 frame | 1 | No | 400 | `outputs/robomimic/square_mh/v20n/videos/absolute_1f_100000_seed1.mp4` |
-| Absolute, 2 frames | 0 | No | 400 | `outputs/robomimic/square_mh/v20n/videos/absolute_2f_100000_seed0.mp4` |
-| Absolute, 2 frames | 1 | No | 400 | `outputs/robomimic/square_mh/v20n/videos/absolute_2f_100000_seed1.mp4` |
+### Noise diagnosis and correction
 
-The matching JSON episode summaries are beside the videos. The first-render
-frame statistics, including dtype, contiguity, and pixel range, are recorded
-in each JSON file.
+The first-render PNG and an extracted frame from the initial MP4 both showed
+the noise, so the encoder was not its source. The recorded frame statistics
+were `uint8`, 256×256×3, non-contiguous, with pixel range 5–254 for the
+diagnostic seed. Converting the frame to contiguous `uint8` did not by itself
+remove the noise. The video setup path had created unused QC train/eval
+robosuite environments before creating the offscreen render environment;
+closing those extra environments afterward still left the renderer noisy.
+The video path now restores the actor directly from checkpoint metadata,
+creates only the single offscreen render environment, renders the first frame
+before opening the writer, and saves that raw frame as PNG. The regenerated
+first-frame PNGs are clean agentview images, and the MP4 decode audit passed.
+The H.264/yuv420p writer configuration and immediate frame writing remain in
+use.
+
+| Condition | Seed | Success | Length | MP4 | First-frame PNG |
+|---|---:|---:|---:|---|---|
+| Delta, 1 frame | 0 | No | 400 | `outputs/robomimic/square_mh/v20n/videos/delta_1f_100000_seed0.mp4` | `outputs/robomimic/square_mh/v20n/videos/delta_1f_100000_seed0_first_frame.png` |
+| Delta, 1 frame | 1 | No | 400 | `outputs/robomimic/square_mh/v20n/videos/delta_1f_100000_seed1.mp4` | `outputs/robomimic/square_mh/v20n/videos/delta_1f_100000_seed1_first_frame.png` |
+| Delta, 2 frames | 0 | No | 400 | `outputs/robomimic/square_mh/v20n/videos/delta_2f_100000_seed0.mp4` | `outputs/robomimic/square_mh/v20n/videos/delta_2f_100000_seed0_first_frame.png` |
+| Delta, 2 frames | 1 | No | 400 | `outputs/robomimic/square_mh/v20n/videos/delta_2f_100000_seed1.mp4` | `outputs/robomimic/square_mh/v20n/videos/delta_2f_100000_seed1_first_frame.png` |
+| Absolute, 1 frame | 0 | No | 400 | `outputs/robomimic/square_mh/v20n/videos/absolute_1f_100000_seed0.mp4` | `outputs/robomimic/square_mh/v20n/videos/absolute_1f_100000_seed0_first_frame.png` |
+| Absolute, 1 frame | 1 | No | 400 | `outputs/robomimic/square_mh/v20n/videos/absolute_1f_100000_seed1.mp4` | `outputs/robomimic/square_mh/v20n/videos/absolute_1f_100000_seed1_first_frame.png` |
+| Absolute, 2 frames | 0 | No | 400 | `outputs/robomimic/square_mh/v20n/videos/absolute_2f_100000_seed0.mp4` | `outputs/robomimic/square_mh/v20n/videos/absolute_2f_100000_seed0_first_frame.png` |
+| Absolute, 2 frames | 1 | No | 400 | `outputs/robomimic/square_mh/v20n/videos/absolute_2f_100000_seed1.mp4` | `outputs/robomimic/square_mh/v20n/videos/absolute_2f_100000_seed1_first_frame.png` |
+
+The matching JSON episode summaries record frame dtype, shape, contiguity,
+pixel range, codec, pixel format, resolution, fps, and episode outcome.
 
 ## Commits, clean state, and checks
 
@@ -119,7 +135,7 @@ in each JSON file.
 | QC, initial BC-only implementation | `02faa7f` — `Add BC-only training and robomimic ablation support` | Clean before the first stages |
 | Root, corrected BC-only pytree | `e003475` — `Record BC-only critic pytree fix` | Clean before corrected training |
 | QC, corrected BC-only pytree | `a687a0e` — `Preserve critic pytree during BC-only updates` | Clean before corrected training |
-| Root, later heldout/video stages | `68941e8`, `b9a1999`, `2e6297e`, `ded6721` | Clean before each stage |
+| Root, heldout/video implementation and final repair | `68941e8`, `b9a1999`, `2e6297e`, `ded6721`, `13f32cc`, `362b2ca`, `27710aa`, `192177d` | Clean before each stage |
 | FQL | `e8cd16e` detached, equal to `origin/master` | Clean |
 | DQC | `341c529` on `graph-critic` | Clean |
 
@@ -129,9 +145,14 @@ held the original structure. QC was corrected to keep the pytree and apply
 zero critic gradients; the retry and remaining training runs completed.
 Absolute heldout decoding also needed two corrections: the v2.0m converter
 exports `unnormalize_actions` rather than `_decode_absolute`, and the
-metadata min/max lists must be converted to arrays. The video path was changed
-to call the QC wrapper's parameterless `render()`. Each correction was
-committed before the next experiment stage.
+metadata min/max lists must be converted to arrays. The initial video call
+used an unsupported render argument and was corrected to the QC wrapper's
+parameterless `render()`. The later noise diagnosis found that the video
+setup also created unused train/eval environments before the render
+environment. The final video implementation restores the actor without
+creating those auxiliary environments and uses a single offscreen renderer.
+The corrected implementation and the regenerated raw first-frame PNGs were
+committed before this report update.
 
 | Check | Result |
 |---|---|
@@ -163,18 +184,18 @@ completed stage. Stages used `/usr/bin/time -v`, and
 | Delta, 2 frames heldout prediction | 23.25 s | 2,366,864 | 0 |
 | Absolute, 1 frame heldout prediction (successful retry) | 21.21 s | 2,109,964 | 0 |
 | Absolute, 2 frames heldout prediction | 21.25 s | 2,124,492 | 0 |
-| Each video, 8 processes | 20.15–21.16 s | 2,040,000–2,123,364 | 0 |
-| Video decode audit, bundled ffmpeg | 1.04 s | 30,868 | 0 |
+| Each final video, 8 single-renderer processes | 18.14–19.16 s | 1,836,228–1,842,900 | 0 |
+| Final video decode audit, bundled ffmpeg | 1.04 s | 29,900 | 0 |
 | Summary aggregation | 1.04 s | 15,132 | 0 |
 
-Implementation retries were retained under `outputs/robomimic/square_mh/v20n/logs/`: the first delta/1-frame train attempt (27.31 s, 2,153,732 KiB), the two failed absolute/1-frame heldout attempts (20.23 s / 2,115,496 KiB and 20.21 s / 2,109,968 KiB), and the first video call using an unsupported render argument (13.11 s, 2,040,196 KiB). The host-ffprobe check also exited because `ffprobe` was absent; the bundled ffmpeg decode audit then passed.
+Implementation retries were retained under `outputs/robomimic/square_mh/v20n/logs/`: the first delta/1-frame train attempt (27.31 s, 2,153,732 KiB), the two failed absolute/1-frame heldout attempts (20.23 s / 2,115,496 KiB and 20.21 s / 2,109,968 KiB), and the first video call using an unsupported render argument (13.11 s, 2,040,196 KiB). The first complete eight-video set used the same noisy renderer and is superseded; after removing auxiliary environment creation, all eight were regenerated and decoded successfully. The host-ffprobe check exited because `ffprobe` was absent; the bundled ffmpeg decode audit then passed.
 
 ## Artifacts and reproduction
 
 - Run commands: [RUN_v2.0n.md](RUN_v2.0n.md)
 - Training runs/checkpoints: `outputs/robomimic/square_mh/v20n/runs/{delta_1f,delta_2f,absolute_1f,absolute_2f}/`
 - Frame-0 audit and heldout prediction: `outputs/robomimic/square_mh/v20n/analysis/`
-- Videos, JSON results, and decode audit: `outputs/robomimic/square_mh/v20n/videos/` and `logs/video_decode_audit.time.log`
+- Videos, first-frame PNGs, JSON results, and final decode audit: `outputs/robomimic/square_mh/v20n/videos/` and `logs/video_decode_audit_single_env.time.log`
 - Per-stage timing, caps, and abort records: `outputs/robomimic/square_mh/v20n/logs/`
 
 ## push 명령
@@ -197,6 +218,11 @@ Push는 실행하지 않았다. Push 순서는 QC, FQL, DQC, root다.
 - DQC (`graph-critic`): 변경 없음.
 - Root (`quasi_develop`) pending commits:
 
+- 192177d Document v2.0n first-frame video outputs
+- 27710aa Render v2.0n videos without auxiliary environments
+- 362b2ca Close unused v2.0n render environments
+- 13f32cc Save v2.0n raw first render frames
+- 70af890 Report v2.0n Square BC action-history ablation
 - ded6721 Use wrapper render API for v2.0n videos
 - 2e6297e Cast v2.0n absolute ranges to arrays
 - b9a1999 Fix v2.0n absolute heldout action decoding

@@ -408,7 +408,7 @@ def video_mode(args):
                 length += 1
                 success = success or bool(info.get("success", False)) or float(reward) > 0.0
                 done = bool(terminated or truncated)
-            frame = np.asarray(eval_env.render(mode="rgb_array"))
+            frame = np.asarray(eval_env.render())
             if first_frame_stats is None:
                 first_frame_stats = {
                     "dtype": str(frame.dtype), "shape": list(frame.shape),

@@ -347,27 +347,34 @@ def _annotate(frame, *, condition, step, closing, outcome):
 
 def video_mode(args):
     run_dir = args.run_dir.resolve()
-    flags, config, env, eval_env, dataset, metadata, agent, dataset_path = _setup_from_flags(run_dir, args.seed)
+    flags = json.loads((run_dir / "flags.json").read_text())
+    config = ConfigDict(flags["agent"])
+    config["horizon_length"] = int(flags["horizon_length"])
+    absolute = flags.get("robomimic_absolute_actions") is not None
+    history = bool(flags.get("robomimic_two_frame_history", False))
+    action_dim = 10 if absolute else 7
+    observation_dim = 23 * (2 if history else 1)
+    example_observation = np.zeros((observation_dim,), dtype=np.float32)
+    example_action = np.zeros((action_dim,), dtype=np.float32)
+    agent = agents[config["agent_name"]].create(
+        args.seed, jnp.asarray(example_observation), jnp.asarray(example_action), config,
+    )
     agent = restore_agent_with_file(agent, args.checkpoint.resolve())
-    _close_env(eval_env)
-    _close_env(env)
-    eval_env = None
-    env = None
-    gc.collect()
-    from envs.env_utils import EpisodeMonitor
+    metadata = None
+    if absolute:
+        metadata = json.loads(Path(flags["robomimic_action_metadata"]).read_text())
+    dataset_path = Path(_check_dataset_exists(flags["env_name"]))
     from envs.robomimic_utils import RobomimicLowdimWrapper
     from robomimic.utils import env_utils as EnvUtils
     from robomimic.utils import file_utils as FileUtils
     env_meta = FileUtils.get_env_metadata_from_dataset(str(dataset_path))
-    absolute = flags.get("robomimic_absolute_actions") is not None
     right = env_meta["env_kwargs"]["controller_configs"]["body_parts"]["right"]
     right["input_type"] = "absolute" if absolute else "delta"
     right["control_delta"] = not absolute
     base = EnvUtils.create_env_from_metadata(
         env_meta=env_meta, render=False, render_offscreen=True, use_image_obs=False,
     )
-    eval_env = EpisodeMonitor(RobomimicLowdimWrapper(base, max_episode_length=400))
-    history = bool(flags.get("robomimic_two_frame_history", False))
+    eval_env = RobomimicLowdimWrapper(base, max_episode_length=400)
     canonical = bool(flags.get("robomimic_canonicalize_relative_pose", False))
     if absolute:
         eval_env = AbsoluteActionHistoryWrapper(
@@ -377,7 +384,6 @@ def video_mode(args):
         eval_env = ObservationHistoryWrapper(
             eval_env, two_frame_history=history, canonicalize_relative_pose=canonical,
         )
-    action_dim = int(dataset["actions"].shape[-1])
     horizon = int(flags["horizon_length"])
     action_size = action_dim * horizon
     output = args.output.resolve()
@@ -438,7 +444,6 @@ def video_mode(args):
     finally:
         if writer is not None:
             writer.close()
-        _close_env(env)
         _close_env(eval_env)
     result = {
         "schema_version": "robomimic_v20n_bc_video_v1",
@@ -458,7 +463,7 @@ def video_mode(args):
     args.result_json.parent.mkdir(parents=True, exist_ok=True)
     args.result_json.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     print(json.dumps(result, indent=2), flush=True)
-    del agent, dataset
+    del agent
     gc.collect()
     jax.clear_caches()
 

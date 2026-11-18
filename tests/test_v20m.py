@@ -161,6 +161,7 @@ def test_v20m_observation_override_mmap_checks_source_order_and_hashes(tmp_path)
     source = np.zeros((4, 23), dtype=np.float32)
     source[:, 3] = 1.0
     source[:, 19] = 1.0
+    source[:, 0] = np.arange(4, dtype=np.float32)
     following = source.copy()
     following[:, 0] = np.arange(4, dtype=np.float32)
     fixed = canonicalize_relative_pose(source)

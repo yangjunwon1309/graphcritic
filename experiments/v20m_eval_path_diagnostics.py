@@ -238,6 +238,9 @@ def history_mode(args):
     wrapper_return_errors = []
     shifted_eef = {offset: [] for offset in (-2, -1, 0, 1, 2)}
     shifted_object = {offset: [] for offset in (-2, -1, 0, 1, 2)}
+    field_errors = {name: [] for name in ("eef_pos", "eef_quat", "gripper_qpos", "relative_pos", "relative_quat", "object_world_pos", "object_world_quat")}
+    quat_angles = {name: [] for name in ("eef_quat", "relative_quat", "object_world_quat")}
+    quat_sign_flips = {name: 0 for name in quat_angles}
     per_demo = []
     offsets = 0
     mismatch_count = 0
@@ -277,6 +280,23 @@ def history_mode(args):
                     eval_current = np.asarray(eval_env.env.get_observation(), dtype=np.float32)
                     wrapper_return_errors.append(float(np.max(np.abs(eval_current - returned_flat))))
                     stored_rows = train_dataset["observations"]
+                    slices = {
+                        "eef_pos": (slice(0, 3), False), "eef_quat": (slice(3, 7), True),
+                        "gripper_qpos": (slice(7, 9), False), "relative_pos": (slice(9, 12), False),
+                        "relative_quat": (slice(12, 16), True), "object_world_pos": (slice(16, 19), False),
+                        "object_world_quat": (slice(19, 23), True),
+                    }
+                    for field_name, (field_slice, is_quat) in slices.items():
+                        expected_value = stored_current[field_slice].astype(np.float64)
+                        actual_value = eval_current[field_slice].astype(np.float64)
+                        field_errors[field_name].append(float(np.max(np.abs(actual_value - expected_value))))
+                        if is_quat:
+                            expected_q = expected_value / max(np.linalg.norm(expected_value), 1e-12)
+                            actual_q = actual_value / max(np.linalg.norm(actual_value), 1e-12)
+                            dot = float(np.clip(np.dot(expected_q, actual_q), -1.0, 1.0))
+                            quat_angles[field_name].append(float(2 * np.arccos(np.clip(abs(dot), 0.0, 1.0))))
+                            if dot < 0:
+                                quat_sign_flips[field_name] += 1
                     for shift in (-2, -1, 0, 1, 2):
                         shifted_frame = frame + shift
                         if 0 <= shifted_frame < count:
@@ -309,6 +329,8 @@ def history_mode(args):
                                 "stack_only_vs_training_max_abs": stack_only_error,
                                 "eval_current_first_9": eval_current[:9].tolist(),
                                 "stored_current_first_9": stored_current[:9].tolist(),
+                                "eval_current_23": eval_current.tolist(),
+                                "stored_current_23": stored_current.tolist(),
                             }
                     if frame == 0:
                         first_reset_err = error
@@ -338,6 +360,15 @@ def history_mode(args):
             }
             for offset in (-2, -1, 0, 1, 2)
         },
+        "field_observation_error_max_abs_component_p50_p90_max": {
+            name: [float(np.quantile(values, q)) for q in (0.5, 0.9)] + [float(np.max(values))]
+            for name, values in field_errors.items()
+        },
+        "quaternion_geodesic_error_radians_p50_p90_max": {
+            name: [float(np.quantile(values, q)) for q in (0.5, 0.9)] + [float(np.max(values))]
+            for name, values in quat_angles.items()
+        },
+        "quaternion_negative_dot_frames": quat_sign_flips,
         "evaluation_wrapper_and_training_batch_equal": bool(max_abs == 0),
         "per_demo": per_demo,
         "rule": "At every saved state in three demos, set the QC eval simulator state, take its raw 23D observation, stack via AbsoluteActionHistoryWrapper, and compare with QC Dataset.sample history for the matching row",

@@ -315,6 +315,9 @@ def history_mode(args):
     per_demo = []
     offsets = 0
     mismatch_count = 0
+    postterminal_mismatch_count = 0
+    postterminal_max_abs = 0.0
+    active_frame_count = 0
     with h5py.File(dataset_path, "r") as source:
         names = sorted(source["data"].keys(), key=lambda name: int(name.removeprefix("demo_")))
         chosen = [0, 100, 200]
@@ -328,12 +331,18 @@ def history_mode(args):
                 name = names[demo_index]
                 start = cursor_by_name[name]
                 count = len(source[f"data/{name}/actions"])
+                demo_terminal_rows = train_dataset.terminal_locs[
+                    (train_dataset.terminal_locs >= start) & (train_dataset.terminal_locs < start + count)
+                ]
+                active_end_row = int(demo_terminal_rows[0]) if demo_terminal_rows.size else start + count - 1
                 wrapped._previous_observation = None
                 stack_wrapper._previous_observation = None
                 demo_max = 0.0
+                demo_postterminal_max = 0.0
                 first_reset_err = None
                 first_mismatch = None
                 demo_mismatch_count = 0
+                demo_postterminal_mismatch_count = 0
                 for frame in range(count):
                     row = start + frame
                     stored_current = np.asarray(train_dataset["observations"][row], dtype=np.float32)
@@ -383,13 +392,19 @@ def history_mode(args):
                             shifted_object[shift].append(float(np.linalg.norm(eval_current[16:19] - shifted[16:19])))
                     eval_history = wrapped._observation(eval_current)
                     error = float(np.max(np.abs(eval_history - train_history)))
-                    max_abs = max(max_abs, error)
-                    demo_max = max(demo_max, error)
+                    active_row = row <= active_end_row
+                    if active_row:
+                        max_abs = max(max_abs, error)
+                        demo_max = max(demo_max, error)
+                        active_frame_count += 1
+                    else:
+                        postterminal_max_abs = max(postterminal_max_abs, error)
+                        demo_postterminal_max = max(demo_postterminal_max, error)
                     if frame == 0:
                         frame0_errors.append(error)
-                    else:
+                    elif active_row:
                         post_reset_errors.append(error)
-                    if error > 1e-6:
+                    if error > 1e-6 and active_row:
                         mismatch_count += 1
                         demo_mismatch_count += 1
                         if first_mismatch is None:
@@ -410,12 +425,19 @@ def history_mode(args):
                                 "eval_current_23": eval_input_current.tolist(),
                                 "stored_current_23": stored_current.tolist(),
                             }
+                    elif error > 1e-6:
+                        postterminal_mismatch_count += 1
+                        demo_postterminal_mismatch_count += 1
                     if frame == 0:
                         first_reset_err = error
                     offsets += 1
                 per_demo.append({"demo": name, "frames_compared": int(count), "max_abs_difference": demo_max,
+                                 "active_frames_through_terminal": int(active_end_row - start + 1),
+                                 "postterminal_frames": int(start + count - active_end_row - 1),
+                                 "postterminal_max_abs_difference": demo_postterminal_max,
                                  "reset_frame_max_abs_difference": first_reset_err,
                                  "mismatch_frames": demo_mismatch_count,
+                                 "postterminal_mismatch_frames": demo_postterminal_mismatch_count,
                                  "first_mismatch": first_mismatch})
                 print(f"history {name}: frames={count} max_abs={demo_max:.9g}", flush=True)
         finally:
@@ -424,6 +446,9 @@ def history_mode(args):
     result = {
         "sampled_demos": [names[index] for index in chosen],
         "frame_comparisons": offsets,
+        "active_frames_through_terminal": active_frame_count,
+        "postterminal_mismatch_frames": postterminal_mismatch_count,
+        "postterminal_max_abs_difference": postterminal_max_abs,
         "reset_frame_max_abs_difference": float(np.max(frame0_errors)) if frame0_errors else None,
         "post_reset_max_abs_difference": float(np.max(post_reset_errors)) if post_reset_errors else None,
         "eval_wrapper_vs_reset_to_return_max_abs_difference": float(np.max(wrapper_return_errors)) if wrapper_return_errors else None,
@@ -460,7 +485,7 @@ def history_mode(args):
         "evaluation_wrapper_and_training_batch_equal": bool(max_abs <= 1e-6),
         "relative_pose_reconstructed_from_world_fields": True,
         "per_demo": per_demo,
-        "rule": "At every saved state in three demos, set the QC eval simulator state, take its raw 23D observation, stack via AbsoluteActionHistoryWrapper, and compare with QC Dataset.sample history for the matching row",
+        "rule": "For each demo compare reset and all states through its first terminal row; separately count trailing HDF5 rows after termination, which evaluation never observes",
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")

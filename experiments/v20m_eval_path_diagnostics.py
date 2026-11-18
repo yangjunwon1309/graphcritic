@@ -239,8 +239,11 @@ def history_mode(args):
     shifted_eef = {offset: [] for offset in (-2, -1, 0, 1, 2)}
     shifted_object = {offset: [] for offset in (-2, -1, 0, 1, 2)}
     field_errors = {name: [] for name in ("eef_pos", "eef_quat", "gripper_qpos", "relative_pos", "relative_quat", "object_world_pos", "object_world_quat")}
+    field_errors_noninitial = {name: [] for name in field_errors}
     quat_angles = {name: [] for name in ("eef_quat", "relative_quat", "object_world_quat")}
+    quat_angles_noninitial = {name: [] for name in quat_angles}
     quat_sign_flips = {name: 0 for name in quat_angles}
+    quat_sign_flips_noninitial = {name: 0 for name in quat_angles}
     per_demo = []
     offsets = 0
     mismatch_count = 0
@@ -290,6 +293,8 @@ def history_mode(args):
                         expected_value = stored_current[field_slice].astype(np.float64)
                         actual_value = eval_current[field_slice].astype(np.float64)
                         field_errors[field_name].append(float(np.max(np.abs(actual_value - expected_value))))
+                        if frame > 0:
+                            field_errors_noninitial[field_name].append(float(np.max(np.abs(actual_value - expected_value))))
                         if is_quat:
                             expected_q = expected_value / max(np.linalg.norm(expected_value), 1e-12)
                             actual_q = actual_value / max(np.linalg.norm(actual_value), 1e-12)
@@ -297,6 +302,10 @@ def history_mode(args):
                             quat_angles[field_name].append(float(2 * np.arccos(np.clip(abs(dot), 0.0, 1.0))))
                             if dot < 0:
                                 quat_sign_flips[field_name] += 1
+                            if frame > 0:
+                                quat_angles_noninitial[field_name].append(float(2 * np.arccos(np.clip(abs(dot), 0.0, 1.0))))
+                                if dot < 0:
+                                    quat_sign_flips_noninitial[field_name] += 1
                     for shift in (-2, -1, 0, 1, 2):
                         shifted_frame = frame + shift
                         if 0 <= shifted_frame < count:
@@ -364,11 +373,20 @@ def history_mode(args):
             name: [float(np.quantile(values, q)) for q in (0.5, 0.9)] + [float(np.max(values))]
             for name, values in field_errors.items()
         },
+        "field_observation_error_max_abs_component_p50_p90_max_excluding_frame0": {
+            name: [float(np.quantile(values, q)) for q in (0.5, 0.9)] + [float(np.max(values))]
+            for name, values in field_errors_noninitial.items()
+        },
         "quaternion_geodesic_error_radians_p50_p90_max": {
             name: [float(np.quantile(values, q)) for q in (0.5, 0.9)] + [float(np.max(values))]
             for name, values in quat_angles.items()
         },
+        "quaternion_geodesic_error_radians_p50_p90_max_excluding_frame0": {
+            name: [float(np.quantile(values, q)) for q in (0.5, 0.9)] + [float(np.max(values))]
+            for name, values in quat_angles_noninitial.items()
+        },
         "quaternion_negative_dot_frames": quat_sign_flips,
+        "quaternion_negative_dot_frames_excluding_frame0": quat_sign_flips_noninitial,
         "evaluation_wrapper_and_training_batch_equal": bool(max_abs == 0),
         "per_demo": per_demo,
         "rule": "At every saved state in three demos, set the QC eval simulator state, take its raw 23D observation, stack via AbsoluteActionHistoryWrapper, and compare with QC Dataset.sample history for the matching row",

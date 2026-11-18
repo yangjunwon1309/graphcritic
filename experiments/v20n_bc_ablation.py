@@ -254,7 +254,9 @@ def heldout_mode(args):
     if flags.get("robomimic_absolute_actions") is not None:
         for index, prediction in enumerate(predictions):
             decoded = converter.unnormalize_actions(
-                prediction, metadata["action_min"], metadata["action_max"],
+                prediction,
+                np.asarray(metadata["action_min"], dtype=np.float32),
+                np.asarray(metadata["action_max"], dtype=np.float32),
             )
             pred_abs[index, :3] = decoded[:3]
             pred_abs[index, 3:9] = decoded[3:9]

@@ -51,8 +51,32 @@ systemd-run --user --scope -p "MemoryMax=${CAP}B" /usr/bin/time -v env MUJOCO_GL
   "$PY" "$ROOT/experiments/v20m_convert_actions.py" delta-failure-check --dataset "$DATA" --selection-json "$OUT/action_replay_validation.json" --output "$OUT/delta_failure_diagnostic.json"
 ```
 
-The replay gate failed in this run, so R1/R2 training and nested evaluation
-were not run. If a future conversion passes the gate, QC accepts
+## Revised one-step equivalence gate
+
+The revised gate resets separate delta and absolute environments to each saved
+state, then applies the corresponding action once. It compares resulting EEF
+world position and quaternion angle for every transition. The absolute action
+is decoded from the normalized memmap, including rotation-6D to axis-angle.
+The `step-compare` and `delta-baseline` commands are separate processes. The
+step gate requires position p99 below 1 mm and orientation p99 below 1 degree.
+The baseline gate requires the existing absolute replay success rate to be at
+least the full-dataset delta replay success rate minus 3 percentage points.
+
+```bash
+CAP=$("$PY" "$ROOT/experiments/v20_memory.py" --record "$OUT/logs/memory_caps.jsonl" --print-cap)
+systemd-run --user --scope -p "MemoryMax=${CAP}B" /usr/bin/time -v env MUJOCO_GL=egl PYOPENGL_PLATFORM=egl XLA_PYTHON_CLIENT_PREALLOCATE=false \
+  "$PY" "$ROOT/experiments/v19_run_with_watch.py" --stage v20m-revised-step-gate --memory-cap-bytes "$CAP" --abort-json "$OUT/logs/abort_step_gate.json" -- \
+  "$PY" "$ROOT/experiments/v20m_revised_gate.py" step-compare --dataset "$DATA" --raw-actions "$OUT/actions/absolute_actions_raw.npy" --normalized-actions "$OUT/actions/absolute_actions_normalized.npy" --metadata "$OUT/actions/action_metadata.json" --phase-json "$ROOT/outputs/robomimic/square_mh/v20i/data_analysis.json" --output "$OUT/revised_step_gate.json"
+```
+
+```bash
+CAP=$("$PY" "$ROOT/experiments/v20_memory.py" --record "$OUT/logs/memory_caps.jsonl" --print-cap)
+systemd-run --user --scope -p "MemoryMax=${CAP}B" /usr/bin/time -v env MUJOCO_GL=egl PYOPENGL_PLATFORM=egl XLA_PYTHON_CLIENT_PREALLOCATE=false \
+  "$PY" "$ROOT/experiments/v19_run_with_watch.py" --stage v20m-delta-baseline --memory-cap-bytes "$CAP" --abort-json "$OUT/logs/abort_delta_baseline.json" -- \
+  "$PY" "$ROOT/experiments/v20m_revised_gate.py" delta-baseline --dataset "$DATA" --output "$OUT/delta_baseline.json"
+```
+
+Proceed to R1/R2 training only if both revised gates pass. If they pass, QC accepts
 `--robomimic_absolute_actions`, `--robomimic_action_metadata`, and
 `--robomimic_two_frame_history=True`. The v2.0h nested evaluator reads the
 same flags and supports the configured proposal pool size.

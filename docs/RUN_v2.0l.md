@@ -12,9 +12,10 @@ watch; terminate above 80% and write an abort JSON). Set
 `XLA_PYTHON_CLIENT_PREALLOCATE=false`; use `.pixi/envs/bench/bin/python`.
 Training loads row-aligned float32 weights through a read-only memmap.
 Video frames are copied into contiguous `uint8` RGB arrays and joined along
-axis 1. The first composite is saved and diagnosed before the imageio H.264
-writer starts its ffmpeg process; frames are then streamed directly to the
-writer. First-frame PNGs are written alongside each movie.
+axis 1. Render N=1 and N=4 in separate sequential episodes, with only one EGL
+environment live at a time. Write each annotated panel frame to disk as it is
+rendered; after both environments close, stream matching frame pairs to the
+imageio H.264 writer. Save the first composite as a PNG alongside each movie.
 
 ## Common stage launcher
 
@@ -41,7 +42,7 @@ run_stage() {
   cap=$("$PY" "$ROOT/experiments/v20_memory.py" \
     --record "$OUT/logs/memory_caps.jsonl" --print-cap)
   systemd-run --user --scope -p "MemoryMax=${cap}B" \
-    /usr/bin/time -v env MUJOCO_GL=egl JAX_PLATFORMS=cuda \
+    /usr/bin/time -v env MUJOCO_GL=egl PYOPENGL_PLATFORM=egl JAX_PLATFORMS=cuda \
     XLA_PYTHON_CLIENT_PREALLOCATE=false PYTHONPATH="$ROOT:$QC" \
     "$PY" "$ROOT/experiments/v19_run_with_watch.py" \
       --stage "v20l-${stage}" --memory-cap-bytes "$cap" \
@@ -146,9 +147,13 @@ checkpoint with the highest training-curve policy success among 225k, 250k,
 Use seeds 5, 6, 8, and 0. Each output is one 512×256 H.264 video with N=1 and
 N=4 agentview panels at 256×256, 20 fps. Both panels use the same deterministic
 four-proposal batch at each decision; N=1 takes proposal zero and N=4 selects
-from the full prefix. Frames use `imageio.get_writer(..., codec='libx264',
-pixelformat='yuv420p', ffmpeg_params=['-preset','veryfast'])`. Save the first
-composite frame to a sibling `_first_frame.png` file.
+from the full prefix. Render and save one panel episode at a time, close its
+EGL environment, then render the other episode. Read one frame from each
+temporary panel sequence at a time, concatenate with `axis=1`, and stream it
+using `imageio.get_writer(path, fps=20, codec='libx264',
+pixelformat='yuv420p', ffmpeg_params=['-preset','veryfast'])`. This keeps only
+one EGL renderer live and does not buffer a full episode in memory. Save the
+first composite frame to a sibling `_first_frame.png` file.
 
 ```bash
 V20G_RUN=$ROOT/outputs/robomimic/square_mh/v20g/runs/QC_graph/seed0/qc/v20g-square-qc-graph-v1-s0/square-mh-low_dim/sd00020261117_002805

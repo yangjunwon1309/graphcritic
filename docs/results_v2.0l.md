@@ -152,29 +152,98 @@ was highest at 48% (N=4 was 46%).
 
 ## Policy videos
 
-Movies use two 256×256 agentview panels side by side (512×256 total), H.264,
-20 fps. The v2.0g checkpoint is graph V1 250k. The AWR checkpoint is 250k,
-the highest policy success checkpoint among 225k, 250k, 275k, and 300k.
-N=1 and N=32 use the same nested proposal batch. “Success / length” gives
-success and episode length in frames; a failed episode has the 400-frame cap.
+**Superseded:** the original N=1/N=32 movies in this section were noisy.
+Those files are retained under
+`outputs/robomimic/square_mh/v20l/videos/original_n1_n32_noisy/`. Current
+movies compare N=1 and N=4 as requested below.
 
-| Reset seed | v2.0g N=1 | v2.0g N=32 | AWR N=1 | AWR N=32 | Match to v2.0i v2.0g replay |
-|---:|---|---|---|---|---|
-| 5 | success / 214 | failure / 400 | failure / 400 | success / 157 | Both outcomes and lengths match |
-| 6 | success / 233 | failure / 400 | failure / 400 | failure / 400 | Both outcomes and lengths match |
-| 8 | success / 324 | failure / 400 | success / 307 | success / 266 | Both outcomes and lengths match |
-| 0 | success / 145 | failure / 400 | failure / 400 | failure / 400 | N=1 matches; N=32 differs (v2.0i: success / 139) |
+### Diagnosis and correction
 
-The eight files are:
+The standalone EGL render was a valid agentview frame, but its buffer was not
+C-contiguous. With two live offscreen EGL environments in one process, the
+paired first-frame PNG was already noisy before it reached the video writer;
+ffprobe still reported an otherwise ordinary H.264 stream. Delaying writer
+startup alone did not correct the paired render. The verified cause was the
+simultaneous EGL renderers, rather than MP4 codec metadata or a vertical flip.
 
-- `outputs/robomimic/square_mh/v20l/videos/v20g_graph_v1_250000_seed5.mp4`
-- `outputs/robomimic/square_mh/v20l/videos/v20g_graph_v1_250000_seed6.mp4`
-- `outputs/robomimic/square_mh/v20l/videos/v20g_graph_v1_250000_seed8.mp4`
-- `outputs/robomimic/square_mh/v20l/videos/v20g_graph_v1_250000_seed0.mp4`
-- `outputs/robomimic/square_mh/v20l/videos/v20l_graph_adv_250000_seed5.mp4`
-- `outputs/robomimic/square_mh/v20l/videos/v20l_graph_adv_250000_seed6.mp4`
-- `outputs/robomimic/square_mh/v20l/videos/v20l_graph_adv_250000_seed8.mp4`
-- `outputs/robomimic/square_mh/v20l/videos/v20l_graph_adv_250000_seed0.mp4`
+The corrected path force-copies each rendered panel into contiguous `uint8`
+RGB, renders N=1 and N=4 sequentially with only one EGL environment live,
+writes each annotated panel frame to disk immediately, closes the environment,
+then reads and joins one frame pair along axis 1 and streams it to
+`imageio.get_writer(path, fps=20, codec='libx264', pixelformat='yuv420p',
+ffmpeg_params=['-preset','veryfast'])`. Output dimensions are 512×256, both
+multiples of 16. No vertical flip is applied. `MUJOCO_GL=egl` and
+`PYOPENGL_PLATFORM=egl` were set.
+
+| Diagnostic | Result |
+|---|---|
+| Standalone raw EGL render | `uint8`, 256×256×3, C-contiguous: false, min/max 5/254; normalization made a contiguous copy |
+| Paired composite before correction | `uint8`, 256×512×3, C-contiguous: true, min/max 0/255, but image pixels were noisy before encoding |
+| Corrected raw panel renders | Each `uint8`, 256×256×3; C-contiguous: false as returned by EGL; min/max 5/254 for seed 5 |
+| Corrected composite | `uint8`, 256×512×3, C-contiguous: true, min/max 0/255 |
+| Original MP4, ffprobe | H.264, `yuv420p`, 512×256, 20 fps; decoded pixels were corrupt |
+| Corrected MP4, ffprobe | H.264, `yuv420p`, 512×256, 20 fps |
+| Corrected decoded frames | PNGs extracted at frames 0, 10, and 20; all 256×512×3 `uint8`. Frame 0 left-panel lower-area MAE vs raw EGL render: 1.742; vertically flipped MAE: 43.146 |
+
+The original rendered-frame comparison, ffprobe output, and extracted PNGs are
+in `outputs/robomimic/square_mh/v20l/diagnostics/original_seed5/`. The
+corrected comparison and extracted frames are in
+`outputs/robomimic/square_mh/v20l/diagnostics/fixed_sequential_seed5/`.
+The standalone render PNG and raw frame metadata are
+`diagnostics/render_seed5_first.png` and `diagnostics/render_seed5_first.json`.
+
+### Corrected videos: N=1 | N=4
+
+The v2.0g model is graph V1 at 250k; the AWR model is the 250k checkpoint.
+Episodes use the same seed reset and nested four-proposal batch; N=1 is
+candidate 0. Lengths are frames; a failed episode reaches the 400-frame cap.
+Every MP4 and PNG path below is relative to
+`outputs/robomimic/square_mh/v20l/`.
+
+| Checkpoint | Seed | N=1 result / length | N=4 result / length | MP4 | First-frame PNG |
+|---|---:|---|---|---|---|
+| v2.0g graph V1 250k | 5 | success / 341 | success / 176 | `videos/v20g_graph_v1_250000_seed5.mp4` | `videos/v20g_graph_v1_250000_seed5_first_frame.png` |
+| v2.0g graph V1 250k | 6 | success / 238 | success / 168 | `videos/v20g_graph_v1_250000_seed6.mp4` | `videos/v20g_graph_v1_250000_seed6_first_frame.png` |
+| v2.0g graph V1 250k | 8 | success / 324 | failure / 400 | `videos/v20g_graph_v1_250000_seed8.mp4` | `videos/v20g_graph_v1_250000_seed8_first_frame.png` |
+| v2.0g graph V1 250k | 0 | success / 144 | success / 132 | `videos/v20g_graph_v1_250000_seed0.mp4` | `videos/v20g_graph_v1_250000_seed0_first_frame.png` |
+| v2.0l AWR 250k | 5 | failure / 400 | success / 176 | `videos/v20l_graph_adv_250000_seed5.mp4` | `videos/v20l_graph_adv_250000_seed5_first_frame.png` |
+| v2.0l AWR 250k | 6 | failure / 400 | failure / 400 | `videos/v20l_graph_adv_250000_seed6.mp4` | `videos/v20l_graph_adv_250000_seed6_first_frame.png` |
+| v2.0l AWR 250k | 8 | success / 267 | failure / 400 | `videos/v20l_graph_adv_250000_seed8.mp4` | `videos/v20l_graph_adv_250000_seed8_first_frame.png` |
+| v2.0l AWR 250k | 0 | failure / 400 | success / 129 | `videos/v20l_graph_adv_250000_seed0.mp4` | `videos/v20l_graph_adv_250000_seed0_first_frame.png` |
+
+### Correction commits, clean state, and resource use
+
+The implementation and diagnostic commits are root `568fddc`, `6781563`,
+`b8f61ef`, `66c6ce9`, and `ef39bd7`; the root was clean at each final video
+stage. QC was clean on `graph-critic` at `bdb8cc7`, FQL was clean and detached
+at `e8cd16e`, and DQC was clean on `graph-critic` at `341c529`. No submodule
+source or pointer changed. `py_compile` and `git diff --check` passed; pytest
+was not run. All eight final video stages and the final frame audit exited 0
+without an RSS abort.
+
+Each stage used a separately recalculated `MemoryMax=min(40% × MemAvailable,
+12 GiB)`, a one-second process-tree psutil watcher with an 80% abort threshold,
+`/usr/bin/time -v`, and `XLA_PYTHON_CLIENT_PREALLOCATE=false`.
+
+| Stage | MemoryMax | Wall time | Maximum RSS | Exit |
+|---|---:|---:|---:|---:|
+| Standalone EGL diagnostic | 4,628,193,280 B | 14.12 s | 1,891,284 KiB | 0 |
+| Original noisy MP4 audit (successful retry) | 4,581,079,449 B | 1.04 s | 40,088 KiB | 0 |
+| Writer-startup-only attempt, still noisy | 4,604,102,246 B | 33.24 s | 2,353,948 KiB | 0 |
+| Sequential v2.0g seed 5 | 4,615,228,620 B | 42.30 s | 2,620,096 KiB | 0 |
+| Sequential v2.0g seed 6 | 4,599,998,054 B | 39.29 s | 2,621,876 KiB | 0 |
+| Sequential v2.0g seed 8 | 4,585,444,147 B | 50.37 s | 2,618,196 KiB | 0 |
+| Sequential v2.0g seed 0 | 4,572,798,976 B | 31.26 s | 2,615,540 KiB | 0 |
+| Sequential AWR seed 5 | 4,595,929,907 B | 48.36 s | 2,619,268 KiB | 0 |
+| Sequential AWR seed 6 | 4,599,309,926 B | 55.42 s | 2,618,752 KiB | 0 |
+| Sequential AWR seed 8 | 4,601,040,076 B | 53.38 s | 2,613,864 KiB | 0 |
+| Sequential AWR seed 0 | 4,602,522,828 B | 43.30 s | 2,622,620 KiB | 0 |
+| Corrected MP4 audit, seed 5 | 4,620,650,086 B | 1.04 s | 40,244 KiB | 0 |
+
+The writer-startup-only attempt took 33.24 s and peaked at 2,620,096 KiB but
+still produced noisy panels; it was superseded by sequential EGL rendering.
+The original noisy movies, this intermediate attempt, full logs, per-video
+JSON, and PNGs remain under the v2.0l output tree.
 
 ## Artifacts and reproduction
 
@@ -182,15 +251,24 @@ The eight files are:
 - AWR run and curves: `outputs/robomimic/square_mh/v20l/runs/AWR/seed0/`
 - Nested sweeps: `outputs/robomimic/square_mh/v20l/eval/awr_step_{250000,300000}.json`
 - Videos and per-video result JSON: `outputs/robomimic/square_mh/v20l/videos/`
+- Corrected first-frame PNGs: `outputs/robomimic/square_mh/v20l/videos/*_first_frame.png`
 - Caps and stage logs: `outputs/robomimic/square_mh/v20l/logs/`
 - Commands: [RUN_v2.0l.md](RUN_v2.0l.md)
 
 ## push 명령
-
-- QC (`graph-critic`) pending commits: `bdb8cc7 Add graph contrast pair critic training`; `2344dc3 Add graph-advantage BC weights for v2.0g`; `66eb7f7 Add v2.0 robomimic BC evaluation and target checks`.
-- FQL (`master`): 변경 없음; detached at `e8cd16eb490332924dfa2492097219f181765933`, equal to `origin/master`.
+- QC (`graph-critic`) pending commits:
+  - `bdb8cc7 Add graph contrast pair critic training`
+  - `2344dc3 Add graph-advantage BC weights for v2.0g`
+  - `66eb7f7 Add v2.0 robomimic BC evaluation and target checks`
+- FQL (`master`): 변경 없음.
 - DQC (`graph-critic`): 변경 없음.
-- Root (`quasi_develop`) pending commits before this report commit:
+- Root (`quasi_develop`) pending commits:
+  - `ef39bd7 Render v2.0l video panels sequentially`
+  - `66c6ce9 Capture v2.0l EGL frames before encoder startup`
+  - `b8f61ef Fix v2.0l video audit image comparison`
+  - `6781563 Add v2.0l MP4 frame audit`
+  - `568fddc Fix v2.0l video frame encoding`
+  - `8e9f468 Record v2.0l Square AWR and video results`
   - `f48d969 Pass v2.0l H.264 preset to ffmpeg`
   - `2401337 Fix v2.0l video evaluator invocation`
   - `9e83286 Implement v2.0l Square AWR and policy videos`
@@ -258,7 +336,6 @@ The eight files are:
   - `4cbd490 Add v1.9f checkpoint diagnostics`
   - `96db121 Record v1.9e robot-conditioned graph results`
   - `18c21ef Implement v1.9e robot-conditioned layout potentials`
-  - This v2.0l report commit is current `HEAD`; its hash/title appears in the root command output below.
 
 ```bash
 cd /home/url/graphcritic/third_party/qc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic
@@ -266,3 +343,5 @@ cd /home/url/graphcritic/third_party/fql && git status -sb && git log --oneline 
 cd /home/url/graphcritic/third_party/dqc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic
 cd /home/url/graphcritic && git status -sb && git log --oneline origin/quasi_develop..HEAD && git push origin quasi_develop
 ```
+
+The report/runbook commit for this correction is the current root `HEAD`; its hash and subject appear in the root command output.

@@ -188,3 +188,31 @@ for RUN in R1 R2; do
   done
 done
 ```
+
+## Evaluation-path diagnostics after the revised gate
+
+If training is stopped because the BC-candidate curve is unexpectedly low,
+run these one-process diagnostics in order. Each command uses the same capped
+`run_stage` helper defined at the top of this runbook. The data replay selects
+50 demonstrations with NumPy seed 0 and runs the five normalized actions in
+each chunk through QC's `AbsoluteActionHistoryWrapper`.
+
+```bash
+set -euo pipefail
+DIAG=$ROOT/experiments/v20m_eval_path_diagnostics.py
+run_stage eval_wrapper_replay eval_wrapper_replay "$PY" "$DIAG" replay \
+  --demos 50 --output "$OUT/eval_diagnostics/data_replay_50.json"
+run_stage controller_config controller_config "$PY" "$DIAG" controller \
+  --output "$OUT/eval_diagnostics/controller_config.json"
+run_stage restore_path restore_path "$PY" "$DIAG" decode --count 1000 \
+  --output "$OUT/eval_diagnostics/decode_compare_1000.json"
+run_stage history_path history_path "$PY" "$DIAG" history \
+  --output "$OUT/eval_diagnostics/history_compare.json"
+run_stage latest_policy_output latest_policy_output "$PY" "$DIAG" policy \
+  --checkpoint "$OUT/runs/R1/seed0/qc/v20m-square-r1-td-s0/square-mh-low_dim/sd00020261118_185656/params_175000.pkl" \
+  --seeds 10 --output "$OUT/eval_diagnostics/policy_reset_10.json"
+```
+
+The replay output records each selected demonstration's success and executed
+length. The config, decoder, history, and checkpoint-output JSON files retain
+the corresponding per-component comparisons and summary values.

@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Diagnose the v2.0m training/evaluation action and history path."""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import hashlib
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+QC = ROOT / "third_party/qc"
+for path in (QC, ROOT):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+import h5py
+import jax
+import jax.numpy as jnp
+import numpy as np
+from ml_collections import ConfigDict
+
+import v20m_convert_actions as converter
+from envs.env_utils import make_env_and_datasets
+from envs.robomimic_utils import _check_dataset_exists
+from envs.v20m_utils import AbsoluteActionHistoryWrapper, load_action_override
+from utils.datasets import Dataset
+
+
+ENV_NAME = "square-mh-low_dim"
+OUT = ROOT / "outputs/robomimic/square_mh/v20m"
+RUN_DIR = OUT / "runs/R1/seed0/qc/v20m-square-r1-td-s0/square-mh-low_dim/sd00020261118_185656"
+CHECKPOINT = RUN_DIR / "params_175000.pkl"
+
+
+def _dataset_id(dataset_path: Path) -> str:
+    digest = hashlib.sha256()
+    with dataset_path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return f"robomimic:{ENV_NAME}:{digest.hexdigest()}"
+
+
+def _setup(*, add_history=True):
+    metadata_path = OUT / "actions/action_metadata.json"
+    action_path = OUT / "actions/absolute_actions_normalized.npy"
+    env, eval_env, train_dataset, _ = make_env_and_datasets(ENV_NAME, robomimic_input_type="absolute")
+    dataset_path = Path(_check_dataset_exists(ENV_NAME))
+    actions, metadata = load_action_override(
+        action_path, metadata_path, train_dataset["observations"], _dataset_id(dataset_path)
+    )
+    fields = dict(train_dataset)
+    fields["actions"] = actions
+    train_dataset = Dataset.create(**fields)
+    train_dataset.two_frame_history = bool(add_history)
+    eval_wrapped = AbsoluteActionHistoryWrapper(eval_env, metadata, two_frame_history=bool(add_history))
+    return env, eval_env, eval_wrapped, train_dataset, metadata, dataset_path
+
+
+def _close(env):
+    if env is None:
+        return
+    close = getattr(env, "close", None)
+    if callable(close):
+        close()
+        return
+    nested = getattr(env, "env", None)
+    close = getattr(nested, "close", None)
+    if callable(close):
+        close()
+
+
+def _controller_summary(env):
+    base = env
+    while hasattr(base, "env"):
+        base = base.env
+    controller = base.robots[0].composite_controller.get_controller("right")
+    result = {}
+    for key in ("input_type", "input_ref_frame", "control_delta"):
+        value = getattr(controller, key, None)
+        if isinstance(value, np.generic):
+            value = value.item()
+        result[key] = value
+    return result
+
+
+def controller_mode(args):
+    env, eval_env, _, dataset, _, _ = _setup(add_history=False)
+    try:
+        qc_settings = _controller_summary(eval_env)
+    finally:
+        _close(env)
+        _close(eval_env)
+    gate_env = converter._envs(Path(_check_dataset_exists(ENV_NAME)), absolute=True)
+    try:
+        gate_settings = _controller_summary(gate_env)
+    finally:
+        converter._close_env(gate_env)
+    result = {
+        "qc_eval_wrapper_controller": qc_settings,
+        "conversion_gate_controller": gate_settings,
+        "equal": qc_settings == gate_settings,
+        "training_observation_shape": list(dataset["observations"].shape),
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    print(json.dumps(result, indent=2), flush=True)
+
+
+def replay_mode(args):
+    env, eval_env, wrapped, train_dataset, metadata, dataset_path = _setup(add_history=True)
+    rng = np.random.default_rng(0)
+    with h5py.File(dataset_path, "r") as source:
+        names = sorted(source["data"].keys(), key=lambda name: int(name.removeprefix("demo_")))
+        chosen = sorted(rng.choice(len(names), size=args.demos, replace=False).tolist())
+        rows = []
+        cursor = 0
+        row_offsets = {}
+        for name in names:
+            count = len(source[f"data/{name}/actions"])
+            row_offsets[name] = cursor
+            cursor += count
+        try:
+            for picked_index, demo_index in enumerate(chosen):
+                demo_name = names[demo_index]
+                group = source[f"data/{demo_name}"]
+                states = group["states"]
+                count = len(group["actions"])
+                offset = row_offsets[demo_name]
+                base_env = eval_env.env.env
+                base_env.reset_to(converter._state_payload(group, np.asarray(states[0])))
+                lowdim = eval_env.env
+                lowdim.t = 0
+                lowdim.episode_return = 0
+                lowdim.episode_length = 0
+                eval_env._reset_stats()
+                wrapped._previous_observation = None
+                initial = lowdim.get_observation()
+                wrapped._observation(initial)
+                success = False
+                executed = 0
+                action_rows = train_dataset["actions"]
+                for chunk_start in range(0, count, 5):
+                    chunk_stop = min(chunk_start + 5, count)
+                    # Match QC evaluation: enqueue the whole five-action proposal and
+                    # execute every action in that chunk unless the environment ends.
+                    for row in range(chunk_start, chunk_stop):
+                        normalized = np.asarray(action_rows[offset + row], dtype=np.float32)
+                        _, reward, terminated, truncated, info = wrapped.step(normalized)
+                        executed += 1
+                        success = success or bool(info.get("success", False)) or float(reward) > 0
+                        if terminated or truncated:
+                            break
+                    if terminated or truncated:
+                        break
+                rows.append({
+                    "demo": demo_name,
+                    "demo_index": int(demo_index),
+                    "success": bool(success),
+                    "steps_executed": int(executed),
+                    "steps_in_dataset": int(count),
+                })
+                print(f"replay {demo_name} ({picked_index + 1}/{len(chosen)}): success={int(success)} steps={executed}", flush=True)
+        finally:
+            _close(env)
+            _close(eval_env)
+    result = {
+        "schema_version": "v20m_qc_eval_wrapper_data_replay_v1",
+        "dataset_id": metadata["dataset_id"],
+        "selection": "50 demo indices sampled without replacement by numpy default_rng(seed=0), then sorted",
+        "chunk_length": 5,
+        "history": "wrapper [obs_(t-1), obs_t], reset duplicates first observation",
+        "demo_count": len(rows),
+        "success_count": sum(row["success"] for row in rows),
+        "success_rate": float(np.mean([row["success"] for row in rows])) if rows else None,
+        "episodes": rows,
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    print(json.dumps({key: value for key, value in result.items() if key != "episodes"}, indent=2), flush=True)
+
+
+def decode_mode(args):
+    _, _, _, _, metadata, _ = _setup(add_history=False)
+    normalized = np.load(OUT / "actions/absolute_actions_normalized.npy", mmap_mode="r", allow_pickle=False)
+    rng = np.random.default_rng(20261118)
+    indices = rng.choice(len(normalized), size=args.count, replace=False)
+    wrapper_context = SimpleNamespace(
+        action_min=np.asarray(metadata["action_min"], dtype=np.float32),
+        action_max=np.asarray(metadata["action_max"], dtype=np.float32),
+    )
+    maxima = np.zeros(7, dtype=np.float64)
+    norm_max = 0.0
+    examples = []
+    for index in indices:
+        action = np.asarray(normalized[index], dtype=np.float32)
+        qc = AbsoluteActionHistoryWrapper._decode_action(wrapper_context, action)
+        gate = converter._decode_absolute(action, metadata)
+        difference = np.abs(qc.astype(np.float64) - gate.astype(np.float64))
+        maxima = np.maximum(maxima, difference)
+        norm_max = max(norm_max, float(np.linalg.norm(difference[:6])))
+        if len(examples) < 5:
+            examples.append({"row": int(index), "qc": qc.tolist(), "gate": gate.tolist(), "absdiff": difference.tolist()})
+    result = {
+        "sample_count": int(args.count),
+        "sample_seed": 20261118,
+        "max_abs_difference_by_restored_dimension_xyz_rotvec_grip": maxima.tolist(),
+        "max_pose_difference_l2": norm_max,
+        "examples": examples,
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    print(json.dumps(result, indent=2), flush=True)
+
+
+def history_mode(args):
+    env, eval_env, wrapped, train_dataset, _, dataset_path = _setup(add_history=True)
+    max_abs = 0.0
+    per_demo = []
+    offsets = 0
+    with h5py.File(dataset_path, "r") as source:
+        names = sorted(source["data"].keys(), key=lambda name: int(name.removeprefix("demo_")))
+        chosen = [0, 100, 200]
+        cursor_by_name = {}
+        cursor = 0
+        for name in names:
+            cursor_by_name[name] = cursor
+            cursor += len(source[f"data/{name}/actions"])
+        try:
+            for demo_index in chosen:
+                name = names[demo_index]
+                start = cursor_by_name[name]
+                count = len(source[f"data/{name}/actions"])
+                wrapped._previous_observation = None
+                demo_max = 0.0
+                first_reset_err = None
+                for frame in range(count):
+                    row = start + frame
+                    current = np.asarray(train_dataset["observations"][row], dtype=np.float32)
+                    eval_history = wrapped._observation(current)
+                    train_history = np.asarray(train_dataset.sample(1, idxs=np.asarray([row]))["observations"][0], dtype=np.float32)
+                    error = float(np.max(np.abs(eval_history - train_history)))
+                    max_abs = max(max_abs, error)
+                    demo_max = max(demo_max, error)
+                    if frame == 0:
+                        first_reset_err = error
+                    offsets += 1
+                per_demo.append({"demo": name, "frames_compared": int(count), "max_abs_difference": demo_max,
+                                 "reset_frame_max_abs_difference": first_reset_err})
+                print(f"history {name}: frames={count} max_abs={demo_max:.9g}", flush=True)
+        finally:
+            _close(env)
+            _close(eval_env)
+    result = {
+        "sampled_demos": [names[index] for index in chosen],
+        "frame_comparisons": offsets,
+        "max_abs_difference": max_abs,
+        "evaluation_wrapper_and_training_batch_equal": bool(max_abs == 0),
+        "per_demo": per_demo,
+        "rule": "QC Dataset._history_at vs AbsoluteActionHistoryWrapper._observation over the same QC observation rows",
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    print(json.dumps(result, indent=2), flush=True)
+
+
+def policy_mode(args):
+    from agents import agents
+    from utils.flax_utils import restore_agent_with_file
+
+    flags = json.loads((RUN_DIR / "flags.json").read_text())
+    config = ConfigDict(flags["agent"])
+    config["horizon_length"] = int(flags["horizon_length"])
+    env, eval_env, wrapped, train_dataset, metadata, _ = _setup(add_history=True)
+    try:
+        example = train_dataset.sample(())
+        agent = agents[config["agent_name"]].create(0, example["observations"], example["actions"], config)
+        agent = restore_agent_with_file(agent, args.checkpoint)
+        action_size = int(example["actions"].shape[-1] * config["horizon_length"])
+        distances = []
+        rows = []
+        for seed in range(args.seeds):
+            observation, _ = wrapped.reset(options={"seed": seed})
+            key = jax.random.PRNGKey(seed)
+            noise = jax.random.normal(key, (action_size,))
+            action_chunk = np.asarray(jax.device_get(agent.compute_flow_actions(
+                jnp.asarray(observation, dtype=jnp.float32), jnp.asarray(noise, dtype=jnp.float32)
+            )), dtype=np.float32).reshape(config["horizon_length"], -1)
+            action_chunk = np.clip(action_chunk, -1.0, 1.0)
+            restored = wrapped._decode_action(action_chunk[0])
+            current = np.asarray(observation[-23:], dtype=np.float64)
+            distance = float(np.linalg.norm(restored[:3].astype(np.float64) - current[:3]))
+            distances.append(distance)
+            rows.append({"seed": seed, "current_eef_xyz": current[:3].tolist(),
+                         "goal_eef_xyz": restored[:3].tolist(), "distance_m": distance,
+                         "first_action_normalized": action_chunk[0].tolist()})
+            print(f"seed={seed} goal_eef_distance_m={distance:.6f}", flush=True)
+        result = {
+            "checkpoint": str(args.checkpoint.resolve()),
+            "checkpoint_step": 175000,
+            "bc_sampling": "single unscored candidate; fixed PRNGKey(seed), as QC bc_only path",
+            "distance_m_p50": float(np.quantile(distances, 0.5)),
+            "distance_m_max": float(np.max(distances)),
+            "episodes": rows,
+        }
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+        print(json.dumps({key: value for key, value in result.items() if key != "episodes"}, indent=2), flush=True)
+    finally:
+        _close(env)
+        _close(eval_env)
+    del agent, env, eval_env, wrapped, train_dataset
+    gc.collect()
+    jax.clear_caches()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="mode", required=True)
+    for name, function in (("replay", replay_mode), ("controller", controller_mode),
+                           ("decode", decode_mode), ("history", history_mode), ("policy", policy_mode)):
+        command = sub.add_parser(name)
+        command.add_argument("--output", type=Path, required=True)
+        if name == "replay":
+            command.add_argument("--demos", type=int, default=50)
+        elif name == "decode":
+            command.add_argument("--count", type=int, default=1000)
+        elif name == "policy":
+            command.add_argument("--checkpoint", type=Path, default=CHECKPOINT)
+            command.add_argument("--seeds", type=int, default=10)
+        command.set_defaults(function=function)
+    args = parser.parse_args()
+    args.output = args.output.resolve()
+    args.function(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -182,9 +182,19 @@ def _episode(ctx, method: str, agent, task: str, dataset_path: Path, seed: int, 
     length = 0
     decision = 0
     first_render = None
+    warmup_render = None
     if frame_dir is not None:
         frame_dir.mkdir(parents=True, exist_ok=True)
     try:
+        if frame_dir is not None:
+            warmup_frame = np.asarray(env.render(mode="rgb_array"))
+            if warmup_frame.shape != (256, 256, 3):
+                raise ValueError(f"expected 256x256 warm-up render, got {warmup_frame.shape}")
+            warmup_render = {
+                "dtype": str(warmup_frame.dtype), "shape": list(warmup_frame.shape),
+                "C_CONTIGUOUS": bool(warmup_frame.flags["C_CONTIGUOUS"]),
+                "min": int(warmup_frame.min()), "max": int(warmup_frame.max()),
+            }
         max_len = 300 if task == "can" else 400
         for t in range(max_len):
             if not queue and not done:
@@ -219,7 +229,7 @@ def _episode(ctx, method: str, agent, task: str, dataset_path: Path, seed: int, 
     finally:
         _close_env(env)
     return {"success": success, "length": length, "frame_count": length,
-            "first_render": first_render}
+            "first_render": first_render, "warmup_render": warmup_render}
 
 
 def _render_n4(ctx, method: str, agent, task: str, dataset_path: Path, seed: int,

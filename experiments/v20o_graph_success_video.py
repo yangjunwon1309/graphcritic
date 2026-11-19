@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render one successful nested N=1/N=4 video for a v2.0o graph checkpoint."""
+"""Render one successful N=4 video for a v2.0o graph checkpoint."""
 
 from __future__ import annotations
 
@@ -222,49 +222,47 @@ def _episode(ctx, method: str, agent, task: str, dataset_path: Path, seed: int, 
             "first_render": first_render}
 
 
-def _render_pair(ctx, method: str, agent, task: str, dataset_path: Path, seed: int,
-                 output_dir: Path, label: str):
+def _render_n4(ctx, method: str, agent, task: str, dataset_path: Path, seed: int,
+               output_dir: Path, label: str):
     np, imageio = ctx["np"], ctx["imageio"]
     scratch = output_dir / f".{label}_seed{seed}.frames"
     shutil.rmtree(scratch, ignore_errors=True)
     try:
-        # Panels are rendered sequentially to avoid keeping two GL contexts or
-        # a video-sized frame list alive. Each rendered panel is streamed to disk.
-        n1 = _episode(ctx, method, agent, task, dataset_path, seed, 1,
-                      frame_dir=scratch / "n1", label=label)
+        # Render only N=4. Frames are spooled one by one to disk before video
+        # encoding, so the full episode is never retained in memory.
         n4 = _episode(ctx, method, agent, task, dataset_path, seed, 4,
                       frame_dir=scratch / "n4", label=label)
         if not n4["success"]:
-            raise RuntimeError(f"selected N=4 seed lost success on rerender: N1={n1}, N4={n4}")
-        frame_count = max(n1["frame_count"], n4["frame_count"])
+            raise RuntimeError(f"selected N=4 seed lost success on rerender: {n4}")
+        frame_count = n4["frame_count"]
         video = output_dir / f"{label}_300000_seed{seed}.mp4"
         first_png = output_dir / f"{label}_300000_seed{seed}_first_frame.png"
         writer = None
         try:
             for t in range(frame_count):
-                left = imageio.imread(scratch / "n1" / f"{min(t, n1['frame_count']-1):04d}.png")
-                right = imageio.imread(scratch / "n4" / f"{min(t, n4['frame_count']-1):04d}.png")
-                composite = np.ascontiguousarray(np.concatenate((left, right), axis=1), dtype=np.uint8)
-                if composite.shape != (256, 512, 3):
-                    raise ValueError(f"expected 512x256 side-by-side frame, got {composite.shape}")
+                frame = np.ascontiguousarray(
+                    imageio.imread(scratch / "n4" / f"{t:04d}.png"), dtype=np.uint8
+                )
+                if frame.shape != (256, 256, 3):
+                    raise ValueError(f"expected 256x256 RGB frame, got {frame.shape}")
                 if t == 0:
-                    imageio.imwrite(first_png, composite)
+                    imageio.imwrite(first_png, frame)
                     writer = imageio.get_writer(
                         str(video), fps=20, codec="libx264", pixelformat="yuv420p",
                         ffmpeg_params=["-preset", "veryfast"], macro_block_size=16,
                     )
-                writer.append_data(composite)
+                writer.append_data(frame)
         finally:
             if writer is not None:
                 writer.close()
         return {
             "task": task, "method": method, "checkpoint_step": 300000,
-            "reset_seed": seed, "N1": n1, "N4": n4,
+            "reset_seed": seed, "N4": n4,
             "video_path": str(video.relative_to(ROOT)),
             "first_frame_png": str(first_png.relative_to(ROOT)),
             "codec": "H.264/libx264", "pix_fmt": "yuv420p", "fps": 20,
-            "resolution": "512x256; two 256x256 agentview panels; N=1 | N=4",
-            "vertical_flip": False, "panel_axis": 1,
+            "resolution": "256x256 agentview; N=4 only",
+            "vertical_flip": False,
         }
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -292,33 +290,23 @@ def main() -> int:
     dataset_path = Path(data.path)
 
     selected_seed = None
-    first_n4_success_seed = None
     trial_summary = []
     for seed in range(args.max_seed + 1):
-        n1 = _episode(ctx, args.method, agent, args.task, dataset_path, seed, 1,
-                      frame_dir=None, label=f"{args.method}_{args.task}")
         n4 = _episode(ctx, args.method, agent, args.task, dataset_path, seed, 4,
                       frame_dir=None, label=f"{args.method}_{args.task}")
-        trial_summary.append({"seed": seed, "N1": n1, "N4": n4})
-        print(f"seed={seed} N1={int(n1['success'])}/{n1['length']} N4={int(n4['success'])}/{n4['length']}", flush=True)
-        if n4["success"] and first_n4_success_seed is None:
-            first_n4_success_seed = seed
-        if n1["success"] and n4["success"]:
+        trial_summary.append({"seed": seed, "N4": n4})
+        print(f"seed={seed} N4={int(n4['success'])}/{n4['length']}", flush=True)
+        if n4["success"]:
             selected_seed = seed
             break
-    if selected_seed is None:
-        selected_seed = first_n4_success_seed
     if selected_seed is None:
         raise RuntimeError(f"no N=4 success found for seeds 0..{args.max_seed}")
 
     label = f"{args.method}_{args.task}_graph"
-    result = _render_pair(ctx, args.method, agent, args.task, dataset_path,
-                          selected_seed, args.output_dir.resolve(), label)
+    result = _render_n4(ctx, args.method, agent, args.task, dataset_path,
+                        selected_seed, args.output_dir.resolve(), label)
     result["seed_search"] = trial_summary
-    result["seed_selection"] = (
-        "first seed where both N=1 and N=4 succeed"
-        if result["N1"]["success"] else "first N=4 success; N=1 shown as paired reference"
-    )
+    result["seed_selection"] = "first reset seed with a successful N=4 episode"
     result_path = args.output_dir / f"{label}_300000_seed{selected_seed}.json"
     result_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     print(json.dumps(result, indent=2, sort_keys=True), flush=True)

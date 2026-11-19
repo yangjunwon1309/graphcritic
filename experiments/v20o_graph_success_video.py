@@ -234,8 +234,8 @@ def _render_pair(ctx, method: str, agent, task: str, dataset_path: Path, seed: i
                       frame_dir=scratch / "n1", label=label)
         n4 = _episode(ctx, method, agent, task, dataset_path, seed, 4,
                       frame_dir=scratch / "n4", label=label)
-        if not n1["success"] or not n4["success"]:
-            raise RuntimeError(f"selected seed lost success on rerender: N1={n1}, N4={n4}")
+        if not n4["success"]:
+            raise RuntimeError(f"selected N=4 seed lost success on rerender: N1={n1}, N4={n4}")
         frame_count = max(n1["frame_count"], n4["frame_count"])
         video = output_dir / f"{label}_300000_seed{seed}.mp4"
         first_png = output_dir / f"{label}_300000_seed{seed}_first_frame.png"
@@ -292,6 +292,7 @@ def main() -> int:
     dataset_path = Path(data.path)
 
     selected_seed = None
+    first_n4_success_seed = None
     trial_summary = []
     for seed in range(args.max_seed + 1):
         n1 = _episode(ctx, args.method, agent, args.task, dataset_path, seed, 1,
@@ -300,16 +301,24 @@ def main() -> int:
                       frame_dir=None, label=f"{args.method}_{args.task}")
         trial_summary.append({"seed": seed, "N1": n1, "N4": n4})
         print(f"seed={seed} N1={int(n1['success'])}/{n1['length']} N4={int(n4['success'])}/{n4['length']}", flush=True)
+        if n4["success"] and first_n4_success_seed is None:
+            first_n4_success_seed = seed
         if n1["success"] and n4["success"]:
             selected_seed = seed
             break
     if selected_seed is None:
-        raise RuntimeError(f"no seed <= {args.max_seed} succeeded for both N=1 and N=4")
+        selected_seed = first_n4_success_seed
+    if selected_seed is None:
+        raise RuntimeError(f"no N=4 success found for seeds 0..{args.max_seed}")
 
     label = f"{args.method}_{args.task}_graph"
     result = _render_pair(ctx, args.method, agent, args.task, dataset_path,
                           selected_seed, args.output_dir.resolve(), label)
     result["seed_search"] = trial_summary
+    result["seed_selection"] = (
+        "first seed where both N=1 and N=4 succeed"
+        if result["N1"]["success"] else "first N=4 success; N=1 shown as paired reference"
+    )
     result_path = args.output_dir / f"{label}_300000_seed{selected_seed}.json"
     result_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     print(json.dumps(result, indent=2, sort_keys=True), flush=True)

@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from experiments.v20g_adv_weights import array_content_sha256, compute_advantages
+from experiments.v20g_diagnostics import _discounted_targets
 from experiments.v20o_dqc_targets import GAMMA, HORIZON, discounted_sum_to_gamma_power
 from graphcritic.envs.robomimic import load_robomimic_mh
 from graphcritic.io import load_targets
@@ -116,12 +117,10 @@ def prepare(output: Path) -> dict:
         raise ValueError("P0 requires finite G0 and graph costs for all transition rows")
     if not np.array_equal(g0_target.valid, graph_target.valid):
         raise ValueError("G0 and graph targets have different valid masks")
-    if not np.array_equal(g0_target.loss_mask, graph_target.loss_mask):
-        raise ValueError("G0 and graph targets have different loss masks")
-    if not np.array_equal(g0_target.valid, v20o_valid):
+    if not np.array_equal(graph_target.loss_mask, v20o_loss_mask):
+        raise ValueError("graph target loss mask differs from the v2.0o DQC mask")
+    if not np.array_equal(graph_target.valid, v20o_valid):
         raise ValueError("G0 target valid mask differs from the v2.0o DQC mask")
-    if not np.array_equal(g0_target.loss_mask, v20o_loss_mask):
-        raise ValueError("G0 target loss mask differs from the v2.0o DQC mask")
     if g0_target.h != HORIZON or not np.isclose(g0_target.discount_gamma, GAMMA):
         raise ValueError("G0 QC target does not use the requested h/gamma")
     if g0_target.y.shape != graph_target.y.shape:
@@ -137,13 +136,23 @@ def prepare(output: Path) -> dict:
     shorter = c_graph < c0 - 1e-8
     reduction = c0[shorter] - c_graph[shorter]
 
-    # Preserve the v2.0g G0 QC return/masks and convert them to DQC gamma powers.
+    # Rebuild the G0 return with V1's exact valid/loss mask. The legacy G0
+    # artifact has an all-valid loss mask and is not the v2.0o training mask.
+    g0_matched_target = _discounted_targets(
+        data, c0, np.asarray(graph_target.loss_mask, dtype=np.bool_),
+        g0_target.graph_hash, GAMMA,
+    )
+    if not np.array_equal(g0_matched_target.valid, graph_target.valid):
+        raise ValueError("rebuilt G0 valid mask differs from the V1 graph target")
+    if not np.array_equal(g0_matched_target.loss_mask, graph_target.loss_mask):
+        raise ValueError("rebuilt G0 loss mask differs from the V1 graph target")
+    # Preserve the matched G0 QC return and masks; convert to DQC gamma powers.
     y, target_valid, loss_mask = discounted_sum_to_gamma_power(
-        g0_target.y, GAMMA, g0_target.valid, g0_target.loss_mask
+        g0_matched_target.y, GAMMA, g0_matched_target.valid, g0_matched_target.loss_mask
     )
     if max_abs_advantage != 0.0:
         raise ValueError(f"P0 requires A=0 on every valid row; observed max |A|={max_abs_advantage}")
-    if not np.array_equal(target_valid, g0_target.valid) or not np.array_equal(loss_mask, g0_target.loss_mask):
+    if not np.array_equal(target_valid, g0_matched_target.valid) or not np.array_equal(loss_mask, g0_matched_target.loss_mask):
         raise ValueError("G0 gamma-power conversion changed target masks")
 
     output.mkdir(parents=True, exist_ok=True)
@@ -167,8 +176,9 @@ def prepare(output: Path) -> dict:
         "gamma": GAMMA,
         "graph_hash": g0_target.graph_hash,
         "gamma_power_definition": "converted v2.0g G0 QC discounted unit-success return; invalid rows are zero",
-        "source_qc_g0_target_path": str(g0_qc_path.relative_to(ROOT)),
-        "source_qc_g0_target_content_hash": json.loads(g0_qc_path.with_suffix(".json").read_text())["content_hash"],
+        "source_qc_g0_target_path": "rebuilt from v2.0g G0 C with V1 valid/loss mask",
+        "source_qc_g0_reference_target_content_hash": json.loads(g0_qc_path.with_suffix(".json").read_text())["content_hash"],
+        "source_qc_graph_loss_mask_content_sha256": array_content_sha256(graph_target.loss_mask),
         "source_v20o_graph_target_path": str(v20o_target_path.relative_to(ROOT)),
         "source_v20o_graph_target_sha256": file_sha256(v20o_target_path),
         "observations_content_sha256": array_content_sha256(data.observations),

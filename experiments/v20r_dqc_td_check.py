@@ -384,7 +384,7 @@ def _run_t3(method: str) -> dict:
     tree_diag = tree_eval
     tree_equal = True
     observations, refs = _r0_observations(100)
-    diagnostic_forward = _critic_functions(diag_agent)
+    diagnostic_forward = _critic_functions(eval_agent)
     actual_records = []
     diag_records = []
     max_action_diff = 0.0

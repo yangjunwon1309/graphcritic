@@ -62,8 +62,12 @@ def gate_g0(task: str) -> dict:
     """Check reset_to at the first success reward row and its next state."""
     from robomimic.utils import env_utils as EnvUtils
     from robomimic.utils import file_utils as FileUtils
+    from robomimic.utils import obs_utils as ObsUtils
 
     data, arrays, _, _ = _goal_arrays(task)
+    ObsUtils.initialize_obs_modality_mapping_from_dict({
+        "low_dim": ["robot0_eef_pos", "robot0_eef_quat", "robot0_gripper_qpos", "object"],
+    })
     env_meta = FileUtils.get_env_metadata_from_dataset(str(data.path))
     env = EnvUtils.create_env_from_metadata(
         env_meta=env_meta, render=False, render_offscreen=False

@@ -645,7 +645,10 @@ def posttrain_td_outputs(task: str, run_dir: Path | None = None) -> dict:
             obs = jnp.asarray(batch["observations"], dtype=jnp.float32)
             goals_in = batch["high_value_goals"]
             chunk = jnp.asarray(batch["high_value_action_chunks"], dtype=jnp.float32)
-            action5 = chunk[:, :5 * action_dim]
+            # `ac_action_dim` is already policy_chunk_size * env_action_dim.
+            # The batch's chunk field is flattened to backup_horizon * env_action_dim,
+            # so the action critic consumes its first `ac_action_dim` values.
+            action5 = chunk[:, :action_dim]
             q_chunk_logits = agent.network.select("chunk_critic")(
                 obs, goals=goals_in, actions=chunk
             )

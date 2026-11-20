@@ -430,7 +430,10 @@ def _run_t3(method: str) -> dict:
         while diag_logits_np.ndim > 2 and diag_logits_np.shape[-1] == 1:
             diag_logits_np = diag_logits_np[..., 0]
         diag_choice = int(np.argmax(diag_scores_np))
-        candidate_diffs = np.max(np.abs(np.asarray(candidates) - actual_action[None, :]), axis=1)
+        candidate_diffs = np.max(
+            np.abs(np.asarray(candidates) - actual_action.reshape((1, 1, -1))).reshape(4, -1),
+            axis=1,
+        )
         closest_idx = int(np.argmin(candidate_diffs))
         actual_candidate_error = float(candidate_diffs[closest_idx])
         actual_choice = closest_idx if actual_candidate_error <= 1e-5 else None

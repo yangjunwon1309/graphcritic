@@ -127,10 +127,11 @@ def _run_t1() -> dict:
     return output
 
 
-def _load_dqc_data(task: str):
+def _load_dqc_data(task: str, *, clip_actions: bool = True):
     from utils.robomimic import load_robomimic_fields
     fields, data = load_robomimic_fields(task)
-    fields["actions"] = np.clip(fields["actions"], -1 + 1e-5, 1 - 1e-5).astype(np.float32, copy=False)
+    if clip_actions:
+        fields["actions"] = np.clip(fields["actions"], -1 + 1e-5, 1 - 1e-5).astype(np.float32, copy=False)
     return fields, data
 
 
@@ -496,9 +497,10 @@ def _restore_graph_agent(task: str, step: int):
     config = ml_collections.ConfigDict(flags["agent"])
     config.critic_mode = "graph"
     config.graph_target_level = flags["agent"].get("graph_target_level", "action")
-    fields, data = _load_dqc_data(task)
+    fields, data = _load_dqc_data(task, clip_actions=False)
     attach_graph_targets(fields, flags["graph_targets"], data.dataset_id,
                          horizon=int(config["backup_horizon"]), gamma=float(config["discount"]))
+    fields["actions"] = np.clip(fields["actions"], -1 + 1e-5, 1 - 1e-5).astype(np.float32, copy=False)
     dataset = Dataset.create(**fields)
     view = CSingleDataset(dataset, {"backup_horizon": int(config["backup_horizon"]),
                                    "discount": float(config["discount"]), "critic_mode": "graph"})

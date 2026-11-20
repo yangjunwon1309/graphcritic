@@ -55,7 +55,10 @@ TARGETS = {
     "graph_awr": ROOT / "outputs/robomimic/square_mh/v20o/dqc/graph_targets.npz",
 }
 WEIGHTS = ROOT / "outputs/robomimic/square_mh/v20l/weights/graph_adv.npy"
-GRAPH_COSTS = ROOT / "outputs/robomimic/square_mh/v20g/graphs/v1/d1_full_graph_arrays.npz"
+# The v2.0g critic target was constructed from the held-out-excluded graph
+# (`graph_arrays.npz`). `d1_full_graph_arrays.npz` is a separate all-demo
+# diagnostic graph and is not the C_graph that generated these labels.
+GRAPH_COSTS = ROOT / "outputs/robomimic/square_mh/v20g/graphs/v1/graph_arrays.npz"
 G0_COSTS = ROOT / "outputs/robomimic/square_mh/v20g/graphs/v1/g0_arrays.npz"
 GRAPH_TARGET_SOURCE = ROOT / "outputs/robomimic/square_mh/v20g/graphs/v1/targets.npz"
 G0_TARGET_SOURCE = ROOT / "outputs/robomimic/square_mh/v20g/graphs/v1/g0_targets.npz"

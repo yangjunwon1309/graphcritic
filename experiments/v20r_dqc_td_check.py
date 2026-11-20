@@ -462,7 +462,7 @@ def _run_t3(method: str) -> dict:
                                "reconstructed_pool_selected_logits": eval_logits_np[eval_choice].tolist(),
                                "selected_sigmoid_after_logit_mean": float(1.0 / (1.0 + np.exp(-np.mean(actual_output_logits[:, 0]))))})
         diag_records.append({"state": refs[i], "selected_candidate": diag_choice,
-                             "selected_logits": diag_logits_np[:, diag_choice].tolist(),
+                             "selected_logits": diag_logits_np[diag_choice].tolist(),
                              "selected_raw_mean_logit": float(diag_scores_np[diag_choice]),
                              "selected_mean_sigmoid_heads": float(diag_q_np[diag_choice])})
     output = {

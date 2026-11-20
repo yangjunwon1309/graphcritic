@@ -76,10 +76,12 @@ def gate_g0(task: str) -> dict:
     try:
         with h5py.File(data.path, "r") as source:
             for demo_id in range(min(20, len(data.demo_names))):
-                j = int(arrays["first_reward_rows"][demo_id])
-                if j < 0:
+                reward_row_global = int(arrays["first_reward_rows"][demo_id])
+                if reward_row_global < 0:
                     rows.append({"demo": data.demo_names[demo_id], "status": "no_success_reward"})
                     continue
+                demo_lo = int(data.demo_offsets[demo_id])
+                j = reward_row_global - demo_lo
                 group = source[f"data/{data.demo_names[demo_id]}"]
                 states = group["states"]
                 model = group.attrs.get("model_file")
@@ -112,8 +114,9 @@ def gate_g0(task: str) -> dict:
                 at_goal_state = check_state(j + 1)
                 rows.append({
                     "demo": data.demo_names[demo_id],
-                    "first_reward_row": j,
-                    "expected_goal_state_row": j + 1,
+                    "first_reward_row_global": reward_row_global,
+                    "first_reward_frame_in_demo": j,
+                    "expected_goal_state_frame_in_demo": j + 1,
                     "success_at_j": at_reward_row,
                     "success_at_j_plus_1": at_goal_state,
                     "passed": (not at_reward_row) and at_goal_state,

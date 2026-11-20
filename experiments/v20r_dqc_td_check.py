@@ -182,6 +182,11 @@ def _batch_network_outputs(agent, data, rows: np.ndarray, batch_size: int = 512)
     from utils.flax_utils import restore_agent  # noqa: F401 (ensures same DQC environment path)
 
     rows = np.asarray(rows, dtype=np.int64)
+    if not len(rows):
+        return {key: np.empty((0,), dtype=np.float32) for key in (
+            "chunk_q", "value_q", "value_next_q", "action_q", "chunk_target",
+            "action_target", "value_target", "td_reward", "td_mask", "success_k", "terminal_seen"
+        )}
     action_idxs, _, _, next_obs = _safe_windows(data, rows, 25)
     observations = np.asarray(data.observations, dtype=np.float32)[rows]
     actions = np.asarray(data.actions, dtype=np.float32)

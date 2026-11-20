@@ -378,9 +378,14 @@ def gate_g3(task: str, memory_cap_bytes: int, abort_json: Path) -> dict:
     data, arrays, own_cost, goal_rows = _goal_arrays(task)
     graph_dir = _output(task) / "graphs" / "v1"
     graph_dir.mkdir(parents=True, exist_ok=True)
+    movement_path = (
+        ROOT / "outputs/robomimic/can_mh/v20f/s1_movement.json"
+        if task == "can" else ROOT / "outputs/robomimic/square_mh/v20g/s1_movement.json"
+    )
     with RSSWatch("v20s-g3-graph", memory_cap_bytes, abort_json, interval_s=1.0) as watch:
         stage_result = stage_graph(
-            task, "V1", watch, out_dir=graph_dir, goal_state_rows=goal_rows
+            task, "V1", watch, out_dir=graph_dir, goal_state_rows=goal_rows,
+            movement_path=movement_path,
         )
         data = _load_validated_data(task)
         result = _build_targets_and_weights(task, data, arrays, own_cost, goal_rows, graph_dir)

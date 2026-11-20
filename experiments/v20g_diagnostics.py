@@ -1076,9 +1076,12 @@ def _save_target_values(values: np.ndarray, path: Path, *, dataset_id: str,
 
 def stage_graph(task: str, variant: str, watch: RSSWatch, *,
                 out_dir: Path | None = None,
-                goal_state_rows: np.ndarray | None = None) -> dict:
+                goal_state_rows: np.ndarray | None = None,
+                movement_path: Path | None = None) -> dict:
     data = _load_validated_data(task)
-    s1 = json.loads((_output(task) / "s1_movement.json").read_text(encoding="utf-8"))
+    s1_path = (Path(movement_path) if movement_path is not None
+               else _output(task) / "s1_movement.json")
+    s1 = json.loads(s1_path.read_text(encoding="utf-8"))
     dtheta_predict = None
     dtheta_metadata = None
     dtheta_summary = None

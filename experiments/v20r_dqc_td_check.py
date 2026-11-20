@@ -410,21 +410,25 @@ def _run_t3(method: str) -> dict:
             noise = jax.random.normal(noise_key, (1, action_dim))
             return eval_agent.compute_flow_actions(obs, noise)
 
-        candidates = jax.vmap(one_candidate)(candidate_keys)[:, 0, :]
+        candidates = jax.vmap(one_candidate)(candidate_keys)
         actual_action = np.asarray(jax.device_get(eval_agent.sample_actions(
             obs, goals=None, seed=key, best_of_n_override=4)), dtype=np.float32).reshape(-1)
-        repeated_obs = jnp.broadcast_to(obs, (4, obs.shape[-1]))
-        eval_logits = eval_agent.network.select("action_critic")(
-            repeated_obs, goals=None, actions=candidates
-        )
+        critic = eval_agent.network.select("action_critic")
+        # Match apply_bfn exactly: vmap score_fn over four candidates, with
+        # each score_fn invocation receiving the original one-row observation.
+        eval_logits = jax.vmap(lambda action: critic(obs, goals=None, actions=action))(candidates)
         eval_logits_np = np.asarray(jax.device_get(eval_logits), dtype=np.float32)
-        if eval_logits_np.ndim == 3 and eval_logits_np.shape[-1] == 1:
+        while eval_logits_np.ndim > 2 and eval_logits_np.shape[-1] == 1:
             eval_logits_np = eval_logits_np[..., 0]
-        eval_scores = np.mean(eval_logits_np, axis=0).reshape(-1)
+        eval_scores = np.mean(eval_logits_np, axis=1).reshape(-1)
         eval_choice = int(np.argmax(eval_scores))
-        diag_q, diag_scores, diag_logits = diagnostic_forward(repeated_obs, candidates)
+        diag_q, diag_scores, diag_logits = jax.vmap(
+            lambda action: diagnostic_forward(obs, action)
+        )(candidates)
         diag_scores_np = np.asarray(jax.device_get(diag_scores), dtype=np.float32).reshape(-1)
         diag_logits_np = np.asarray(jax.device_get(diag_logits), dtype=np.float32)
+        while diag_logits_np.ndim > 2 and diag_logits_np.shape[-1] == 1:
+            diag_logits_np = diag_logits_np[..., 0]
         diag_choice = int(np.argmax(diag_scores_np))
         candidate_diffs = np.max(np.abs(np.asarray(candidates) - actual_action[None, :]), axis=1)
         closest_idx = int(np.argmin(candidate_diffs))
@@ -437,7 +441,7 @@ def _run_t3(method: str) -> dict:
         if diag_logits_np.ndim == 3 and diag_logits_np.shape[-1] == 1:
             diag_logits_np = diag_logits_np[..., 0]
         max_logits_diff = max(max_logits_diff, float(np.max(np.abs(eval_logits_np - diag_logits_np))))
-        eval_q = 1.0 / (1.0 + np.exp(-np.mean(eval_logits_np, axis=0).reshape(-1)))
+        eval_q = 1.0 / (1.0 + np.exp(-np.mean(eval_logits_np, axis=1).reshape(-1)))
         diag_q_np = np.asarray(jax.device_get(diag_q), dtype=np.float32).reshape(-1)
         max_q_aggregate_diff = max(max_q_aggregate_diff, float(np.max(np.abs(eval_q - diag_q_np))))
         actual_output_logits = eval_agent.network.select("action_critic")(
@@ -448,11 +452,11 @@ def _run_t3(method: str) -> dict:
             actual_output_logits = actual_output_logits[..., 0]
         actual_records.append({"state": refs[i], "selected_candidate_inferred_from_output": actual_choice,
                                "closest_generated_candidate_max_abs_error": actual_candidate_error,
-                               "candidate_logits_q1_q2": eval_logits_np.T.tolist(),
+                               "candidate_logits_q1_q2": eval_logits_np.tolist(),
                                "actual_output_logits": actual_output_logits[:, 0].tolist(),
                                "actual_output_raw_mean_logit": float(np.mean(actual_output_logits[:, 0])),
                                "reconstructed_pool_raw_mean_logit_choice": eval_choice,
-                               "reconstructed_pool_selected_logits": eval_logits_np[:, eval_choice].tolist(),
+                               "reconstructed_pool_selected_logits": eval_logits_np[eval_choice].tolist(),
                                "selected_sigmoid_after_logit_mean": float(1.0 / (1.0 + np.exp(-np.mean(actual_output_logits[:, 0]))))})
         diag_records.append({"state": refs[i], "selected_candidate": diag_choice,
                              "selected_logits": diag_logits_np[:, diag_choice].tolist(),

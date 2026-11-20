@@ -457,10 +457,12 @@ def _training_protocol(data, valid, loss_mask, heldout_rows, c_graph):
     with np.load(TARGETS["graph"], allow_pickle=False) as archive:
         graph_y = np.asarray(archive["y"], dtype=np.float32)
         graph_loss_mask = np.asarray(archive["loss_mask"], dtype=bool)
+    with np.load(GRAPH_TARGET_SOURCE, allow_pickle=False) as archive:
+        graph_source = np.asarray(archive["source"], dtype=np.uint8)
     # Excluded better-demo rows carry a neutral sidecar value and are not
     # graph-critic supervision rows; compare the direct label only where its
     # loss mask is active.
-    target_rows = np.flatnonzero(valid & graph_loss_mask)
+    target_rows = np.flatnonzero(valid & graph_loss_mask & (graph_source == 1))
     endpoint_rows = target_rows + HORIZON
     finite_end = endpoint_rows < len(c_graph)
     target_rows = target_rows[finite_end]
@@ -469,6 +471,16 @@ def _training_protocol(data, valid, loss_mask, heldout_rows, c_graph):
     exponents = np.log(np.clip(graph_y[target_rows][positive], 1e-30, 1.0)) / np.log(GAMMA)
     expected = HORIZON + np.asarray(c_graph[endpoint_rows][positive], dtype=np.float64)
     delta = exponents - expected
+    success_rows = np.flatnonzero(valid & graph_loss_mask & (graph_source == 0))
+    success_offsets_by_row = {}
+    for row in success_rows:
+        hits = np.flatnonzero(data.rewards[row:row + HORIZON] > 0.0)
+        if len(hits):
+            success_offsets_by_row[int(row)] = int(hits[0] + 1)
+    success_rows = np.asarray(sorted(success_offsets_by_row), dtype=np.int64)
+    success_exponents = np.log(np.clip(graph_y[success_rows], 1e-30, 1.0)) / np.log(GAMMA)
+    success_expected = np.asarray([success_offsets_by_row[int(row)] for row in success_rows], dtype=np.float64)
+    success_delta = success_exponents - success_expected
     heldout_td = np.isin(td_rows, np.flatnonzero(heldout_rows))
     return {
         "td_action_critic_target_formula": "q_target = r_H + gamma^H * mask_H * V(s_next); q is trained by expectile BCE against this bootstrapped value. For a success in the next H actions, r_H=gamma^k with k=first success offset (1..H), and mask_H=0; a terminal without success has r_H=0, mask_H=0; otherwise r_H=0, mask_H=1, H=5.",
@@ -479,8 +491,11 @@ def _training_protocol(data, valid, loss_mask, heldout_rows, c_graph):
         "td_rows_from_heldout_better_demos_including_actor_bc": int(np.count_nonzero(heldout_td)),
         "graph_g0_critic_loss_mask_rows_excluded_as_heldout": int(np.count_nonzero(valid & ~loss_mask & heldout_rows)),
         "graph_g0_actor_bc_rows_still_used": int(np.count_nonzero(valid & heldout_rows)),
-        "graph_direct_label_exponent_definition": "y=gamma^(h+C_graph(s')); h=5",
+        "graph_direct_label_exponent_definition": "non-success graph source rows: y=gamma^(h+C_graph(s')); immediate-success rows: y=gamma^k, k is first success offset 1..h",
+        "graph_potential_source_loss_rows": int(len(target_rows)),
         "graph_exponent_vs_h_plus_C_endpoint_max_abs_frames": float(np.max(np.abs(delta))) if len(delta) else None,
+        "graph_immediate_success_loss_rows": int(len(success_rows)),
+        "graph_exponent_vs_success_offset_max_abs_frames": float(np.max(np.abs(success_delta))) if len(success_delta) else None,
         "td_vs_graph_horizon_relation": "On a nonterminal TD bootstrap, an exact V(s')=gamma^R gives exponent H+R; graph uses h+C_graph(s') with H=h=5, so the structural offset is 0 frames and remaining difference is V calibration error. A within-window terminal success uses k frames directly; k is recorded above.",
     }
 

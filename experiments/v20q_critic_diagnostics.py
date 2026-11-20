@@ -55,10 +55,10 @@ TARGETS = {
     "graph_awr": ROOT / "outputs/robomimic/square_mh/v20o/dqc/graph_targets.npz",
 }
 WEIGHTS = ROOT / "outputs/robomimic/square_mh/v20l/weights/graph_adv.npy"
-# The v2.0g critic target was constructed from the held-out-excluded graph
-# (`graph_arrays.npz`). `d1_full_graph_arrays.npz` is a separate all-demo
-# diagnostic graph and is not the C_graph that generated these labels.
-GRAPH_COSTS = ROOT / "outputs/robomimic/square_mh/v20g/graphs/v1/graph_arrays.npz"
+# D1 compares predictions with the all-demo C_graph. The training target's
+# exponent check separately uses the held-out-excluded graph that generated it.
+GRAPH_COSTS = ROOT / "outputs/robomimic/square_mh/v20g/graphs/v1/d1_full_graph_arrays.npz"
+GRAPH_TRAIN_COSTS = ROOT / "outputs/robomimic/square_mh/v20g/graphs/v1/graph_arrays.npz"
 G0_COSTS = ROOT / "outputs/robomimic/square_mh/v20g/graphs/v1/g0_arrays.npz"
 GRAPH_TARGET_SOURCE = ROOT / "outputs/robomimic/square_mh/v20g/graphs/v1/targets.npz"
 G0_TARGET_SOURCE = ROOT / "outputs/robomimic/square_mh/v20g/graphs/v1/g0_targets.npz"
@@ -462,6 +462,8 @@ def _training_protocol(data, valid, loss_mask, heldout_rows, c_graph):
         graph_loss_mask = np.asarray(archive["loss_mask"], dtype=bool)
     with np.load(GRAPH_TARGET_SOURCE, allow_pickle=False) as archive:
         graph_source = np.asarray(archive["source"], dtype=np.uint8)
+    with np.load(GRAPH_TRAIN_COSTS, allow_pickle=False) as archive:
+        c_graph_train = np.asarray(archive["cost_steps"], dtype=np.float32)
     # Excluded better-demo rows carry a neutral sidecar value and are not
     # graph-critic supervision rows; compare the direct label only where its
     # loss mask is active.
@@ -472,7 +474,7 @@ def _training_protocol(data, valid, loss_mask, heldout_rows, c_graph):
     endpoint_rows = endpoint_rows[finite_end]
     positive = graph_y[target_rows] > 0.0
     exponents = np.log(np.clip(graph_y[target_rows][positive], 1e-30, 1.0)) / np.log(GAMMA)
-    expected = HORIZON + np.asarray(c_graph[endpoint_rows][positive], dtype=np.float64)
+    expected = HORIZON + np.asarray(c_graph_train[endpoint_rows][positive], dtype=np.float64)
     delta = exponents - expected
     success_rows = np.flatnonzero(valid & graph_loss_mask & (graph_source == 0))
     success_offsets_by_row = {}

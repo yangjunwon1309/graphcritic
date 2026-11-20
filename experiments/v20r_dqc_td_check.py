@@ -401,16 +401,21 @@ def _run_t3(method: str) -> dict:
     exact_choice = 0
     key_root = jax.random.PRNGKey(20_200_000)
     action_dim = int(eval_agent.config["ac_action_dim"])
+
+    @jax.jit
+    def evaluator_candidate_batch(observation, rng):
+        keys = jax.random.split(rng, 4)
+
+        def sample_one(noise_key):
+            noise = jax.random.normal(noise_key, (1, action_dim))
+            return eval_agent.compute_flow_actions(observation, noise)
+
+        return jax.vmap(sample_one)(keys)
+
     for i, obs_np in enumerate(observations):
         obs = jnp.asarray(obs_np[None, :], dtype=jnp.float32)
         key = jax.random.fold_in(key_root, i)
-        candidate_keys = jax.random.split(key, 4)
-
-        def one_candidate(noise_key):
-            noise = jax.random.normal(noise_key, (1, action_dim))
-            return eval_agent.compute_flow_actions(obs, noise)
-
-        candidates = jax.vmap(one_candidate)(candidate_keys)
+        candidates = evaluator_candidate_batch(obs, key)
         actual_action = np.asarray(jax.device_get(eval_agent.sample_actions(
             obs, goals=None, seed=key, best_of_n_override=4)), dtype=np.float32).reshape(-1)
         critic = eval_agent.network.select("action_critic")

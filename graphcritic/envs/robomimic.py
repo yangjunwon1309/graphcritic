@@ -21,6 +21,67 @@ OBS_KEYS = (
 SKILLS = {"better": 0, "okay": 1, "worse": 2}
 
 
+def make_dqc_absorbing_goal_arrays(rewards: np.ndarray, demo_offsets: np.ndarray) -> dict[str, np.ndarray]:
+    """Build DQC's compact, absorbing-success arrays for robomimic transitions.
+
+    Robomimic reward row ``j`` records success after action ``a_j``. The
+    corresponding first goal observation is therefore row ``j + 1``. The
+    returned vectors preserve the input transition-row order and length.
+    """
+    rewards = np.asarray(rewards, dtype=np.float32).reshape(-1)
+    offsets = np.asarray(demo_offsets, dtype=np.int64)
+    if offsets.ndim != 1 or len(offsets) < 2 or offsets[0] != 0 or offsets[-1] != len(rewards):
+        raise ValueError("demo_offsets must span the complete flattened reward vector")
+    if np.any(np.diff(offsets) <= 0):
+        raise ValueError("demonstration offsets must be strictly increasing")
+
+    n = len(rewards)
+    masks = np.ones(n, dtype=np.float32)
+    terminals = np.zeros(n, dtype=np.float32)
+    valids = np.ones(n, dtype=np.float32)
+    goal_state_rows = np.empty(len(offsets) - 1, dtype=np.int64)
+    first_reward_rows = np.full(len(offsets) - 1, -1, dtype=np.int64)
+    for demo_id, (lo_raw, hi_raw) in enumerate(zip(offsets[:-1], offsets[1:])):
+        lo, hi = int(lo_raw), int(hi_raw)
+        terminals[hi - 1] = 1.0
+        valids[hi - 1] = 0.0
+        hits = np.flatnonzero(rewards[lo:hi] > 0.0)
+        if len(hits):
+            first_reward = lo + int(hits[0])
+            first_reward_rows[demo_id] = first_reward
+            # If success is reported on the final action, the goal observation
+            # is the terminal-only observation after the flattened rows.
+            goal = min(first_reward + 1, hi)
+        else:
+            goal = hi
+        goal_state_rows[demo_id] = goal
+        if goal < hi:
+            masks[goal:hi] = 0.0
+
+    return {
+        "masks": masks,
+        "terminals": terminals,
+        "valids": valids,
+        "goal_state_rows": goal_state_rows,
+        "first_reward_rows": first_reward_rows,
+    }
+
+
+def absorbing_goal_costs(rewards: np.ndarray, demo_offsets: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return C0(s_t)=max(0, g_i-t) and each demo's first goal row g_i."""
+    rewards = np.asarray(rewards, dtype=np.float32).reshape(-1)
+    offsets = np.asarray(demo_offsets, dtype=np.int64)
+    arrays = make_dqc_absorbing_goal_arrays(rewards, offsets)
+    goal_rows = arrays["goal_state_rows"]
+    costs = np.empty(len(rewards), dtype=np.float32)
+    for demo_id, (lo_raw, hi_raw) in enumerate(zip(offsets[:-1], offsets[1:])):
+        lo, hi = int(lo_raw), int(hi_raw)
+        goal = int(goal_rows[demo_id])
+        rows = np.arange(lo, hi, dtype=np.int64)
+        costs[lo:hi] = np.maximum(0, goal - rows).astype(np.float32)
+    return costs, goal_rows
+
+
 @dataclass(frozen=True)
 class RobomimicMH:
     task: str

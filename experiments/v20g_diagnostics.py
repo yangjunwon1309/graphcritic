@@ -826,7 +826,20 @@ def _cost_hash(cost: np.ndarray, self_cost: np.ndarray, phi: np.ndarray,
     return digest.hexdigest()
 
 
-def _own_demo_cost(data: RobomimicMH, s1: dict) -> np.ndarray:
+def _own_demo_cost(data: RobomimicMH, s1: dict,
+                   goal_state_rows: np.ndarray | None = None) -> np.ndarray:
+    if goal_state_rows is not None:
+        goals = np.asarray(goal_state_rows, dtype=np.int64)
+        if goals.shape != (len(data.demo_names),):
+            raise ValueError("absorbing goal rows must contain one global row per demo")
+        result = np.full(len(data.observations), np.inf, dtype=np.float64)
+        for demo_id, (lo_raw, hi_raw) in enumerate(zip(data.demo_offsets[:-1], data.demo_offsets[1:])):
+            lo, hi = int(lo_raw), int(hi_raw)
+            if not lo <= int(goals[demo_id]) <= hi:
+                raise ValueError("absorbing goal row lies outside its demonstration")
+            rows = np.arange(lo, hi, dtype=np.int64)
+            result[lo:hi] = np.maximum(0, int(goals[demo_id]) - rows)
+        return result
     result = np.full(len(data.observations), np.inf, dtype=np.float64)
     for record in s1["demos"]:
         demo_id = int(record["demo_id"])
@@ -841,7 +854,8 @@ def _own_demo_cost(data: RobomimicMH, s1: dict) -> np.ndarray:
 def _graph_costs(data: RobomimicMH, s1: dict, own_cost: np.ndarray,
                  included_demos: np.ndarray, source_nodes: list[dict], variant: str,
                  rates: dict[str, float | int], watch: RSSWatch,
-                 dtheta_predict=None, dtheta_metadata: dict | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
+                 dtheta_predict=None, dtheta_metadata: dict | None = None,
+                 goal_state_rows: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
     n = len(data.observations)
     included_demo_mask = np.zeros(len(data.demo_names), dtype=np.bool_)
     included_demo_mask[np.asarray(included_demos, dtype=np.int64)] = True
@@ -902,7 +916,8 @@ def _graph_costs(data: RobomimicMH, s1: dict, own_cost: np.ndarray,
     for demo_id in included_demos:
         lo, hi = map(int, data.demo_offsets[int(demo_id):int(demo_id) + 2])
         for row in range(hi - 1, lo - 1, -1):
-            if data.rewards[row] > 0.0:
+            if (int(goal_state_rows[int(demo_id)]) <= row
+                    if goal_state_rows is not None else data.rewards[row] > 0.0):
                 cost[row] = 0.0
             else:
                 tail = cost[row + 1] + 1.0 if row + 1 < hi and np.isfinite(cost[row + 1]) else np.inf
@@ -920,6 +935,7 @@ def _graph_costs(data: RobomimicMH, s1: dict, own_cost: np.ndarray,
         "lambda_frames": LAMBDA_T,
         "excluded_demos": np.flatnonzero(~included_demo_mask).tolist(),
         "rates": rates,
+        "absorbing_goal_protocol": goal_state_rows is not None,
     }
     graph_hash = _cost_hash(cost, own_cost, phi, included, config)
     return cost, phi, selected_demo, selected_tau, {"config": config, "graph_hash": graph_hash, "included": included}
@@ -983,7 +999,8 @@ def _direct_switch_phi(
 
 
 def _discounted_targets(data: RobomimicMH, cost: np.ndarray, included: np.ndarray,
-                       graph_hash: str, gamma: float) -> TargetSet:
+                       graph_hash: str, gamma: float,
+                       goal_state_rows: np.ndarray | None = None) -> TargetSet:
     h = WINDOW
     n = len(data.observations)
     valid = np.zeros(n, dtype=np.bool_)
@@ -996,20 +1013,37 @@ def _discounted_targets(data: RobomimicMH, cost: np.ndarray, included: np.ndarra
             # QC's sample_sequence validity excludes terminals before the
             # final row of the h-step chunk, but allows a terminal on that
             # final row. Match that contract so target.valid aligns exactly.
-            if end >= hi or np.any(data.terminals[row:end - 1]):
+            # Under the compact v2.0s protocol, repeated success-tail dones
+            # are replaced by one terminal at the final row. The per-demo
+            # range already enforces the complete h-step window, so only the
+            # legacy protocol needs to inspect raw HDF5 terminal markers.
+            if end >= hi or (goal_state_rows is None and np.any(data.terminals[row:end - 1])):
                 continue
             valid[row] = True
-            hits = np.flatnonzero(data.rewards[row:end] > 0.0)
-            if len(hits):
-                elapsed = int(hits[0]) + 1
-                y[row] = (1.0 - gamma ** elapsed) / (1.0 - gamma)
-                source[row] = 0
-            elif np.isfinite(cost[end]):
-                y[row] = (1.0 - gamma ** (h + cost[end])) / (1.0 - gamma)
-                source[row] = 1
+            if goal_state_rows is not None:
+                goal = int(goal_state_rows[demo_id])
+                elapsed = max(0, goal - row)
+                if elapsed <= h:
+                    y[row] = (1.0 - gamma ** elapsed) / (1.0 - gamma)
+                    source[row] = 0
+                elif np.isfinite(cost[end]):
+                    y[row] = (1.0 - gamma ** (h + cost[end])) / (1.0 - gamma)
+                    source[row] = 1
+                else:
+                    y[row] = 1.0 / (1.0 - gamma)
+                    source[row] = 2
             else:
-                y[row] = 1.0 / (1.0 - gamma)
-                source[row] = 2
+                hits = np.flatnonzero(data.rewards[row:end] > 0.0)
+                if len(hits):
+                    elapsed = int(hits[0]) + 1
+                    y[row] = (1.0 - gamma ** elapsed) / (1.0 - gamma)
+                    source[row] = 0
+                elif np.isfinite(cost[end]):
+                    y[row] = (1.0 - gamma ** (h + cost[end])) / (1.0 - gamma)
+                    source[row] = 1
+                else:
+                    y[row] = 1.0 / (1.0 - gamma)
+                    source[row] = 2
     loss_mask = valid & np.asarray(included, dtype=np.bool_)
     excluded_valid = valid & ~loss_mask
     y[excluded_valid] = 0.0
@@ -1040,7 +1074,9 @@ def _save_target_values(values: np.ndarray, path: Path, *, dataset_id: str,
     return metadata
 
 
-def stage_graph(task: str, variant: str, watch: RSSWatch) -> dict:
+def stage_graph(task: str, variant: str, watch: RSSWatch, *,
+                out_dir: Path | None = None,
+                goal_state_rows: np.ndarray | None = None) -> dict:
     data = _load_validated_data(task)
     s1 = json.loads((_output(task) / "s1_movement.json").read_text(encoding="utf-8"))
     dtheta_predict = None
@@ -1071,7 +1107,7 @@ def stage_graph(task: str, variant: str, watch: RSSWatch) -> dict:
             pose = cell_pose if cell_pose is not None else object_world_pose(data.observations[row])
             source_nodes.append({"demo_id": demo_id, "lo": lo, "hi": hi, "frame": int(frame),
                                  "row": row, "cell": object_cell(pose, task)})
-    own_cost = _own_demo_cost(data, s1)
+    own_cost = _own_demo_cost(data, s1, goal_state_rows)
     rates = _v2_rates(data, s1)
     if source_nodes:
         candidate_windows = np.stack([
@@ -1087,13 +1123,15 @@ def stage_graph(task: str, variant: str, watch: RSSWatch) -> dict:
         candidate_std = np.ones(WINDOW * 9, dtype=np.float64)
     cost_all, phi_all, selected_all, tau_all, meta_all = _graph_costs(
         data, s1, own_cost, all_demos, source_nodes, variant, rates, watch,
-        dtheta_predict=dtheta_predict, dtheta_metadata=dtheta_metadata)
+        dtheta_predict=dtheta_predict, dtheta_metadata=dtheta_metadata,
+        goal_state_rows=goal_state_rows)
     training_demos = np.setdiff1d(all_demos, heldout, assume_unique=True)
     cost_train, phi_train, selected_train, tau_train, meta_train = _graph_costs(
         data, s1, own_cost, training_demos, source_nodes, variant, rates, watch,
-        dtheta_predict=dtheta_predict, dtheta_metadata=dtheta_metadata)
+        dtheta_predict=dtheta_predict, dtheta_metadata=dtheta_metadata,
+        goal_state_rows=goal_state_rows)
 
-    out = _v20f_output(task) / "graphs" / variant.lower()
+    out = (Path(out_dir) if out_dir is not None else _v20f_output(task) / "graphs" / variant.lower())
     out.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out / "graph_arrays.npz", cost_steps=cost_train.astype(np.float32),
                         self_cost_steps=own_cost.astype(np.float32), phi_steps=phi_train.astype(np.float32),
@@ -1183,7 +1221,10 @@ def stage_graph(task: str, variant: str, watch: RSSWatch) -> dict:
     target_summaries = {"variant_target": None, "g0_target": None}
     if gamma_info is not None:
         gamma = float(gamma_info["gamma_selected"])
-        target_graph = _discounted_targets(data, cost_train, meta_train["included"], meta_train["graph_hash"], gamma)
+        target_graph = _discounted_targets(
+            data, cost_train, meta_train["included"], meta_train["graph_hash"], gamma,
+            goal_state_rows=goal_state_rows,
+        )
         path = out / "targets.npz"
         target_hash = save_targets(target_graph, path, target_provenance={"kind": "learned", "source": "v2.0g corrected object-pose movement graph", "graph_hash": meta_train["graph_hash"]})
         _save_target_values(target_graph.y, out / "target_values.npy", dataset_id=data.dataset_id,
@@ -1192,7 +1233,10 @@ def stage_graph(task: str, variant: str, watch: RSSWatch) -> dict:
         if loaded.graph_hash != meta_train["graph_hash"] or loaded.h != WINDOW or loaded.kind != "discounted":
             raise ValueError("v2.0g graph targets did not reload with matching provenance")
         g0_hash = hashlib.sha256((meta_all["graph_hash"] + ":G0").encode()).hexdigest()
-        g0_target = _discounted_targets(data, own_cost, np.ones(len(own_cost), dtype=np.bool_), g0_hash, gamma)
+        g0_target = _discounted_targets(
+            data, own_cost, np.ones(len(own_cost), dtype=np.bool_), g0_hash, gamma,
+            goal_state_rows=goal_state_rows,
+        )
         g0_content = save_targets(g0_target, out / "g0_targets.npz", target_provenance={"kind": "learned", "source": "v2.0g G0 self-demo baseline", "graph_hash": g0_hash})
         _save_target_values(g0_target.y, out / "g0_target_values.npy", dataset_id=data.dataset_id,
                             graph_hash=g0_hash, target_content_hash=g0_content)

@@ -188,7 +188,7 @@ def _batch_network_outputs(agent, data, rows: np.ndarray, batch_size: int = 512)
     chunk25 = actions[action_idxs].reshape(len(rows), 25 * actions.shape[-1])
     chunk5 = chunk25[:, :5 * actions.shape[-1]]
     gamma = float(agent.config["discount"])
-    all_out = {key: [] for key in ("chunk_q", "chunk_logits", "value_q", "value_next_q",
+    all_out = {key: [] for key in ("chunk_q", "value_q", "value_next_q",
                                   "action_q", "chunk_target", "action_target", "value_target",
                                   "td_reward", "td_mask", "success_k", "terminal_seen")}
     reward_all = np.asarray(data.rewards, dtype=np.float32)
@@ -229,7 +229,7 @@ def _batch_network_outputs(agent, data, rows: np.ndarray, batch_size: int = 512)
         value_target = jnp.mean(jax.nn.sigmoid(target_action_logits), axis=0).reshape(-1)
         chunk_target = jnp.asarray(reward[start:end]) + (gamma ** 25) * jnp.asarray(mask[start:end]) * value_next_q
         out = {
-            "chunk_q": chunk_q, "chunk_logits": chunk_logits,
+            "chunk_q": chunk_q,
             "value_q": value_q, "value_next_q": value_next_q,
             "action_q": action_q, "chunk_target": chunk_target,
             "action_target": chunk_q, "value_target": value_target,

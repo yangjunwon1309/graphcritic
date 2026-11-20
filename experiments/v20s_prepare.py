@@ -544,20 +544,24 @@ def summarize_qc_tail(task: str) -> dict:
             qc_valid[row] = True
     goal_tail_rows = arrays["masks"] == 0.0
     reward_tail_rows = np.zeros(len(data.observations), dtype=np.bool_)
+    positive_reward_rows_after_first = 0
     for lo_raw, hi_raw in zip(data.demo_offsets[:-1], data.demo_offsets[1:]):
         lo, hi = int(lo_raw), int(hi_raw)
         first = np.flatnonzero(data.rewards[lo:hi] > 0.0)
         if len(first):
-            reward_tail_rows[lo + int(first[0]):hi] = data.rewards[lo + int(first[0]):hi] > 0.0
+            first_global = lo + int(first[0])
+            reward_tail_rows[first_global:hi] = data.rewards[first_global:hi] > 0.0
+            positive_reward_rows_after_first += int(np.count_nonzero(data.rewards[first_global + 1:hi] > 0.0))
     qc_success_tail_rows = data.terminals.astype(bool)
-    return {
+    result = {
         "task": task,
         "qc_loader_masks_are_1_minus_dones": True,
         "qc_loader_terminals_use_hdf5_dones": True,
         "qc_zero_mask_rows": int(np.count_nonzero(data.terminals)),
         "qc_terminal_rows": int(np.count_nonzero(data.terminals)),
         "raw_positive_reward_rows": int(np.count_nonzero(data.rewards > 0.0)),
-        "positive_reward_tail_rows_after_first_reward": int(np.count_nonzero(reward_tail_rows)),
+        "positive_reward_rows_from_first_success_onward": int(np.count_nonzero(reward_tail_rows)),
+        "positive_reward_rows_strictly_after_first_success": positive_reward_rows_after_first,
         "qc_terminal_tail_rows_invalidated_by_h5_chunk_rule": int(
             np.count_nonzero(qc_success_tail_rows & ~qc_valid)
         ),
@@ -566,6 +570,11 @@ def summarize_qc_tail(task: str) -> dict:
         "first_goal_rows": int(len(goal_rows)),
         "code_rule": "QC h-step target validity rejects a terminal before the last action; QC robomimic loader retains repeated dones and rewards.",
     }
+    path = _output(task) / "gates" / "qc_tail_protocol.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    result["output"] = str(path.relative_to(ROOT))
+    return result
 
 
 def _find_run_dir(task: str, label: str) -> Path:

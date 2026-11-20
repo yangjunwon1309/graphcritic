@@ -550,12 +550,22 @@ def _run_t4() -> dict:
             first = np.flatnonzero(r[a:b + 1] > 0)
             terminal_rows = np.flatnonzero(terminals[a:b + 1])
             first_success = int(a + first[0]) if len(first) else None
-            terminal_row = int(a + terminal_rows[0]) if len(terminal_rows) else None
+            first_terminal = int(a + terminal_rows[0]) if len(terminal_rows) else None
+            last_terminal = int(a + terminal_rows[-1]) if len(terminal_rows) else None
             per_demo.append({"demo_id": int(source_demo[a]), "rows": int(b - a + 1),
-                             "first_reward_row": first_success, "terminal_row": terminal_row,
+                             "first_reward_row": first_success,
+                             "first_terminal_row": first_terminal,
+                             "last_terminal_row": last_terminal,
+                             "terminal_marked_rows": int(len(terminal_rows)),
                              "reward_rows": int(np.count_nonzero(r[a:b + 1] > 0)),
                              "reward_after_first_success_rows": int(np.count_nonzero(r[(first_success + 1):(b + 1)] > 0)) if first_success is not None else 0,
-                             "terminal_reward": float(r[terminal_row]) if terminal_row is not None else None,
+                             "terminal_rows_after_first_success": int(np.count_nonzero(terminals[(first_success + 1):(b + 1)])) if first_success is not None else 0,
+                             "reward_at_first_success": float(r[first_success]) if first_success is not None else None,
+                             "mask_at_first_success": float(fields["masks"][first_success]) if first_success is not None else None,
+                             "terminal_at_first_success": bool(terminals[first_success]) if first_success is not None else None,
+                             "reward_at_last_transition": float(r[b]),
+                             "mask_at_last_transition": float(fields["masks"][b]),
+                             "terminal_at_last_transition": bool(terminals[b]),
                              "valid_td_starts": int(np.count_nonzero(valid[a:b + 1]))})
         offsets = np.arange(h, dtype=np.int64)
         idx = np.minimum(np.arange(n)[:, None] + offsets[None, :], final[:, None])
@@ -566,6 +576,13 @@ def _run_t4() -> dict:
         first_k = np.argmax(reward_window > 0, axis=1).astype(np.int32) + 1
         reward_target = np.where(has_reward, GAMMA ** first_k, 0.0)
         masks = (~(has_reward | terminal_seen)).astype(np.float32)
+        h5_starts = np.concatenate([np.arange(a, b + 1 - 5, dtype=np.int64) for a, b in zip(starts, ends)])
+        h5_success_k = []
+        for row in h5_starts:
+            hits = np.flatnonzero(r[row:row + 5] > 0)
+            if len(hits):
+                h5_success_k.append(int(hits[0]) + 1)
+        stored_masks = np.asarray(fields["masks"], dtype=np.float32)
         task_result = {
             "transitions": n, "demos": len(per_demo),
             "reward_positive_rows": int(np.count_nonzero(r > 0)),
@@ -573,6 +590,11 @@ def _run_t4() -> dict:
             "terminal_and_reward_rows": int(np.count_nonzero(terminals & (r > 0))),
             "rows_with_reward_after_first_success_within_same_demo": int(sum(x["reward_after_first_success_rows"] for x in per_demo)),
             "stored_masks_definition": "(rewards <= 0).astype(float32); unused by robomimic CSingleDataset because next_observations exists",
+            "stored_mask_zero_rows": int(np.count_nonzero(stored_masks == 0)),
+            "stored_mask_one_rows": int(np.count_nonzero(stored_masks == 1)),
+            "stored_mask_zero_rows_with_terminal": int(np.count_nonzero((stored_masks == 0) & terminals)),
+            "terminal_segments_used_by_CSingleDataset": int(len(view.terminal_locs)),
+            "valids_field_rows": int(len(fields["valids"])),
             "valid_h25_starts": int(valid.sum()),
             "excluded_starts_due_to_full_h25_before_terminal": int(n - valid.sum()),
             "valid_h25_starts_with_success_in_window": int(np.count_nonzero(valid & has_reward)),
@@ -581,11 +603,14 @@ def _run_t4() -> dict:
             "valid_h25_zero_sampler_masks": int(np.count_nonzero(valid & (masks == 0))),
             "valid_h25_sampler_reward_stats": _stats(reward_target[valid]),
             "valid_h25_sampler_mask_stats": _stats(masks[valid]),
-            "success_k_counts_all_rows": {str(k): int(np.count_nonzero((has_reward) & (first_k == k))) for k in range(1, h + 1)},
+            "success_k_counts_complete_h5_starts": {str(k): int(h5_success_k.count(k)) for k in range(1, 6)},
             "success_k_counts_valid_h25": {str(k): int(np.count_nonzero(valid & has_reward & (first_k == k))) for k in range(1, h + 1)},
             "demo_boundary_examples": per_demo[:5],
             "per_demo_summary": {
-                "demos_with_terminal_at_final_transition": int(sum(x["terminal_row"] == (starts[i + 1] - 1 if i + 1 < len(starts) else n - 1) for i, x in enumerate(per_demo))),
+                "demos_with_last_terminal_at_final_transition": int(sum(x["last_terminal_row"] == (starts[i + 1] - 1 if i + 1 < len(starts) else n - 1) for i, x in enumerate(per_demo))),
+                "terminal_marks_per_demo": _stats([x["terminal_marked_rows"] for x in per_demo]),
+                "reward_rows_per_demo": _stats([x["reward_rows"] for x in per_demo]),
+                "post_success_reward_rows_per_demo": _stats([x["reward_after_first_success_rows"] for x in per_demo]),
                 "mean_transitions_excluded_per_demo": float(np.mean([x["rows"] - x["valid_td_starts"] for x in per_demo])),
                 "all_demos": per_demo,
             },

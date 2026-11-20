@@ -388,6 +388,7 @@ def _run_t3(method: str) -> dict:
     actual_records = []
     diag_records = []
     max_action_diff = 0.0
+    max_selected_action_diff = 0.0
     max_logits_diff = 0.0
     max_q_aggregate_diff = 0.0
     exact_choice = 0
@@ -418,19 +419,34 @@ def _run_t3(method: str) -> dict:
         diag_scores_np = np.asarray(jax.device_get(diag_scores), dtype=np.float32).reshape(-1)
         diag_logits_np = np.asarray(jax.device_get(diag_logits), dtype=np.float32)
         diag_choice = int(np.argmax(diag_scores_np))
-        exact_choice += int(eval_choice == diag_choice)
-        max_action_diff = max(max_action_diff, float(np.max(np.abs(actual_action - np.asarray(candidates[eval_choice])))))
+        candidate_diffs = np.max(np.abs(np.asarray(candidates) - actual_action[None, :]), axis=1)
+        closest_idx = int(np.argmin(candidate_diffs))
+        actual_candidate_error = float(candidate_diffs[closest_idx])
+        actual_choice = closest_idx if actual_candidate_error <= 1e-5 else None
+        exact_choice += int(actual_choice is not None and actual_choice == diag_choice)
+        max_action_diff = max(max_action_diff, actual_candidate_error)
+        max_selected_action_diff = max(max_selected_action_diff,
+                                       float(np.max(np.abs(actual_action - np.asarray(candidates[diag_choice])))))
         if diag_logits_np.ndim == 3 and diag_logits_np.shape[-1] == 1:
             diag_logits_np = diag_logits_np[..., 0]
         max_logits_diff = max(max_logits_diff, float(np.max(np.abs(eval_logits_np - diag_logits_np))))
         eval_q = 1.0 / (1.0 + np.exp(-np.mean(eval_logits_np, axis=0).reshape(-1)))
         diag_q_np = np.asarray(jax.device_get(diag_q), dtype=np.float32).reshape(-1)
         max_q_aggregate_diff = max(max_q_aggregate_diff, float(np.max(np.abs(eval_q - diag_q_np))))
-        actual_records.append({"state": refs[i], "selected_candidate": eval_choice,
+        actual_output_logits = eval_agent.network.select("action_critic")(
+            obs, goals=None, actions=jnp.asarray(actual_action[None, :], dtype=jnp.float32)
+        )
+        actual_output_logits = np.asarray(jax.device_get(actual_output_logits), dtype=np.float32)
+        if actual_output_logits.ndim == 3 and actual_output_logits.shape[-1] == 1:
+            actual_output_logits = actual_output_logits[..., 0]
+        actual_records.append({"state": refs[i], "selected_candidate_inferred_from_output": actual_choice,
+                               "closest_generated_candidate_max_abs_error": actual_candidate_error,
                                "candidate_logits_q1_q2": eval_logits_np.T.tolist(),
-                               "selected_logits": eval_logits_np[:, eval_choice].tolist(),
-                               "selected_raw_mean_logit": float(eval_scores[eval_choice]),
-                               "selected_sigmoid_after_logit_mean": float(eval_q[eval_choice])})
+                               "actual_output_logits": actual_output_logits[:, 0].tolist(),
+                               "actual_output_raw_mean_logit": float(np.mean(actual_output_logits[:, 0])),
+                               "reconstructed_pool_raw_mean_logit_choice": eval_choice,
+                               "reconstructed_pool_selected_logits": eval_logits_np[:, eval_choice].tolist(),
+                               "selected_sigmoid_after_logit_mean": float(1.0 / (1.0 + np.exp(-np.mean(actual_output_logits[:, 0]))))})
         diag_records.append({"state": refs[i], "selected_candidate": diag_choice,
                              "selected_logits": diag_logits_np[:, diag_choice].tolist(),
                              "selected_raw_mean_logit": float(diag_scores_np[diag_choice]),
@@ -452,7 +468,8 @@ def _run_t3(method: str) -> dict:
         },
         "candidate_choice_agreement": exact_choice / 100,
         "matching_states": exact_choice,
-        "max_eval_action_vs_same_candidate_abs_difference": max_action_diff,
+        "max_eval_action_vs_closest_generated_candidate_abs_difference": max_action_diff,
+        "max_eval_action_vs_diagnostic_selected_candidate_abs_difference": max_selected_action_diff,
         "max_eval_vs_v2q_raw_logit_abs_difference": max_logits_diff,
         "evaluator_records": actual_records,
         "diagnostic_records": diag_records,

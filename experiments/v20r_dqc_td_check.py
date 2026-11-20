@@ -214,9 +214,14 @@ def _batch_network_outputs(agent, data, rows: np.ndarray, batch_size: int = 512)
     terminal_seen = np.any(terminal_window, axis=1)
     mask = (~(has_success | terminal_seen)).astype(np.float32)
     reward = np.where(has_success, np.power(gamma, k), 0.0).astype(np.float32)
-    success5 = np.any(reward_all[np.minimum(rows[:, None] + np.arange(5)[None, :], final[rows, None])] > 0, axis=1)
-    success5k = np.argmax(reward_all[np.minimum(rows[:, None] + np.arange(5)[None, :], final[rows, None])] > 0,
-                          axis=1).astype(np.int32) + 1
+    success5 = np.zeros(len(rows), dtype=bool)
+    success5k = np.zeros(len(rows), dtype=np.int32)
+    for i, row in enumerate(rows):
+        end5 = min(int(row) + 5, int(final[row]) + 1)
+        hits5 = np.flatnonzero(reward_all[row:end5] > 0)
+        if len(hits5):
+            success5[i] = True
+            success5k[i] = int(hits5[0]) + 1
     for start in range(0, len(rows), batch_size):
         end = min(start + batch_size, len(rows))
         obs = jnp.asarray(observations[start:end])
@@ -263,7 +268,6 @@ def _run_t2(task: str, step: int) -> dict:
     if c0.shape != (len(data.observations),):
         raise ValueError("C0 rows do not match QC robomimic transition order")
     rng = np.random.default_rng(0)
-    success5_rows = []
     source_demo = np.asarray(data.source_demo, dtype=np.int64)
     final = np.empty(len(data.observations), dtype=np.int64)
     starts = np.r_[0, np.flatnonzero(source_demo[1:] != source_demo[:-1]) + 1]
@@ -271,20 +275,25 @@ def _run_t2(task: str, step: int) -> dict:
     for a, b in zip(starts, ends):
         final[a:b + 1] = b
     reward = np.asarray(data.rewards, dtype=np.float32)
-    rows_all = np.arange(len(reward), dtype=np.int64)
-    success5 = np.any(reward[np.minimum(rows_all[:, None] + np.arange(5)[None, :], final[rows_all, None])] > 0, axis=1)
-    success5_rows = rows_all[success5]
-    c0_candidates = valid_rows[(c0[valid_rows] >= 5) & (c0[valid_rows] < 25)]
+    h5_starts = np.concatenate([np.arange(a, b + 1 - 5, dtype=np.int64) for a, b in zip(starts, ends)])
+    success5_rows = []
+    for row in h5_starts:
+        if np.any(reward[row:row + 5] > 0):
+            success5_rows.append(int(row))
+    success5_rows = np.asarray(success5_rows, dtype=np.int64)
+    all_rows = np.arange(len(reward), dtype=np.int64)
+    c0_candidates = all_rows[np.isfinite(c0) & (c0 >= 5) & (c0 < 25)]
     n_c0 = min(1000, len(c0_candidates))
     rows_c0 = np.sort(rng.choice(c0_candidates, size=n_c0, replace=False)) if n_c0 else np.empty(0, dtype=np.int64)
-    n_random = min(2000, len(valid_rows))
-    rows_random = np.sort(rng.choice(valid_rows, size=n_random, replace=False))
-    groups = {"success_next5_all_rows": success5_rows,
-              "c0_5_to_25_train_valid_seed0": rows_c0,
-              "random_train_valid_seed0": rows_random}
+    n_random = min(2000, len(all_rows))
+    rows_random = np.sort(rng.choice(all_rows, size=n_random, replace=False))
+    groups = {"success_next5_h5_valid_starts_v2q_definition": success5_rows,
+              "c0_5_to_25_all_rows_seed0": rows_c0,
+              "random_all_rows_seed0": rows_random}
     output = {"task": task, "checkpoint_step": step, "run_dir": str(RUN_DIRS[(task, "td")].relative_to(ROOT)),
               "gamma": gamma, "backup_horizon": 25, "policy_chunk_size": 5,
-              "td_valid_rows": int(len(valid_rows)), "all_rows": int(len(reward)),
+              "td_valid_rows": int(len(valid_rows)), "h5_complete_action_starts": int(len(h5_starts)),
+              "all_rows": int(len(reward)), "c0_5_to_25_candidates": int(len(c0_candidates)),
               "groups": {}}
     for name, rows in groups.items():
         values = _batch_network_outputs(agent, data, rows)
@@ -302,6 +311,7 @@ def _run_t2(task: str, step: int) -> dict:
         output["groups"][name] = {
             "rows": int(len(rows)),
             "td_valid_rows": int(np.isin(rows, valid_rows).sum()),
+            "h5_complete_action_rows": int(np.isin(rows, h5_starts).sum()),
             "rows_with_terminal_in_25": int(values["terminal_seen"].sum()),
             "predicted_sigmoid_outputs_mean_over_heads": predictions,
             "training_targets": targets,

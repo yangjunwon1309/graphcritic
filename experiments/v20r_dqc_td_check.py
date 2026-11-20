@@ -91,17 +91,23 @@ def _run_t1() -> dict:
                 rows.append({c: (int(float(record[c])) if c == "step" else float(record[c]))
                              for c in critic_columns})
         qmeans = [c for c in columns if c.startswith("training/") and c.endswith("/q_mean")]
+        value_means = [c for c in columns if c.startswith("training/") and c.endswith("/v_mean")]
         thresholds = {}
-        for col in qmeans:
+        for col in qmeans + value_means:
             vals = [(int(float(r["step"])), float(r[col])) for r in records]
-            thresholds[col.removeprefix("training/").removesuffix("/q_mean")] = {
+            network = ("value" if col.endswith("/v_mean") else
+                       col.removeprefix("training/").removesuffix("/q_mean"))
+            thresholds[network] = {
                 "below_0.01": next((s for s, q in vals if q < 0.01), None),
                 "below_1e-6": next((s for s, q in vals if q < 1e-6), None),
                 "first": vals[0], "last": vals[-1],
             }
+            if col in qmeans:
+                ax.plot([int(float(r["step"])) for r in records],
+                        [max(float(r[col]), 1e-12) for r in records], label=network)
+        for col in value_means:
             ax.plot([int(float(r["step"])) for r in records],
-                    [max(float(r[col]), 1e-12) for r in records],
-                    label=col.removeprefix("training/").removesuffix("/q_mean"))
+                    [max(float(r[col]), 1e-12) for r in records], label="value")
         ax.set_title(f"{task.title()} — {mode}")
         ax.set_yscale("log")
         ax.grid(True, which="both", alpha=0.25)
@@ -232,8 +238,8 @@ def _batch_network_outputs(agent, data, rows: np.ndarray, batch_size: int = 512)
         params = agent.network.params
         chunk_logits = agent.network.select("chunk_critic")(obs, goals=None, actions=a25)
         chunk_q = jnp.mean(jax.nn.sigmoid(chunk_logits), axis=0).reshape(-1)
-        value_q = jnp.mean(jax.nn.sigmoid(agent.network.select("value")(obs, goals=None)), axis=0).reshape(-1)
-        value_next_q = jnp.mean(jax.nn.sigmoid(agent.network.select("value")(nobs, goals=None)), axis=0).reshape(-1)
+        value_q = jax.nn.sigmoid(agent.network.select("value")(obs, goals=None)).reshape(-1)
+        value_next_q = jax.nn.sigmoid(agent.network.select("value")(nobs, goals=None)).reshape(-1)
         action_logits = agent.network.select("action_critic")(obs, goals=None, actions=a5)
         action_q = jnp.mean(jax.nn.sigmoid(action_logits), axis=0).reshape(-1)
         target_action_logits = agent.network.select("target_action_critic")(obs, goals=None, actions=a5)

@@ -696,8 +696,21 @@ def posttrain_td_outputs(task: str, run_dir: Path | None = None) -> dict:
         result_groups[name] = {
             "rows": int(len(combined["k"])),
             "H25_critic_valid_rows": int(eligible.sum()),
+            "k_all_rows": quantiles(combined["k"]),
             "network_sigmoid_outputs_all_rows": {
                 key: quantiles(combined[key]) for key in ("chunk_q", "value_q", "action_q")
+            },
+            "sampler_targets_all_rows": {
+                key: quantiles(combined[key]) for key in (
+                    "chunk_target", "action_target", "value_target", "gamma_C0"
+                )
+            },
+            "sampler_target_source_counts_all_rows": {
+                "success_direct_reward_rows": int(np.count_nonzero(
+                    (combined["k"] <= horizon) & (combined["k"] > 0)
+                )),
+                "bootstrap_rows": int(np.count_nonzero(combined["k"] > horizon)),
+                "goal_start_rows": int(np.count_nonzero(combined["k"] == 0)),
             },
             "actual_training_targets_H25_critic_valid_rows": {
                 key: quantiles(combined[key][eligible]) for key in (

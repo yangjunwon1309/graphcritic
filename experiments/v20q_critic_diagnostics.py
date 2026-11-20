@@ -456,7 +456,11 @@ def _training_protocol(data, valid, loss_mask, heldout_rows, c_graph):
         terminal_offsets.append(bool(np.any(terminal_window)))
     with np.load(TARGETS["graph"], allow_pickle=False) as archive:
         graph_y = np.asarray(archive["y"], dtype=np.float32)
-    target_rows = np.flatnonzero(valid)
+        graph_loss_mask = np.asarray(archive["loss_mask"], dtype=bool)
+    # Excluded better-demo rows carry a neutral sidecar value and are not
+    # graph-critic supervision rows; compare the direct label only where its
+    # loss mask is active.
+    target_rows = np.flatnonzero(valid & graph_loss_mask)
     endpoint_rows = target_rows + HORIZON
     finite_end = endpoint_rows < len(c_graph)
     target_rows = target_rows[finite_end]

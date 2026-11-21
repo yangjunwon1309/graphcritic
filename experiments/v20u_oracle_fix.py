@@ -45,6 +45,12 @@ class _RandomStateSnapshot:
     state: Any
 
 
+@dataclass(frozen=True)
+class _ObjectStateSnapshot:
+    object_type: type
+    attributes: dict[str, Any]
+
+
 def _clone_state_value(value: Any):
     """Copy only state trees; preserve references to runtime objects."""
     if isinstance(value, np.random.RandomState):
@@ -55,6 +61,12 @@ def _clone_state_value(value: Any):
         return _RandomStateSnapshot("python_random", value.getstate())
     if isinstance(value, _RandomStateSnapshot):
         return _RandomStateSnapshot(value.kind, _clone_state_value(value.state))
+    if isinstance(value, _ObjectStateSnapshot):
+        return _ObjectStateSnapshot(value.object_type, _clone_state_value(value.attributes))
+    if type(value).__module__ == "robosuite.utils.buffers":
+        attrs = _clone_state_value(vars(value))
+        if attrs is not _NO_VALUE:
+            return _ObjectStateSnapshot(type(value), attrs)
     if isinstance(value, np.ndarray):
         return value.copy()
     if isinstance(value, np.generic):
@@ -188,7 +200,47 @@ def _restore_attribute(obj, name: str, value: Any) -> None:
         else:
             raise RuntimeError(f"runtime RNG type mismatch while restoring {name}")
         return
-    setattr(obj, name, _clone_state_value(value))
+    setattr(obj, name, _restore_state_value(current, value))
+
+
+def _restore_state_value(current: Any, value: Any) -> Any:
+    if isinstance(value, _RandomStateSnapshot):
+        if value.kind == "numpy_random_state" and isinstance(current, np.random.RandomState):
+            current.set_state(value.state)
+        elif value.kind == "numpy_generator" and isinstance(current, np.random.Generator):
+            current.bit_generator.state = _clone_state_value(value.state)
+        elif value.kind == "python_random" and isinstance(current, random.Random):
+            current.setstate(value.state)
+        else:
+            raise RuntimeError("runtime RNG type mismatch in nested state")
+        return current
+    if isinstance(value, _ObjectStateSnapshot):
+        target = current if type(current) is value.object_type else value.object_type.__new__(value.object_type)
+        for name, child in value.attributes.items():
+            old_child = getattr(target, name, None)
+            setattr(target, name, _restore_state_value(old_child, child))
+        return target
+    if isinstance(value, dict):
+        try:
+            result = type(value)()
+        except Exception:
+            result = {}
+        for key, child in value.items():
+            old_child = current.get(key) if isinstance(current, dict) else None
+            result[_restore_state_value(None, key)] = _restore_state_value(old_child, child)
+        return result
+    if isinstance(value, list):
+        return [_restore_state_value(current[i] if isinstance(current, list) and i < len(current) else None, child)
+                for i, child in enumerate(value)]
+    if isinstance(value, tuple):
+        restored = tuple(_restore_state_value(current[i] if isinstance(current, tuple) and i < len(current) else None, child)
+                         for i, child in enumerate(value))
+        if hasattr(value, "_fields"):
+            return type(value)(*restored)
+        return restored
+    if isinstance(value, set):
+        return {_restore_state_value(None, child) for child in value}
+    return _clone_state_value(value)
 
 
 def _restore_wrapper(snapshot: dict, wrapper) -> None:

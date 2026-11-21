@@ -501,16 +501,16 @@ def run_d0(output: Path, sample_mode: str = "all_seeds") -> dict:
                               "qvel": _max_delta(old_branch["qvel"], old_repeat["qvel"])})
 
             for candidate in range(N_CANDIDATES):
-                _restore_wrapper(source_snapshot, branch_env)
-                fixed_branch_1 = _execute_chunk(branch_env, chunk[candidate])
-                _restore_wrapper(source_snapshot, branch_env)
-                fixed_branch_2 = _execute_chunk(branch_env, chunk[candidate])
-                fixed_b.append({**state_desc, "qpos": _max_delta(fixed_branch_1["qpos"], fixed_branch_2["qpos"]),
-                                "qvel": _max_delta(fixed_branch_1["qvel"], fixed_branch_2["qvel"])})
+                _restore_wrapper(source_snapshot, main_env)
+                fixed_branch = _execute_chunk(main_env, chunk[candidate])
                 _restore_wrapper(source_snapshot, main_env)
                 fixed_main = _execute_chunk(main_env, chunk[candidate])
-                fixed_a.append({**state_desc, "qpos": _max_delta(fixed_branch_1["qpos"], fixed_main["qpos"]),
-                                "qvel": _max_delta(fixed_branch_1["qvel"], fixed_main["qvel"])})
+                _restore_wrapper(source_snapshot, main_env)
+                fixed_repeat = _execute_chunk(main_env, chunk[candidate])
+                fixed_a.append({**state_desc, "qpos": _max_delta(fixed_branch["qpos"], fixed_main["qpos"]),
+                                "qvel": _max_delta(fixed_branch["qvel"], fixed_main["qvel"])})
+                fixed_b.append({**state_desc, "qpos": _max_delta(fixed_branch["qpos"], fixed_repeat["qpos"]),
+                                "qvel": _max_delta(fixed_branch["qvel"], fixed_repeat["qvel"])})
                 _restore_wrapper(source_snapshot, main_env)
 
         stats = {}
@@ -583,7 +583,6 @@ def run_o1(output: Path) -> dict:
     actor, actor_view, actor_dataset, _, _ = v20t._restore_agent(v20t.P1_RUN, v20t.P1_TARGET)
     critic, critic_view, critic_dataset, _, _ = v20t._restore_agent(v20t.P2_RUN, v20t.P2_TARGET)
     main_env = make_robomimic_env("square", seed=0)
-    branch_env = make_robomimic_env("square", seed=0)
     episode_rows = []
     spread_by_phase = {"pre_move": [], "post_move": []}
     qpos_errors, qvel_errors = [], []
@@ -603,8 +602,8 @@ def run_o1(output: Path) -> dict:
                 chunks = v20t._sample_chunks(actor, observation, seed, decision)
                 branch_results = []
                 for candidate in range(N_CANDIDATES):
-                    _restore_wrapper(source_snapshot, branch_env)
-                    branch_results.append(_execute_chunk(branch_env, chunks[candidate]))
+                    _restore_wrapper(source_snapshot, main_env)
+                    branch_results.append(_execute_chunk(main_env, chunks[candidate]))
                 successor_obs = np.asarray([row["observation"] for row in branch_results], dtype=np.float32)
                 values, _ = v20t._score_successors(actor, critic, successor_obs, seed, decision)
                 t_hat = np.log(np.clip(values.astype(np.float64), 1e-6, 1.0 - 1e-6)) / np.log(GAMMA)
@@ -703,7 +702,6 @@ def run_o1(output: Path) -> dict:
         (output / "summary.json").write_text(json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n")
         return result
     finally:
-        v20t._close_env(branch_env)
         v20t._close_env(main_env)
         del actor, critic, actor_view, actor_dataset, critic_view, critic_dataset
 

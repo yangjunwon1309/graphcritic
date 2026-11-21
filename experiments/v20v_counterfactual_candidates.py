@@ -564,7 +564,7 @@ def run_analyze(output: Path) -> dict:
         random_expected = np.mean(np.mean(p_matrix[idx], axis=1))
         for rule in rule_names:
             choice = rule_choices[rule][idx]
-            chosen = np.where(choice < 0, np.mean(p_matrix[idx], axis=1), p_matrix[idx, np.arange(len(idx)), np.maximum(choice, 0)])
+            chosen = np.where(choice < 0, np.mean(p_matrix[idx], axis=1), p_matrix[idx, np.maximum(choice, 0)])
             if rule == "random":
                 paired_diff = np.zeros(len(idx), dtype=np.float64)
                 mean_selected = float(random_expected)
@@ -590,7 +590,7 @@ def run_analyze(output: Path) -> dict:
         for split in ("A", "B"):
             idx = np.asarray([i for i, row in enumerate(rows) if row["split"] == split], dtype=np.int64)
             choice = rule_choices[key][idx]
-            chosen = p_matrix[idx, np.arange(len(idx)), choice]
+            chosen = p_matrix[idx, choice]
             selected_p = float(np.mean(chosen))
             selected_regret = float(np.mean(oracle[idx] - chosen))
             values[split] = {"mean_selected_p": selected_p, "mean_regret_vs_oracle": selected_regret, "states": len(idx)}
@@ -602,7 +602,7 @@ def run_analyze(output: Path) -> dict:
     for split in ("A", "B"):
         idx = np.asarray([i for i, row in enumerate(rows) if row["split"] == split], dtype=np.int64)
         choice = rule_choices[selected_lambda_key][idx]
-        chosen = p_matrix[idx, np.arange(len(idx)), choice]
+        chosen = p_matrix[idx, choice]
         lambda_selected_by_split[split] = {
             "mean_selected_p": float(np.mean(chosen)),
             "mean_regret_vs_oracle": float(np.mean(oracle[idx] - chosen)),

@@ -35,7 +35,7 @@ TIME_LOG="$OUT/logs/${STAGE}.time.log"
 systemd-run --user --scope -p "MemoryMax=${CAP}B" \
   /usr/bin/time -v env MUJOCO_GL=egl JAX_PLATFORMS=cuda \
   XLA_PYTHON_CLIENT_PREALLOCATE=false \
-  PYTHONPATH="$ROOT:$QC:$DQC" \
+  PYTHONPATH="$DQC:$ROOT:$QC" \
   "$PY" "$ROOT/experiments/v19_run_with_watch.py" \
     --stage "v20t-${STAGE}" --memory-cap-bytes "$CAP" \
     --abort-json "$ABORT" -- \

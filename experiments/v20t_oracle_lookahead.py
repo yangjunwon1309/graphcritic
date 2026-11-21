@@ -175,6 +175,28 @@ def _stats(values: list[float] | np.ndarray) -> dict:
     return {"n": int(len(array)), "p10": float(p10), "p50": float(p50), "p90": float(p90)}
 
 
+def _determinism_extremes(rollout_dir: Path) -> dict:
+    """Read one episode at a time and summarize branch/main state differences."""
+    qpos_values: list[np.ndarray] = []
+    qvel_values: list[np.ndarray] = []
+    for episode_idx in range(EPISODES):
+        path = rollout_dir / f"episode_{episode_idx:02d}.npz"
+        with np.load(path, allow_pickle=False) as archive:
+            qpos_values.append(np.asarray(archive["selected_qpos_max_abs_diff"], dtype=np.float64))
+            qvel_values.append(np.asarray(archive["selected_qvel_max_abs_diff"], dtype=np.float64))
+    qpos = np.concatenate(qpos_values)
+    qvel = np.concatenate(qvel_values)
+
+    def summarize(values: np.ndarray) -> dict:
+        return {
+            "n": int(values.size),
+            "p99": float(np.percentile(values, 99)),
+            "max": float(np.max(values)),
+        }
+
+    return {"qpos_max_abs_diff": summarize(qpos), "qvel_max_abs_diff": summarize(qvel)}
+
+
 def _phase_labels(frame_observations: list[np.ndarray], decision_frames: list[int]):
     observations = np.asarray(frame_observations, dtype=np.float32)
     settle, first_move, _ = settling_movement_nodes(observations, enabled=True)
@@ -439,6 +461,18 @@ def run(variant: str, output: Path) -> dict:
         output.mkdir(parents=True, exist_ok=True)
         summary_path = output / "summary.json"
         summary_path.write_text(json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+        if variant == "o2":
+            # The requested p99/max determinism figures cover both rollouts.
+            # Read each episode NPZ serially so rollout arrays are never accumulated.
+            for rollout_name in ("o1", "o2"):
+                rollout_dir = OUT / "rollouts" / rollout_name
+                prior_summary_path = rollout_dir / "summary.json"
+                prior_summary = json.loads(prior_summary_path.read_text(encoding="utf-8"))
+                prior_summary["determinism_p99_max"] = _determinism_extremes(rollout_dir)
+                prior_summary_path.write_text(
+                    json.dumps(prior_summary, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
         print(json.dumps({k: v for k, v in result.items() if k not in {"episode_results", "paired_choice_agreement_with_o1"}}, indent=2, sort_keys=True), flush=True)
         return result
     finally:

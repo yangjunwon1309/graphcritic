@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 
 import numpy as np
@@ -21,7 +22,12 @@ OBS_KEYS = (
 SKILLS = {"better": 0, "okay": 1, "worse": 2}
 
 
-def make_dqc_absorbing_goal_arrays(rewards: np.ndarray, demo_offsets: np.ndarray) -> dict[str, np.ndarray]:
+def make_dqc_absorbing_goal_arrays(
+    rewards: np.ndarray,
+    demo_offsets: np.ndarray,
+    *,
+    success_by_demo: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
     """Build DQC's compact, absorbing-success arrays for robomimic transitions.
 
     Robomimic reward row ``j`` records success after action ``a_j``. The
@@ -34,6 +40,10 @@ def make_dqc_absorbing_goal_arrays(rewards: np.ndarray, demo_offsets: np.ndarray
         raise ValueError("demo_offsets must span the complete flattened reward vector")
     if np.any(np.diff(offsets) <= 0):
         raise ValueError("demonstration offsets must be strictly increasing")
+    if success_by_demo is not None:
+        success_by_demo = np.asarray(success_by_demo, dtype=np.bool_).reshape(-1)
+        if success_by_demo.shape != (len(offsets) - 1,):
+            raise ValueError("success_by_demo must have one boolean per demonstration")
 
     n = len(rewards)
     masks = np.ones(n, dtype=np.float32)
@@ -46,6 +56,8 @@ def make_dqc_absorbing_goal_arrays(rewards: np.ndarray, demo_offsets: np.ndarray
         terminals[hi - 1] = 1.0
         valids[hi - 1] = 0.0
         hits = np.flatnonzero(rewards[lo:hi] > 0.0)
+        if success_by_demo is not None and not success_by_demo[demo_id]:
+            hits = np.empty(0, dtype=np.int64)
         if len(hits):
             first_reward = lo + int(hits[0])
             first_reward_rows[demo_id] = first_reward
@@ -80,6 +92,149 @@ def absorbing_goal_costs(rewards: np.ndarray, demo_offsets: np.ndarray) -> tuple
         rows = np.arange(lo, hi, dtype=np.int64)
         costs[lo:hi] = np.maximum(0, goal - rows).astype(np.float32)
     return costs, goal_rows
+
+
+@dataclass(frozen=True)
+class RobomimicMG:
+    """Row-aligned Can MG data, optionally backed by read-only memmaps."""
+
+    task: str
+    env_name: str
+    path: Path
+    dataset_id: str
+    observations: np.ndarray
+    next_observations: np.ndarray
+    actions: np.ndarray
+    rewards: np.ndarray
+    raw_terminals: np.ndarray
+    source_demo: np.ndarray
+    demo_names: tuple[str, ...]
+    demo_offsets: np.ndarray
+    demo_lengths: np.ndarray
+    env_meta: dict
+
+
+def _write_npy_memmap(path: Path, values: np.ndarray) -> np.memmap:
+    array = np.asarray(values)
+    mapped = np.lib.format.open_memmap(path, mode="w+", dtype=array.dtype, shape=array.shape)
+    mapped[...] = array
+    mapped.flush()
+    return mapped
+
+
+def load_robomimic_mg(
+    task: str = "can",
+    path: str | Path | None = None,
+    *,
+    cache_dir: str | Path | None = None,
+) -> RobomimicMG:
+    """Load the sparse machine-generated robomimic low-dimensional dataset.
+
+    When ``cache_dir`` is provided, flattened arrays are written once as NPY
+    files and subsequent loads use read-only memory maps.
+    """
+    if task != "can":
+        raise ValueError("the v2.0w MG workflow supports Can only")
+    try:
+        import h5py
+    except ImportError as exc:  # pragma: no cover - bench environment only
+        raise RuntimeError("robomimic MG loading requires h5py") from exc
+    selected = Path(path) if path is not None else (
+        Path.home() / ".robomimic" / task / "mg" / "low_dim_sparse_v15.hdf5"
+    )
+    selected = selected.expanduser().resolve()
+    if not selected.is_file():
+        raise FileNotFoundError(selected)
+    digest = _sha256(selected)
+    dataset_id = f"robomimic:{task}-mg-low_dim:{digest}"
+    cache = Path(cache_dir).expanduser().resolve() if cache_dir is not None else None
+
+    def load_cached(meta: dict) -> RobomimicMG:
+        arrays = {
+            key: np.load(cache / f"{key}.npy", mmap_mode="r", allow_pickle=False)
+            for key in ("observations", "next_observations", "actions", "rewards", "raw_terminals", "source_demo")
+        }
+        lengths = np.asarray(meta["demo_lengths"], dtype=np.int64)
+        offsets = np.r_[0, np.cumsum(lengths, dtype=np.int64)]
+        return RobomimicMG(
+            task=task, env_name=f"{task}-mg-low_dim", path=selected,
+            dataset_id=dataset_id, observations=arrays["observations"],
+            next_observations=arrays["next_observations"], actions=arrays["actions"],
+            rewards=arrays["rewards"], raw_terminals=arrays["raw_terminals"],
+            source_demo=arrays["source_demo"], demo_names=tuple(meta["demo_names"]),
+            demo_offsets=offsets, demo_lengths=lengths, env_meta=meta["env_meta"],
+        )
+
+    if cache is not None:
+        meta_path = cache / "dataset.json"
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if meta.get("dataset_sha256") == digest and all(
+                (cache / f"{key}.npy").is_file() for key in
+                ("observations", "next_observations", "actions", "rewards", "raw_terminals", "source_demo")
+            ):
+                return load_cached(meta)
+
+    with h5py.File(selected, "r") as source:
+        data_group = source["data"]
+        names = sorted(data_group.keys(), key=lambda name: int(name.removeprefix("demo_")))
+        env_meta = json.loads(data_group.attrs["env_args"])
+        lengths = np.asarray([len(data_group[name]["actions"]) for name in names], dtype=np.int64)
+        if not len(names) or np.any(lengths <= 0):
+            raise ValueError("Can MG file contains no non-empty demonstrations")
+        offsets = np.r_[0, np.cumsum(lengths, dtype=np.int64)]
+        n = int(offsets[-1])
+        shapes = {
+            "observations": (n, 23), "next_observations": (n, 23),
+            "actions": (n, 7), "rewards": (n,), "raw_terminals": (n,),
+            "source_demo": (n,),
+        }
+        dtypes = {"observations": np.float32, "next_observations": np.float32,
+                  "actions": np.float32, "rewards": np.float32,
+                  "raw_terminals": np.bool_, "source_demo": np.int32}
+        if cache is None:
+            arrays = {key: np.empty(shape, dtype=dtypes[key]) for key, shape in shapes.items()}
+        else:
+            cache.mkdir(parents=True, exist_ok=True)
+            arrays = {
+                key: np.lib.format.open_memmap(cache / f"{key}.npy", mode="w+", dtype=dtypes[key], shape=shape)
+                for key, shape in shapes.items()
+            }
+        for demo_id, (name, lo_raw, hi_raw) in enumerate(zip(names, offsets[:-1], offsets[1:], strict=True)):
+            lo, hi = int(lo_raw), int(hi_raw)
+            group = data_group[name]
+            for output_name, h5_group in (("observations", "obs"), ("next_observations", "next_obs")):
+                arrays[output_name][lo:hi] = np.concatenate(
+                    [np.asarray(group[f"{h5_group}/{key}"], dtype=np.float32) for key in OBS_KEYS], axis=-1
+                )
+            arrays["actions"][lo:hi] = np.asarray(group["actions"], dtype=np.float32)
+            arrays["rewards"][lo:hi] = np.asarray(group["rewards"], dtype=np.float32).reshape(-1)
+            arrays["raw_terminals"][lo:hi] = np.asarray(group["dones"], dtype=np.bool_).reshape(-1)
+            arrays["source_demo"][lo:hi] = demo_id
+            if any(len(arrays[key][lo:hi]) != hi - lo for key in arrays):
+                raise ValueError(f"{name} contains misaligned transition fields")
+        if cache is not None:
+            for array in arrays.values():
+                array.flush()
+
+    meta = {
+        "schema_version": "robomimic_v20w_can_mg_flat_v1", "dataset_sha256": digest,
+        "dataset_id": dataset_id, "task": task, "dataset_type": "mg",
+        "env_name": f"{task}-mg-low_dim", "demo_names": names,
+        "demo_lengths": lengths.tolist(), "row_count": int(offsets[-1]),
+        "env_meta": env_meta,
+    }
+    if cache is not None:
+        (cache / "dataset.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return load_cached(meta)
+    return RobomimicMG(
+        task=task, env_name=f"{task}-mg-low_dim", path=selected,
+        dataset_id=dataset_id, observations=arrays["observations"],
+        next_observations=arrays["next_observations"], actions=arrays["actions"],
+        rewards=arrays["rewards"], raw_terminals=arrays["raw_terminals"],
+        source_demo=arrays["source_demo"], demo_names=tuple(names),
+        demo_offsets=offsets, demo_lengths=lengths, env_meta=env_meta,
+    )
 
 
 @dataclass(frozen=True)

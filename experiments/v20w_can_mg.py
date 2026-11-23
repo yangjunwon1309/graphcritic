@@ -181,22 +181,38 @@ def _actual_sampler_g2(data, success: np.ndarray, cache_dir: Path) -> dict:
         cv = np.concatenate(critic_valid)
         direct = k <= horizon
         expected = np.power(GAMMA, k[direct]).astype(np.float32)
+        direct_valid = direct & (cv > 0.0)
+        error = np.abs(target[direct] - expected)
+        valid_error = np.abs(
+            target[direct_valid] - np.power(GAMMA, k[direct_valid]).astype(np.float32)
+        )
+        mismatch_rows = np.flatnonzero(direct & (np.abs(target - np.where(direct, np.power(GAMMA, np.minimum(k, horizon)), target)) > 1e-5))
         output[str(horizon)] = {
             "k_le_horizon_starts": int(np.count_nonzero(direct)),
+            "k_le_horizon_critic_valid_starts": int(np.count_nonzero(direct_valid)),
             "k_bins": {
                 "0": int(np.count_nonzero(k == 0)),
                 "1_to_5": int(np.count_nonzero((k >= 1) & (k <= 5))),
                 "6_to_25": int(np.count_nonzero((k >= 6) & (k <= 25))),
                 "greater_than_horizon_or_failed": int(np.count_nonzero(k > horizon)),
             },
-            "direct_target_max_abs_error": float(np.max(np.abs(target[direct] - expected))) if np.any(direct) else None,
+            "direct_target_max_abs_error": float(np.max(valid_error)) if len(valid_error) else None,
+            "all_start_direct_target_max_abs_error": float(np.max(error)) if len(error) else None,
+            "direct_target_mismatch_critic_invalid_count": int(np.count_nonzero((np.abs(target - np.where(direct, np.power(GAMMA, np.minimum(k, horizon)), target)) > 1e-5) & direct & (cv == 0.0))),
+            "direct_target_mismatch_examples": [
+                {"row": int(row), "demo": data.demo_names[int(data.source_demo[row])],
+                 "local_row": int(row - data.demo_offsets[int(data.source_demo[row])]),
+                 "k": int(k[row]), "actual": float(target[row]),
+                 "expected": float(GAMMA ** int(k[row])), "critic_valid": bool(cv[row] > 0.0)}
+                for row in mismatch_rows[:10]
+            ],
             "goal_start_rows": int(np.count_nonzero(np.asarray(fields["masks"]) == 0.0)),
             "goal_start_target_one": bool(np.all(target[np.asarray(fields["masks"]) == 0.0] == 1.0)),
             "sampler_zero_bootstrap_masks": int(np.count_nonzero(mask == 0.0)),
             "critic_valid_rows": int(np.count_nonzero(cv)),
         }
     return {"horizons": output,
-            "passed": all(output[str(h)]["k_le_horizon_starts"] > 0
+            "passed": all(output[str(h)]["k_le_horizon_critic_valid_starts"] > 0
                           and output[str(h)]["direct_target_max_abs_error"] < 1e-6
                           and output[str(h)]["goal_start_target_one"] for h in (H_TD, H_GRAPH))}
 

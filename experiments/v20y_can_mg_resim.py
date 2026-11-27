@@ -75,7 +75,9 @@ def _close_env(env) -> None:
 
 
 def _flat_states(env) -> np.ndarray:
-    return np.asarray(env.get_state()["states"])
+    # env.get_state() serializes the full XML and episode metadata each call.
+    # The resimulation only needs the MuJoCo state vector aligned with obs_t.
+    return np.asarray(env.env.sim.get_state().flatten())
 
 
 def _replay_demo(env, group: h5py.Group, *, save_rows: bool = False) -> dict:

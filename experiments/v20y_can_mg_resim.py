@@ -75,7 +75,7 @@ def _close_env(env) -> None:
 
 
 def _flat_states(env) -> np.ndarray:
-    return np.asarray(env.env.get_state()["states"])
+    return np.asarray(env.get_state()["states"])
 
 
 def _replay_demo(env, group: h5py.Group, *, save_rows: bool = False) -> dict:

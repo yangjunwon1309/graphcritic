@@ -469,15 +469,16 @@ def _graph_costs(graph: dict, edges: np.ndarray, goals: np.ndarray, offsets: np.
         if len(at_goal):
             goal_ids.extend(at_goal.tolist())
             goal_cost.extend([0.0] * len(at_goal))
-        else:
-            # If the final successful tail is shorter than a node stride, connect
-            # its final pre-goal node by the exact remaining frame count.
-            candidates = ids[node_rows[ids] < g]
-            if not len(candidates):
-                raise RuntimeError(f"demo {di} has no graph node that can reach its goal")
+        # Connect the last pre-goal node with the exact remaining-frame cost.
+        # This preserves C<=C0 even when the goal falls between 5-frame nodes;
+        # earlier nodes reach this connector through the directed time edges.
+        candidates = ids[node_rows[ids] < g]
+        if len(candidates):
             idx = int(candidates[-1])
             goal_ids.append(idx)
             goal_cost.append(float(max(0, g - int(node_rows[idx]))))
+        elif not len(at_goal):
+            raise RuntimeError(f"demo {di} has no graph node that can reach its goal")
     super_goal = nn
     rev_rows.append(np.full(len(goal_ids), super_goal, dtype=np.int32))
     rev_cols.append(np.asarray(goal_ids, dtype=np.int32))
@@ -761,12 +762,16 @@ def stage_graph(task: str, watch: RSSWatch) -> dict:
                                  scan["component_edges"],scan["gsr_edges"])
     stats=_summarize_graph(task,data,graph,scan["component_edges"],scan["gsr_edges"],
                            node_cost,c0,cost,scan["pair_scan"],accuracy,weights)
+    node_c0=c0[graph["node_rows"]]
+    node_cost_le_c0=bool(np.all(node_cost<=node_c0+1e-8))
     G2={"block_vs_simple_500_node_edge_sets_equal":accuracy["passed"],
         "all_augmented_edges_rechecked_rho_le_1":True,
         "all_rows_C_le_C0":bool(np.all(cost<=c0+1e-8)),
+        "all_graph_nodes_C_le_C0":node_cost_le_c0,
         "all_nodes_C_finite":bool(np.all(np.isfinite(node_cost))),
         "passed":bool(accuracy["passed"] and np.all(np.isfinite(node_cost))
-                      and np.all(cost<=c0+1e-8) and len(scan["component_edges"])>=0)}
+                      and np.all(cost<=c0+1e-8) and node_cost_le_c0
+                      and len(scan["component_edges"])>=0)}
     # Recheck each accepted edge in bounded batches, including the inclusive boundary.
     all_edge_rho_max=0.0
     for lo in range(0,len(scan["component_edges"]),100_000):

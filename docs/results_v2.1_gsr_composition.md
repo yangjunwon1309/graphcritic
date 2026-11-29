@@ -44,11 +44,14 @@ first-success and success-tail summaries are over successful demos.
 | Can WO20 | `c4a34c837913446d295c6ca38f2b31888d69812198478af470ecb84a99e9f7d7` | 300 / 62,756 | 98 / 119.9 / 178 / 310.3 / 1,050 | 300/300 | 114.9 / 173 / 305.3 | 4 / 4 / 4 | 100 worse + 20 okay = 120 demos / 34,402 rows | 123 / 164.7 / 255 / 445.5 / 1,050 | 159.7 / 250 / 440.5; tail 4 / 4 / 4 | `8881aa3eb474f2ad9cf7976182eb5d9c8573a3ac23c10910c5874ba65a3f42b8` |
 | Square WO50 | `da7dee0b6da49feae81dbde8fc6508660788e2131098f72ca44f60528405172d` | 300 / 80,731 | 123 / 154.9 / 239.5 / 396.9 / 1,051 | 300/300 | 149 / 234.5 / 391.9 | 4 / 4 / 4 | 100 worse + 50 okay = 150 demos / 48,765 rows | 151 / 202.6 / 290.5 / 489.5 / 1,051 | 196.7 / 285.5 / 484.4; tail 4 / 4 / 4 | `52be627d2294b28e8137a4d2996db83b0b51164a690b0971bc4647b26bffd515` |
 
+Source paths: Can `/home/url/.robomimic/can/mh/low_dim_v15.hdf5`; Square
+`/home/url/.robomimic/square/mh/low_dim_v15.hdf5`.
+
 Neither source task had failed trajectories, so the failed-demo first-movement
 fractions are not defined (0 failed demos in each source and selected set).
 Per-quality demo and transition counts, and the complete sorted selected ID
-lists, are in [Can G0](../../outputs/robomimic/can_mh/v21/g0_selection.json)
-and [Square G0](../../outputs/robomimic/square_mh/v21/g0_selection.json).
+lists, are in [Can G0](../outputs/robomimic/can_mh/v21/g0_selection.json)
+and [Square G0](../outputs/robomimic/square_mh/v21/g0_selection.json).
 The subset HDF5 files are `outputs/robomimic/{can,square}_mh/v21/data/gsr_subset.hdf5`.
 
 ## 2. G1–G2 — absorbing-goal protocol and dθ gate
@@ -199,10 +202,10 @@ did not change. The root records the DQC submodule pointer update.
 
 ## 7. Artifacts
 
-- Command documentation: [`RUN_v2.1.md`](../RUN_v2.1.md)
-- Workflow: [`v21_gsr_composition.py`](../../experiments/v21_gsr_composition.py)
-- Stage drivers: [`v21_run.sh`](../../experiments/v21_run.sh),
-  [`v21_run_stage.sh`](../../experiments/v21_run_stage.sh)
+- Command documentation: [`RUN_v2.1.md`](RUN_v2.1.md)
+- Workflow: [`v21_gsr_composition.py`](../experiments/v21_gsr_composition.py)
+- Stage drivers: [`v21_run.sh`](../experiments/v21_run.sh),
+  [`v21_run_stage.sh`](../experiments/v21_run_stage.sh)
 - Can selection, dθ, graph and weights: `outputs/robomimic/can_mh/v21/`
 - Square selection, dθ, graph and weights: `outputs/robomimic/square_mh/v21/`
 - Memory caps, clean-start records, watchdog records, and `/usr/bin/time -v`

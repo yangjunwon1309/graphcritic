@@ -50,7 +50,7 @@ run_train() {
   local common=(
     --seed=0 --env_name="${task}-mh-low_dim" --task_mode=robomimic
     --robomimic_task="$task" --robomimic_dataset_type=mh
-    --robomimic_dataset_path="$out/data/gsr_subset.hdf5"
+    --robomimic_dataset_path="$ROOT/outputs/robomimic/${task}_mh/v21/data/gsr_subset.hdf5"
     --robomimic_cache_dir="$out/data/cache" --robomimic_protocol=absorbing_goal
     --offline_steps=300000 --log_interval=5000 --eval_interval=50000
     --save_interval=50000 --eval_episodes=50 --video_episodes=0

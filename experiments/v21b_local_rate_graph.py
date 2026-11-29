@@ -801,6 +801,8 @@ def stage_graph(task: str, watch: RSSWatch) -> dict:
 
 def stage_summarize() -> dict:
     import csv
+    import re
+
     summary={}
     for task in ("can","square"):
         summary[task]={}
@@ -819,6 +821,93 @@ def stage_summarize() -> dict:
                     except ValueError: pass
             summary[task][cond]=values
     _dump(ROOT/"outputs/robomimic/v21b/summary.json",summary)
+
+    # Preserve the report calculations alongside the raw evaluation curves.
+    def time_record(path: Path) -> dict:
+        if not path.is_file(): return {"present":False}
+        content=path.read_text(errors="replace")
+        elapsed=re.search(r"Elapsed \(wall clock\) time \(h:mm:ss or m:ss\):\s*(.+)",content)
+        rss=re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)",content)
+        exit_code=re.search(r"Exit status:\s*(\d+)",content)
+        return {"present":True,"wall_time":elapsed.group(1).strip() if elapsed else None,
+                "max_rss_kib":int(rss.group(1)) if rss else None,
+                "exit_code":int(exit_code.group(1)) if exit_code else None}
+
+    resources={}
+    for root in (ROOT/"outputs/robomimic/can_mh/v21b/logs",
+                 ROOT/"outputs/robomimic/square_mh/v21b/logs",
+                 ROOT/"outputs/robomimic/v21b/logs"):
+        caps=[json.loads(line) for line in (root/"memory_caps.jsonl").read_text().splitlines()]
+        for marker in root.glob("*.clean-start.txt"):
+            stage=marker.name.removesuffix(".clean-start.txt")
+            cap=min(caps,key=lambda item:abs(item["timestamp_unix"]-marker.stat().st_mtime))
+            resources[stage]={"memory_max_bytes":int(cap["memory_max_bytes"]),
+                              **time_record(root/f"{stage}.time.log")}
+
+    report={"resources":resources,"graphs":{},"conditions":{}}
+    radii_path_order=COMPONENTS
+    for task in ("can","square"):
+        out=_out(task)
+        gates=json.loads((out/"graph/gates.json").read_text())
+        radii=np.load(out/"graph/local_radii.npy",mmap_mode="r")
+        radius_stats={}
+        for index,name in enumerate(radii_path_order):
+            vals=np.asarray(radii[:,index])
+            radius_stats[name]={"p10_p50_p90":_quantile(vals,(.1,.5,.9)),
+                                "epsilon":float(EPS[index]),
+                                "floor_fraction":float(np.mean(vals<=EPS[index]+1e-7))}
+
+        # Count how often the original scalar GSR Eq. 3-5 edges violate at
+        # least one local physical component, using bounded edge batches.
+        edges=np.load(out/"graph/gsr_edges_upper.npy",mmap_mode="r")
+        components=np.load(out/"graph/components.npy",mmap_mode="r")
+        violations=np.zeros(3,dtype=np.int64)
+        for lo in range(0,len(edges),100_000):
+            batch=np.asarray(edges[lo:lo+100_000],dtype=np.int64)
+            ds=_component_distances(task,components,batch[:,0],batch[:,1])
+            lim=np.minimum(radii[batch[:,0]],radii[batch[:,1]])
+            violations[0]+=np.count_nonzero(np.any(ds>lim,axis=1))
+            violations[1]+=np.count_nonzero(ds[:,3]>lim[:,3])
+            violations[2]+=np.count_nonzero(ds[:,5]>lim[:,5])
+        denominator=len(edges)
+        original_gsr={"undirected_edges":int(denominator),
+            "any_component_violation_count":int(violations[0]),
+            "any_component_violation_fraction":float(violations[0]/denominator) if denominator else 0.0,
+            "object_position_violation_count":int(violations[1]),
+            "object_position_violation_fraction":float(violations[1]/denominator) if denominator else 0.0,
+            "eef_relative_object_position_violation_count":int(violations[2]),
+            "eef_relative_object_position_violation_fraction":float(violations[2]/denominator) if denominator else 0.0}
+        report["graphs"][task]={"G0":gates["G0"],"G1":gates["G1"],"G2":gates["G2"],
+            "G3":gates["G3"],"G4":gates["G4"],"local_radii":radius_stats,
+            "gsr_original_edge_diagnostic":original_gsr,
+            "node_count":gates["node_count"],"component_count":gates["component_count"],
+            "epsilon":gates["epsilon"],"observation_layout":gates["observation_layout"],
+            "quaternion_order":gates["quaternion_order"]}
+
+        report["conditions"][task]={}
+        task_summary=summary.get(task,{})
+        for cond in ("BC","GSR","GRAPH"):
+            values=task_summary.get(cond,{})
+            for n in ((1,32) if cond=="GRAPH" else (1,)):
+                prefix=f"evaluation-bfn{n}"
+                curve=values.get(f"{prefix}/overall_success",{})
+                steps=(50000,100000,150000,200000,250000,300000)
+                if not all(str(step) in curve for step in steps): continue
+                ys=[float(curve[str(step)]) for step in steps]
+                auc=sum((ys[i]+ys[i+1])*.5*50000 for i in range(5))/250000
+                p50=values.get(f"{prefix}/overall_success_episode_length_p50",{}).get("300000")
+                mean=values.get(f"{prefix}/overall_success_episode_length_mean",{}).get("300000")
+                label=f"{cond}_N{n}"
+                run_stage=f"{task}-{cond}"
+                report["conditions"][task][label]={
+                    "success_curve_steps":list(steps),"success_curve":ys,
+                    "last_three_mean":float(np.mean(ys[-3:])),"auc_normalized_50k_300k":float(auc),
+                    "success_episode_length_p50_300k":p50,
+                    "success_episode_length_mean_300k":mean,
+                    "training_stage_wall_time":resources.get(run_stage,{}).get("wall_time"),
+                    "resource_stage":run_stage}
+    target=ROOT/"outputs/robomimic/v21b/report_metrics.json"
+    _dump(target,report)
     return summary
 
 

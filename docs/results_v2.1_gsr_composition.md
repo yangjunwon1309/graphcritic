@@ -297,7 +297,8 @@ detached at `e8cd16eb490332924dfa2492097219f181765933`, equal to
 - `d51ddf8 Separate success labels in v2.0q horizon check`
 - `7beac96 Restrict v2.0q graph exponent check to loss rows`
 - `46de604 Add v2.0q DQC critic diagnostics`
-- The v2.1 report commit is current root `HEAD`; the root command below
+- `11d0c8b Report v2.1 GSR composition gates`
+- The final push-list update is current root `HEAD`; the root command below
   prints its hash and title.
 
 ```bash

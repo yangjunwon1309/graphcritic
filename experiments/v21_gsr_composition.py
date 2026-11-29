@@ -25,7 +25,7 @@ from graphcritic.envs.robomimic import (
     load_robomimic_mh,
     make_dqc_absorbing_goal_arrays,
 )
-from graphcritic.bridges.robomimic_events import object_cell, object_world_pose
+from graphcritic.bridges.robomimic_events import object_cell, object_world_pose, settling_movement_nodes
 
 
 TASKS = {
@@ -114,8 +114,10 @@ def _skill_masks(source: h5py.File, demos: list[str]) -> dict[str, list[str]]:
     return result
 
 
-def _first_move(obs: np.ndarray) -> int | None:
+def _first_move(task: str, obs: np.ndarray) -> int | None:
     from experiments.v20f_diagnostics import _demo_move_nodes
+    if task == "square":
+        return settling_movement_nodes(obs, enabled=True)[1]
     return _demo_move_nodes(obs)[0]
 
 
@@ -193,7 +195,7 @@ def stage_select(task: str, watch: RSSWatch) -> dict:
                 source_first_success.append(int(hit[0]))
                 source_tails.append(int(length - int(hit[0]) - 1))
             else:
-                source_failed_moves.append(_first_move(obs) is not None)
+                source_failed_moves.append(_first_move(task, obs) is not None)
             if name not in chosen:
                 continue
             skill = next(s for s in SKILLS if name in masks[s])
@@ -205,7 +207,7 @@ def stage_select(task: str, watch: RSSWatch) -> dict:
                 first_success.append(int(hit[0]))
                 tails.append(int(length - int(hit[0]) - 1))
             elif skill in ("okay", "worse"):
-                moved = _first_move(obs)
+                moved = _first_move(task, obs)
                 failed_moves.append(moved is not None)
         watch.set_counts(state_count=len(demos), queue_size=0)
         watch.check()
@@ -453,16 +455,23 @@ def _graph_stage(task: str, watch: RSSWatch) -> dict:
         if success[demo_id]:
             c0[lo:hi] = np.maximum(0, int(goal_rows[demo_id]) - np.arange(lo, hi))
 
-    node_rows, node_demos, node_los, node_his, node_frames = [], [], [], [], []
+    node_rows, node_demos, node_los, node_his, node_frames, node_settling_frames = [], [], [], [], [], []
     bridge_nodes = []
     for demo_id, (lo_raw, hi_raw) in enumerate(zip(data.demo_offsets[:-1], data.demo_offsets[1:])):
         lo, hi = int(lo_raw), int(hi_raw)
-        first_move, pre_frames = _demo_move_nodes(geometry_obs[lo:hi])
+        if task == "square":
+            settling_frame, first_move, pre_frames = settling_movement_nodes(
+                geometry_obs[lo:hi], enabled=True,
+            )
+        else:
+            settling_frame = None
+            first_move, pre_frames = _demo_move_nodes(geometry_obs[lo:hi])
         eligible = set(int(x) for x in pre_frames)
         for frame in range(0, hi - lo, WINDOW):
             idx = len(node_rows)
             row = lo + frame
             node_rows.append(row); node_demos.append(demo_id); node_los.append(lo); node_his.append(hi); node_frames.append(frame)
+            node_settling_frames.append(settling_frame)
             if frame in eligible:
                 bridge_nodes.append(idx)
     node_rows = np.asarray(node_rows, dtype=np.int64)
@@ -500,8 +509,9 @@ def _graph_stage(task: str, watch: RSSWatch) -> dict:
     normalized.flush()
 
     node_cells: list[tuple[int, ...]] = []
-    for demo, row in zip(node_demos, node_rows):
-        pose = object_world_pose(geometry_obs[int(row)])
+    for demo, row, lo, settle in zip(node_demos, node_rows, node_los, node_settling_frames):
+        cell_row = int(lo) + int(settle) if task == "square" and settle is not None else int(row)
+        pose = object_world_pose(geometry_obs[cell_row])
         node_cells.append(tuple(object_cell(pose, task)))
     dtheta_dir = _out(task) / "dtheta" / "step_020000"
     model, params, dmeta = load_quasimetric_checkpoint(

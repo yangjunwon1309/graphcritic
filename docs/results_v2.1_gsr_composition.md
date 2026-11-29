@@ -243,6 +243,9 @@ detached at `e8cd16eb490332924dfa2492097219f181765933`, equal to
 
 ### Root (`quasi_develop`)
 
+- `4f2905d Fix v2.1 report paths and source locations`
+- `e533ff8 List v2.1 report in push commands`
+- `11d0c8b Report v2.1 GSR composition gates`
 - `8cd8889 Match v2.1 Square settling graph nodes`
 - `4102f35 Fix v2.1 continuation exponent gate`
 - `c96cfec Complete v2.1 A0 audits before training gate`
@@ -300,7 +303,6 @@ detached at `e8cd16eb490332924dfa2492097219f181765933`, equal to
 - `d51ddf8 Separate success labels in v2.0q horizon check`
 - `7beac96 Restrict v2.0q graph exponent check to loss rows`
 - `46de604 Add v2.0q DQC critic diagnostics`
-- `11d0c8b Report v2.1 GSR composition gates`
 - The final push-list update is current root `HEAD`; the root command below
   prints its hash and title.
 

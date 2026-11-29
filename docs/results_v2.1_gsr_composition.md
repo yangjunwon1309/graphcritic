@@ -212,7 +212,7 @@ did not change. The root records the DQC submodule pointer update.
   logs: `outputs/robomimic/{can,square}_mh/v21/logs/`
 - The actor run directories do not exist because A0 G2 failed for both tasks.
 
-## 8. Pending commits and push commands
+## push 명령
 
 Push was not performed. Pending commits are listed newest first. FQL is
 detached at `e8cd16eb490332924dfa2492097219f181765933`, equal to
@@ -243,6 +243,7 @@ detached at `e8cd16eb490332924dfa2492097219f181765933`, equal to
 
 ### Root (`quasi_develop`)
 
+- `2540eff Refresh v2.1 pending root commits`
 - `4f2905d Fix v2.1 report paths and source locations`
 - `e533ff8 List v2.1 report in push commands`
 - `11d0c8b Report v2.1 GSR composition gates`

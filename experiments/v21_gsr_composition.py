@@ -902,10 +902,9 @@ def _graph_stage(task: str, watch: RSSWatch) -> dict:
 
 
 def stage_graph(task: str, watch: RSSWatch) -> dict:
-    result = _graph_stage(task, watch)
-    if not result["passed"]:
-        raise RuntimeError(f"v2.1 A0 graph gates failed for {task}; training must not start")
-    return result
+    # Persist and print every gate result even when one fails. The ordered run
+    # driver performs the cross-task training stop after both A0 audits.
+    return _graph_stage(task, watch)
 
 
 def stage_summarize() -> dict:
@@ -968,6 +967,8 @@ def main() -> int:
     else:
         result = stage_summarize()
     print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False), flush=True)
+    if args.stage == "graph" and not result["passed"]:
+        return 4
     return 0
 
 

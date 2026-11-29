@@ -20,20 +20,28 @@ run_prep_task() {
   "$RUN_STAGE" "${task}-dtheta" "$out" -- "$PY" "$ROOT/experiments/v21_gsr_composition.py" \
     --stage dtheta --task "$task"
   if ! grep -q '"passed": true' "$out/dtheta/summary.json"; then
-    echo "$task d_theta gate failed; graph and all training stages are stopped." >&2
-    exit 4
+    echo "$task d_theta gate failed; recording the remaining A0 graph gates. Training remains blocked." >&2
   fi
-  "$RUN_STAGE" "${task}-graph" "$out" -- "$PY" "$ROOT/experiments/v21_gsr_composition.py" \
-    --stage graph --task "$task"
+  if ! "$RUN_STAGE" "${task}-graph" "$out" -- "$PY" "$ROOT/experiments/v21_gsr_composition.py" \
+      --stage graph --task "$task"; then
+    echo "$task graph gate failed; preserving its gate report. Training remains blocked." >&2
+  fi
+}
+
+require_all_a0_gates() {
+  for task in can square; do
+    local out=$ROOT/outputs/robomimic/${task}_mh/v21
+    if ! grep -q '"passed": true' "$out/graph/gates.json"; then
+      echo "$task A0 gates did not pass; actor training is stopped." >&2
+      return 4
+    fi
+  done
 }
 
 run_train() {
   local task=$1 condition=$2
   local out=$ROOT/outputs/robomimic/${task}_mh/v21
-  if ! grep -q '"passed": true' "$out/graph/gates.json"; then
-    echo "$task A0 graph gates have not passed; training is stopped." >&2
-    exit 4
-  fi
+  require_all_a0_gates
 
   local common=(
     --seed=0 --env_name="${task}-mh-low_dim" --task_mode=robomimic
@@ -85,6 +93,7 @@ case "$STAGE" in
   a0)
     run_prep_task can
     run_prep_task square
+    require_all_a0_gates
     ;;
   can-bc) run_train can BC ;;
   can-gsr) run_train can GSR ;;
@@ -99,6 +108,7 @@ case "$STAGE" in
   all)
     run_prep_task can
     run_prep_task square
+    require_all_a0_gates
     run_train can BC
     run_train can GSR
     run_train can GRAPH

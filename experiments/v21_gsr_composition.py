@@ -678,7 +678,7 @@ def _graph_stage(task: str, watch: RSSWatch) -> dict:
     for row in np.flatnonzero(continuation_rows):
         end = int(row + H)
         if np.isfinite(cost[end]):
-            continuation_exponents.append(abs((-math.log(max(float(y[row]), 1e-38)) / math.log(GAMMA))
+            continuation_exponents.append(abs((math.log(max(float(y[row]), 1e-38)) / math.log(GAMMA))
                                               - (H + float(cost[end]))))
 
     # GSR retrieval-only weights: all chunk nodes retrieve their self plus K

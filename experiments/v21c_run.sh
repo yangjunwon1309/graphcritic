@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT=/home/url/graphcritic
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+ROOT=${GRAPHCRITIC_ROOT:-$(cd -- "$SCRIPT_DIR/.." && pwd)}
 PY=$ROOT/.pixi/envs/bench/bin/python
 DQC=$ROOT/third_party/dqc
 DRIVER=$ROOT/experiments/v21c_run_stage.sh

@@ -1,0 +1,769 @@
+#!/usr/bin/env python3
+"""v2.1.1a Square grasp-attempt EDA, rollouts, candidate audit, and verifier."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import pickle
+import sys
+import time
+from pathlib import Path
+
+import h5py
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "outputs/robomimic/square_mh/v2.1.1a"
+SOURCE = Path.home() / ".robomimic/square/mh/low_dim_v15.hdf5"
+SUBSET = ROOT / "outputs/robomimic/square_mh/v21/data/gsr_subset.hdf5"
+RUN_ROOT = ROOT / "outputs/robomimic/square_mh/v21d/runs/BC_AdaLN_W512/seed0"
+EXPECTED_SOURCE = "da7dee0b6da49feae81dbde8fc6508660788e2131098f72ca44f60528405172d"
+EXPECTED_SUBSET = "52be627d2294b28e8137a4d2996db83b0b51164a690b0971bc4647b26bffd515"
+EXPECTED_PARAMS = 3_966_064
+CHECKPOINTS = (50_000, 300_000)
+ROLLOUT_SEEDS = tuple(range(2000, 2050))
+EXISTING_SEEDS = set(range(0, 50)) | set(range(1000, 1050))
+OBS_KEYS = ("robot0_eef_pos", "robot0_eef_quat", "robot0_gripper_qpos", "object")
+
+
+def _sha(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _write(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n")
+    tmp.replace(path)
+
+
+def _demo_names(group) -> list[str]:
+    return sorted(group.keys(), key=lambda name: int(name.removeprefix("demo_")))
+
+
+def _decode(value) -> str:
+    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
+
+
+def _masks(source) -> dict[str, list[str]]:
+    return {q: [_decode(x) for x in source[f"mask/{q}"][:]] for q in ("better", "okay", "worse")}
+
+
+def _quat_angle(q) -> float:
+    q = np.asarray(q, dtype=np.float64)
+    norm = float(np.linalg.norm(q))
+    if norm <= 1e-12 or not np.isfinite(norm):
+        return float("nan")
+    return float(2.0 * np.arccos(np.clip(abs(q[3] / norm), 0.0, 1.0)))
+
+
+def detect_attempts(actions, observations, next_observations=None) -> list[dict]:
+    """Detect close-onset attempts; states[t] is the observation before action[t]."""
+    a = np.asarray(actions, dtype=np.float32)
+    obs = np.asarray(observations, dtype=np.float32)
+    if next_observations is None:
+        states = obs
+    else:
+        nxt = np.asarray(next_observations, dtype=np.float32)
+        states = np.concatenate((obs[:1], nxt), axis=0) if len(obs) else obs
+    n = len(a)
+    if len(obs) != n or (next_observations is not None and len(states) != n + 1):
+        raise ValueError("actions and observations are not aligned")
+    attempts = []
+    i = 1
+    while i < n:
+        if a[i, 6] <= 0.0 or a[i - 1, 6] > 0.0 or i + 2 >= n or not np.all(a[i:i + 3, 6] > 0.0):
+            i += 1
+            continue
+        tc = i
+        end = min(n - 1, tc + 39)
+        reopen = None
+        for j in range(tc + 1, min(n - 2, tc + 39) + 1):
+            if np.all(a[j:j + 3, 6] <= 0.0):
+                reopen = j
+                end = j - 1
+                break
+        base_z = float(states[tc, 18])
+        observed_states = states[tc + 1:min(end + 2, len(states)), 18]
+        lift_hits = np.flatnonzero(observed_states >= base_z + 0.02)
+        success = bool(len(lift_hits))
+        attempts.append({
+            "tc": int(tc), "end": int(end), "reopen_start": reopen,
+            "success": success,
+            "success_state": int(tc + 1 + lift_hits[0]) if success else None,
+            "relative_position": np.asarray(states[tc, 9:12], dtype=np.float32).tolist(),
+            "relative_rotation_angle_rad": _quat_angle(states[tc, 12:16]),
+            "tc_world_nut_z_m": base_z,
+        })
+        i = tc + 3
+    return attempts
+
+
+def _raw_demo(group) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    obs = np.concatenate([np.asarray(group[f"obs/{key}"], dtype=np.float32) for key in OBS_KEYS], axis=-1)
+    nxt = np.concatenate([np.asarray(group[f"next_obs/{key}"], dtype=np.float32) for key in OBS_KEYS], axis=-1)
+    actions = np.asarray(group["actions"], dtype=np.float32)
+    if obs.shape[1] != 23 or actions.shape[1] != 7 or len(obs) != len(nxt) or len(obs) != len(actions):
+        raise ValueError(f"unexpected Square HDF5 row shape for {group.name}")
+    return obs, nxt, actions
+
+
+def _attempt_stats(rows: list[dict]) -> dict:
+    successes = [r for r in rows if r["success"]]
+    failures = [r for r in rows if not r["success"]]
+    return {
+        "close_events": len(rows), "successful_attempts": len(successes), "failed_attempts": len(failures),
+        "demos_with_failed_attempt": int(sum(bool(r["failed_attempts"]) for r in rows)),
+        "attempts_per_demo": [int(r["attempt_count"]) for r in rows],
+        "attempts_per_demo_p10_p50_p90": [float(x) for x in np.percentile(
+            [r["attempt_count"] for r in rows], [10, 50, 90]
+        )] if rows else [None, None, None],
+        "relative_position_m_p10_p50_p90_success": _quantiles(
+            [a["relative_position"] for d in rows for a in d["attempts"] if a["success"]], vector=True
+        ),
+        "relative_position_m_p10_p50_p90_failure": _quantiles(
+            [a["relative_position"] for d in rows for a in d["attempts"] if not a["success"]], vector=True
+        ),
+        "relative_rotation_angle_rad_p10_p50_p90_success": _quantiles(
+            [a["relative_rotation_angle_rad"] for d in rows for a in d["attempts"] if a["success"]]
+        ),
+        "relative_rotation_angle_rad_p10_p50_p90_failure": _quantiles(
+            [a["relative_rotation_angle_rad"] for d in rows for a in d["attempts"] if not a["success"]]
+        ),
+    }
+
+
+def _quantiles(values, vector=False):
+    if not values:
+        return [None, None, None] if not vector else [[None] * 3 for _ in range(3)]
+    a = np.asarray(values, dtype=np.float64)
+    if vector:
+        return np.quantile(a, [0.1, 0.5, 0.9], axis=0).T.tolist()
+    return [float(x) for x in np.quantile(a, [0.1, 0.5, 0.9])]
+
+
+def _episode_source_rows():
+    with h5py.File(SOURCE, "r") as src, h5py.File(SUBSET, "r") as sub:
+        names = _demo_names(src["data"])
+        masks = _masks(src)
+        quality = {name: q for q, demos in masks.items() for name in demos}
+        subset_names = set(_demo_names(sub["data"]))
+        records = []
+        for name in names:
+            obs, nxt, actions = _raw_demo(src[f"data/{name}"])
+            attempts = detect_attempts(actions, obs, nxt)
+            records.append({
+                "demo": name, "quality": quality[name], "in_wo50_subset": name in subset_names,
+                "attempt_count": len(attempts), "failed_attempts": sum(not a["success"] for a in attempts),
+                "attempts": attempts,
+            })
+        return records, masks, subset_names
+
+
+def gate0() -> int:
+    from v21c_diagnostics import _config_agent
+    source_hash = _sha(SOURCE)
+    subset_hash = _sha(SUBSET)
+    run_dir = _find_run_dir()
+    checkpoints = {}
+    for step in CHECKPOINTS:
+        path = run_dir / f"params_{step}.pkl"
+        agent, flags, fields, _ = _config_agent("square", "adaln_zero", run_dir, step)
+        ema = agent.ema_actor_params
+        param_count = int(sum(np.prod(np.shape(x), dtype=np.int64) for x in __import__("jax").tree_util.tree_leaves(ema)))
+        checkpoints[str(step)] = {
+            "path": str(path.resolve()), "sha256": _sha(path), "restored": True,
+            "actor_type": flags["agent"].get("actor_type"), "ema_present": ema is not None,
+            "ema_parameter_count": param_count, "expected_parameter_count": EXPECTED_PARAMS,
+            "passed": bool(ema is not None and param_count == EXPECTED_PARAMS
+                            and flags["agent"].get("actor_type") == "adaln_zero"),
+        }
+        del agent, fields
+    record = {
+        "schema_version": "robomimic_v211a_gate0_v1", "source_path": str(SOURCE.resolve()),
+        "source_sha256": source_hash, "source_expected_sha256": EXPECTED_SOURCE,
+        "subset_path": str(SUBSET.resolve()), "subset_sha256": subset_hash,
+        "subset_expected_sha256": EXPECTED_SUBSET, "run_dir": str(run_dir.resolve()),
+        "checkpoints": checkpoints,
+        "passed": bool(source_hash == EXPECTED_SOURCE and subset_hash == EXPECTED_SUBSET
+                        and all(x["passed"] for x in checkpoints.values())),
+    }
+    _write(OUT / "g0.json", record)
+    print(json.dumps(record, indent=2), flush=True)
+    return 0 if record["passed"] else 4
+
+
+def _find_run_dir() -> Path:
+    candidates = sorted(p.parent for p in RUN_ROOT.rglob("flags.json")
+                        if all((p.parent / f"params_{s}.pkl").is_file() for s in CHECKPOINTS))
+    if len(candidates) != 1:
+        raise RuntimeError(f"expected one Square v2.1d run with 50k and 300k checkpoints; found {candidates}")
+    return candidates[0]
+
+
+def e1() -> int:
+    g0_path = OUT / "g0.json"
+    if not g0_path.is_file() or not json.loads(g0_path.read_text())["passed"]:
+        raise RuntimeError("G0 must pass before E1")
+    records, masks, subset_names = _episode_source_rows()
+    groups = {}
+    for quality in ("worse", "okay", "better"):
+        groups[f"all_{quality}"] = [r for r in records if r["quality"] == quality]
+        groups[f"wo50_{quality}"] = [r for r in records if r["quality"] == quality and r["in_wo50_subset"]]
+    e1_result = {name: _attempt_stats(rows) for name, rows in groups.items()}
+    subset_mismatch = [r["demo"] for r in records if r["in_wo50_subset"] and not any(a["success"] for a in r["attempts"])]
+    rng_demo = np.random.default_rng(0)
+    subset_order = np.asarray(sorted(subset_names, key=lambda n: int(n.removeprefix("demo_"))), dtype=object)
+    perm = rng_demo.permutation(len(subset_order))
+    held_n = int(round(0.2 * len(subset_order)))
+    held = set(subset_order[perm[:held_n]].tolist())
+    train = set(subset_order[perm[held_n:]].tolist())
+    rng_roll = np.random.default_rng(0)
+    rollout_ids = [f"{step}:{seed}" for step in CHECKPOINTS for seed in ROLLOUT_SEEDS]
+    roll_perm = rng_roll.permutation(len(rollout_ids))
+    roll_held = set(rollout_ids[i] for i in roll_perm[:len(rollout_ids) // 2])
+    roll_train = set(rollout_ids) - roll_held
+    g2 = {
+        "demo_count": len(subset_names), "demo_train_count": len(train), "demo_validation_count": len(held),
+        "demo_splits_disjoint": not bool(train & held),
+        "rollout_episode_count": len(rollout_ids), "rollout_train_count": len(roll_train),
+        "rollout_validation_count": len(roll_held), "rollout_splits_disjoint": not bool(roll_train & roll_held),
+        "rollout_seeds": list(ROLLOUT_SEEDS), "existing_rollout_seeds": sorted(EXISTING_SEEDS),
+        "rollout_seed_overlap": sorted(set(ROLLOUT_SEEDS) & EXISTING_SEEDS),
+        "passed": bool(not (train & held) and not (roll_train & roll_held)
+                        and not (set(ROLLOUT_SEEDS) & EXISTING_SEEDS)),
+    }
+    result = {
+        "schema_version": "robomimic_v211a_e1_v1", "detection_rule": {
+            "close": "action[6] transitions <=0 to >0 and remains >0 for 3 frames",
+            "window": "tc through frame before 3 consecutive <=0 actions, capped at 40 frames",
+            "success": "any world nut z in obs[18] reaches z(tc)+0.02m during window",
+            "relative_pose": "obs[9:12], relative quaternion obs[12:16], xyzw",
+        },
+        "quality_counts": {q: len(masks[q]) for q in ("worse", "okay", "better")},
+        "wo50_subset_counts": {q: sum(r["in_wo50_subset"] and r["quality"] == q for r in records)
+                                for q in ("worse", "okay", "better")},
+        "groups": e1_result, "g1_subset": {"demos_checked": len(subset_names),
+            "mismatching_demos": sorted(subset_mismatch), "passed": not subset_mismatch},
+        "g2": g2,
+        "demo_split": {"train": sorted(train), "validation": sorted(held)},
+        "rollout_split": {"train": sorted(roll_train), "validation": sorted(roll_held)},
+    }
+    _write(OUT / "e1.json", result)
+    print(json.dumps({k: v for k, v in result.items() if k not in ("demo_split", "rollout_split")}, indent=2), flush=True)
+    return 0 if result["g1_subset"]["passed"] and g2["passed"] else 4
+
+
+def _success_info(info) -> bool:
+    if not isinstance(info, dict):
+        return False
+    if float(info.get("success", 0.0) or 0.0) > 0:
+        return True
+    return any(_success_info(v) for v in info.values() if isinstance(v, dict))
+
+
+def _load_actor(step: int):
+    from v21c_diagnostics import _config_agent
+    run_dir = _find_run_dir()
+    agent, flags, fields, _ = _config_agent("square", "adaln_zero", run_dir, step)
+    if flags["agent"].get("actor_type") != "adaln_zero":
+        raise ValueError("checkpoint actor_type is not adaln_zero")
+    del fields
+    return agent, flags, run_dir
+
+
+def _p4_summary(nut_pos, peg_pos, success_trace) -> dict:
+    p = np.asarray(nut_pos, dtype=np.float64)
+    peg = np.asarray(peg_pos, dtype=np.float64)
+    gap = np.linalg.norm(p[:, :2] - peg[:, :2], axis=1)
+    initial_z = float(p[0, 2]) if len(p) else 0.0
+    lift = np.flatnonzero(p[:, 2] >= initial_z + 0.02)
+    near = np.flatnonzero(gap < 0.03)
+    success = bool(np.any(success_trace))
+    raised = bool(len(lift))
+    category = "success" if success else ("grasp_failure" if not raised else
+                ("transport_failure" if not len(near) else "insertion_failure"))
+    drop = bool(len(lift) and np.any(p[lift[0]:, 2] < initial_z + 0.01))
+    return {"success": success, "raised": raised, "ever_near_peg": bool(len(near)),
+            "category": category, "drop_after_lift_below_1cm": drop,
+            "first_lift_step": int(lift[0] + 1) if len(lift) else None,
+            "first_peg_3cm_step": int(near[0] + 1) if len(near) else None}
+
+
+def e2(step: int) -> int:
+    e1_data = json.loads((OUT / "e1.json").read_text())
+    if not e1_data["g1_subset"]["passed"] or not e1_data["g2"]["passed"]:
+        raise RuntimeError("G1 subset and G2 must pass before E2")
+    import jax
+    import jax.numpy as jnp
+    from utils.robomimic import make_robomimic_env
+
+    agent, _, run_dir = _load_actor(step)
+    env = make_robomimic_env("square", seed=0, dataset_type="mh")
+    suite = env.env.env
+    peg_id = int(suite.peg1_body_id)
+    episode_rows = []
+    epi_dir = OUT / "rollouts" / str(step)
+    epi_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        for seed in ROLLOUT_SEEDS:
+            obs, _ = env.reset(options={"seed": int(seed)})
+            rng = jax.random.PRNGKey(int(seed))
+            queue = []
+            decision = 0
+            obs_rows, next_rows, action_rows = [], [], []
+            chunks, chunk_steps = [], []
+            nut_pos, nut_quat, peg_pos, rewards, success_rows = [], [], [], [], []
+            done = False
+            info = {}
+            while not done and len(action_rows) < 400:
+                if not queue:
+                    rng, key = jax.random.split(rng)
+                    chunk = np.asarray(jax.device_get(agent.sample_actions(
+                        observations=jnp.asarray(obs, dtype=jnp.float32), goals=None, seed=key,
+                        best_of_n_override=1,
+                    )), dtype=np.float32).reshape(5, 7)
+                    queue = [x.copy() for x in chunk]
+                    decision += 1
+                within = 5 - len(queue)
+                action = np.clip(queue.pop(0), -1.0, 1.0).astype(np.float32)
+                next_obs, reward, terminated, truncated, info = env.step(action)
+                done = bool(terminated or truncated)
+                obs_rows.append(np.asarray(obs, dtype=np.float32))
+                next_rows.append(np.asarray(next_obs, dtype=np.float32))
+                action_rows.append(action)
+                chunks.append(decision - 1)
+                chunk_steps.append(within)
+                nut_pos.append(np.asarray(next_obs[16:19], dtype=np.float32))
+                nut_quat.append(np.asarray(next_obs[19:23], dtype=np.float32))
+                peg_pos.append(np.asarray(suite.sim.data.body_xpos[peg_id], dtype=np.float32).copy())
+                rewards.append(float(reward))
+                success_rows.append(bool(float(reward) > 0.0 or _success_info(info)))
+                obs = next_obs
+            arrays = {
+                "observations": np.asarray(obs_rows, dtype=np.float32),
+                "next_observations": np.asarray(next_rows, dtype=np.float32),
+                "actions": np.asarray(action_rows, dtype=np.float32),
+                "chunk_number": np.asarray(chunks, dtype=np.int32),
+                "chunk_step": np.asarray(chunk_steps, dtype=np.int8),
+                "nut_position": np.asarray(nut_pos, dtype=np.float32),
+                "nut_quaternion_xyzw": np.asarray(nut_quat, dtype=np.float32),
+                "peg_position": np.asarray(peg_pos, dtype=np.float32),
+                "reward": np.asarray(rewards, dtype=np.float32),
+                "success": np.asarray(success_rows, dtype=np.bool_),
+                "reset_seed": np.asarray(seed, dtype=np.int32),
+                "checkpoint_step": np.asarray(step, dtype=np.int32),
+            }
+            path = epi_dir / f"episode_{seed}.npz"
+            np.savez_compressed(path, **arrays)
+            attempts = detect_attempts(arrays["actions"], arrays["observations"], arrays["next_observations"])
+            p4 = _p4_summary(arrays["nut_position"], arrays["peg_position"], arrays["success"])
+            row = {"checkpoint_step": step, "reset_seed": seed, "frames": len(action_rows),
+                   "attempt_count": len(attempts), "successful_attempts": sum(a["success"] for a in attempts),
+                   "failed_attempts": sum(not a["success"] for a in attempts), "attempts": attempts,
+                   "p4": p4, "npz": str(path.relative_to(ROOT))}
+            episode_rows.append(row)
+            print(f"E2 step={step} seed={seed} category={p4['category']} attempts={len(attempts)} "
+                  f"successful_attempts={row['successful_attempts']} frames={len(action_rows)}", flush=True)
+    finally:
+        close = getattr(env, "close", None)
+        if callable(close):
+            close()
+    grasp_mismatch = [r["reset_seed"] for r in episode_rows
+                      if r["p4"]["category"] == "grasp_failure" and r["successful_attempts"] != 0]
+    success_mismatch = [r["reset_seed"] for r in episode_rows
+                        if r["p4"]["category"] == "success" and r["successful_attempts"] < 1]
+    result = {
+        "schema_version": "robomimic_v211a_e2_v1", "checkpoint_step": step,
+        "checkpoint": str((run_dir / f"params_{step}.pkl").resolve()), "ema_actor": True,
+        "reset_seeds": list(ROLLOUT_SEEDS), "horizon": 400, "episodes": episode_rows,
+        "episode_category_counts": {key: sum(r["p4"]["category"] == key for r in episode_rows)
+                                     for key in ("success", "grasp_failure", "transport_failure", "insertion_failure")},
+        "transport_failures_with_drop": sum(r["p4"]["category"] == "transport_failure" and
+                                             r["p4"]["drop_after_lift_below_1cm"] for r in episode_rows),
+        "G1_rollout_success_without_successful_attempt": success_mismatch,
+        "G1_grasp_failure_with_successful_attempt": grasp_mismatch,
+    }
+    result["G1_passed"] = not success_mismatch and not grasp_mismatch
+    _write(OUT / "rollouts" / f"step_{step}.json", result)
+    return 0 if result["G1_passed"] else 4
+
+
+def g1_rollout_gate() -> int:
+    records = [json.loads((OUT / "rollouts" / f"step_{step}.json").read_text()) for step in CHECKPOINTS]
+    mismatch = {str(r["checkpoint_step"]): {
+        "success_without_successful_attempt": r["G1_rollout_success_without_successful_attempt"],
+        "grasp_failure_with_successful_attempt": r["G1_grasp_failure_with_successful_attempt"],
+    } for r in records if not r["G1_passed"]}
+    result = {"schema_version": "robomimic_v211a_gates_v1", "G0": json.loads((OUT / "g0.json").read_text()),
+              "G1_subset": json.loads((OUT / "e1.json").read_text())["g1_subset"],
+              "G1_rollout": {str(r["checkpoint_step"]): {"passed": r["G1_passed"],
+                    "success_without_successful_attempt": r["G1_rollout_success_without_successful_attempt"],
+                    "grasp_failure_with_successful_attempt": r["G1_grasp_failure_with_successful_attempt"]}
+                    for r in records},
+              "G2": json.loads((OUT / "e1.json").read_text())["g2"], "mismatches": mismatch,
+              "passed": bool(all(r["G1_passed"] for r in records)
+                              and json.loads((OUT / "g0.json").read_text())["passed"]
+                              and json.loads((OUT / "e1.json").read_text())["g1_subset"]["passed"]
+                              and json.loads((OUT / "e1.json").read_text())["g2"]["passed"])}
+    _write(OUT / "gates.json", result)
+    print(json.dumps(result, indent=2), flush=True)
+    return 0 if result["passed"] else 4
+
+
+def e3(step: int) -> int:
+    import jax
+    import jax.numpy as jnp
+
+    agent, _, _ = _load_actor(step)
+    state_rows = []
+    state_candidates = []
+    state_meta = []
+    state_obs = []
+    for seed in ROLLOUT_SEEDS:
+        path = OUT / "rollouts" / str(step) / f"episode_{seed}.npz"
+        with np.load(path, allow_pickle=False) as z:
+            obs, next_obs, actions = z["observations"], z["next_observations"], z["actions"]
+            chunks, chunk_steps = z["chunk_number"], z["chunk_step"]
+        attempts = detect_attempts(actions, obs, next_obs)
+        for attempt_idx, attempt in enumerate(attempts):
+            tc = attempt["tc"]
+            decision_rows = [int(t) for t in range(max(0, tc - 10), tc + 1)
+                             if t < len(chunks) and chunk_steps[t] == 0]
+            for start in decision_rows:
+                decision = int(chunks[start])
+                key = jax.random.PRNGKey(0)
+                key = jax.random.fold_in(key, int(step))
+                key = jax.random.fold_in(key, int(seed))
+                key = jax.random.fold_in(key, int(start))
+                noise = jax.random.normal(key, (32, int(agent.config["actor_action_dim"])), dtype=jnp.float32)
+                repeated = jnp.broadcast_to(jnp.asarray(obs[start], dtype=jnp.float32), (32, 23))
+                params = {**agent.network.params, "modules_actor_bc": agent.ema_actor_params}
+                acts = np.asarray(jax.device_get(agent.compute_flow_actions(repeated, noise, actor_params=params)),
+                                  dtype=np.float32).reshape(32, 16, 7)[:, :5]
+                executed = np.zeros((5, 7), dtype=np.float32)
+                count = min(5, len(actions) - start)
+                executed[:count] = actions[start:start + count]
+                flat_exec = executed.reshape(-1)
+                distance = float(np.min(np.linalg.norm(acts.reshape(32, -1) - flat_exec[None, :], axis=1)))
+                state_id = len(state_rows)
+                state_rows.append({
+                    "state_id": state_id, "reset_seed": seed, "episode_key": f"{step}:{seed}",
+                    "attempt_index": attempt_idx, "attempt_success": bool(attempt["success"]),
+                    "tc": tc, "chunk_start_frame": start, "chunk_number": decision,
+                    "position_action_dim_std_mean": float(np.std(acts[:, :, :3], axis=0).mean()),
+                    "sum_position_action_dim_std_mean": float(np.std(acts[:, :, :3].sum(axis=1), axis=0).mean()),
+                    "closing_candidate_fraction": float(np.mean(np.any(acts[:, :, 6] > 0.0, axis=1))),
+                    "nearest_executed_chunk_l2": distance,
+                })
+                state_obs.append(obs[start].copy())
+                state_candidates.append(acts.copy())
+    npz = OUT / "candidate_states" / f"step_{step}.npz"
+    npz.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(npz, observations=np.asarray(state_obs, dtype=np.float32),
+                        candidates=np.asarray(state_candidates, dtype=np.float32),
+                        success=np.asarray([r["attempt_success"] for r in state_rows], dtype=np.bool_),
+                        episode_key=np.asarray([r["episode_key"] for r in state_rows]),
+                        reset_seed=np.asarray([r["reset_seed"] for r in state_rows], dtype=np.int32),
+                        state_id=np.arange(len(state_rows), dtype=np.int32))
+    summary = {}
+    for label, success in (("successful_attempt_states", True), ("failed_attempt_states", False)):
+        rows = [r for r in state_rows if r["attempt_success"] == success]
+        summary[label] = {"decision_states": len(rows),
+            "position_action_dim_std_mean": _mean([r["position_action_dim_std_mean"] for r in rows]),
+            "sum_position_action_dim_std_mean": _mean([r["sum_position_action_dim_std_mean"] for r in rows]),
+            "closing_candidate_fraction": _mean([r["closing_candidate_fraction"] for r in rows]),
+            "nearest_executed_chunk_l2": _mean([r["nearest_executed_chunk_l2"] for r in rows])}
+    result = {"schema_version": "robomimic_v211a_e3_v1", "checkpoint_step": step,
+              "candidate_count": 32, "states": state_rows, "groups": summary,
+              "state_archive": str(npz.relative_to(ROOT)),
+              "definitions": {"position_std": "mean over first-five time positions and xyz dimensions of candidate std",
+                  "summed_position_std": "mean over xyz dimensions of std across candidates after summing the five xyz action vectors",
+                  "nearest_distance": "minimum Euclidean distance in flattened first-five 35-D action space"}}
+    _write(OUT / "candidate_states" / f"step_{step}.json", result)
+    print(json.dumps({k: v for k, v in result.items() if k != "states"}, indent=2), flush=True)
+    return 0
+
+
+def _mean(values):
+    return float(np.mean(values)) if values else None
+
+
+def _features(obs, actions, tc):
+    rows = []
+    labels = []
+    ids = []
+    for i, attempt in enumerate(tc):
+        lo = max(0, int(attempt["tc"]) - 10)
+        hi = int(attempt["tc"])
+        for t in range(lo, hi + 1):
+            chunk = np.zeros((5, 7), dtype=np.float32)
+            take = min(5, len(actions) - t)
+            if take > 0:
+                chunk[:take] = actions[t:t + take]
+            rows.append(np.concatenate((obs[t].astype(np.float32), chunk.reshape(-1))))
+            labels.append(float(attempt["success"]))
+            ids.append(i)
+    return (np.asarray(rows, dtype=np.float32).reshape(-1, 58),
+            np.asarray(labels, dtype=np.float32), np.asarray(ids, dtype=np.int32))
+
+
+def _demo_feature_records(names: set[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    feats, ys, attempt_ids = [], [], []
+    next_id = 0
+    with h5py.File(SOURCE, "r") as src:
+        for name in sorted(names, key=lambda n: int(n.removeprefix("demo_"))):
+            obs, nxt, actions = _raw_demo(src[f"data/{name}"])
+            attempts = detect_attempts(actions, obs, nxt)
+            x, y, ids = _features(obs, actions, attempts)
+            if len(x):
+                feats.append(x); ys.append(y); attempt_ids.append(ids + next_id)
+            next_id += len(attempts)
+    if not feats:
+        return np.empty((0, 58), np.float32), np.empty(0, np.float32), np.empty(0, np.int32)
+    return np.concatenate(feats), np.concatenate(ys), np.concatenate(attempt_ids)
+
+
+def _rollout_feature_records(episode_keys: set[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    feats, ys, attempt_ids = [], [], []
+    next_id = 0
+    for step in CHECKPOINTS:
+        for seed in ROLLOUT_SEEDS:
+            key = f"{step}:{seed}"
+            if key not in episode_keys:
+                continue
+            with np.load(OUT / "rollouts" / str(step) / f"episode_{seed}.npz", allow_pickle=False) as z:
+                obs, nxt, actions = z["observations"], z["next_observations"], z["actions"]
+            attempts = detect_attempts(actions, obs, nxt)
+            x, y, ids = _features(obs, actions, attempts)
+            if len(x):
+                feats.append(x); ys.append(y); attempt_ids.append(ids + next_id)
+            next_id += len(attempts)
+    if not feats:
+        return np.empty((0, 58), np.float32), np.empty(0, np.float32), np.empty(0, np.int32)
+    return np.concatenate(feats), np.concatenate(ys), np.concatenate(attempt_ids)
+
+
+def _datasets():
+    e1_data = json.loads((OUT / "e1.json").read_text())
+    if not json.loads((OUT / "gates.json").read_text())["passed"]:
+        raise RuntimeError("G0/G1/G2 must pass before verifier training")
+    split = e1_data["demo_split"]
+    all_subset = set(split["train"]) | set(split["validation"])
+    train_demos = set(split["train"])
+    held_demos = set(split["validation"])
+    with h5py.File(SOURCE, "r") as src:
+        masks = _masks(src)
+    outside = (set(masks["okay"]) | set(masks["better"])) - all_subset
+    expected_outside = 150
+    if len(outside) != expected_outside:
+        raise ValueError(f"expected {expected_outside} outside-subset okay/better demos, found {len(outside)}")
+    x_train_d, y_train_d, id_train_d = _demo_feature_records(train_demos)
+    x_a, y_a, id_a = _demo_feature_records(held_demos)
+    x_c, y_c, id_c = _demo_feature_records(outside)
+    rollout_split = e1_data["rollout_split"]
+    x_rb, y_rb, id_rb = _rollout_feature_records(set(rollout_split["validation"]))
+    x_rt, y_rt, id_rt = _rollout_feature_records(set(rollout_split["train"]))
+    return {
+        "train_demo": (x_train_d, y_train_d, id_train_d), "demo_validation": (x_a, y_a, id_a),
+        "outside_validation": (x_c, y_c, id_c), "rollout_train": (x_rt, y_rt, id_rt),
+        "rollout_validation": (x_rb, y_rb, id_rb),
+    }
+
+
+def _attempt_counts(y, ids):
+    labels = {}
+    for yy, ii in zip(y, ids, strict=True):
+        labels[int(ii)] = bool(yy > 0.5)
+    return {"positive_attempts": int(sum(labels.values())),
+            "negative_attempts": int(len(labels) - sum(labels.values())), "rows": int(len(y))}
+
+
+def _auc(y, scores):
+    y = np.asarray(y, dtype=np.bool_)
+    if not np.any(y) or np.all(y):
+        return None
+    from scipy.stats import rankdata
+    ranks = rankdata(np.asarray(scores, dtype=np.float64), method="average")
+    n_pos = int(np.count_nonzero(y)); n_neg = len(y) - n_pos
+    return float((ranks[y].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
+
+
+def _predict(params, x, mean, std, apply_fn):
+    x = np.asarray(x, dtype=np.float32)
+    out = []
+    for lo in range(0, len(x), 4096):
+        batch = x[lo:lo + 4096].copy()
+        batch[:, :23] = (batch[:, :23] - mean) / std
+        logits = np.asarray(apply_fn(params, batch), dtype=np.float32).reshape(-1)
+        out.append(1.0 / (1.0 + np.exp(-np.clip(logits, -40.0, 40.0))))
+    return np.concatenate(out) if out else np.empty(0, dtype=np.float32)
+
+
+def verifier(variant: str) -> int:
+    import jax
+    import jax.numpy as jnp
+    import optax
+    from flax import linen as nn
+
+    data = _datasets()
+    x_demo, y_demo, id_demo = data["train_demo"]
+    if variant == "v1":
+        x_train, y_train, ids_train = x_demo, y_demo, id_demo
+    else:
+        x_roll, y_roll, id_roll = data["rollout_train"]
+        offset = int(id_demo.max() + 1) if len(id_demo) else 0
+        x_train = np.concatenate((x_demo, x_roll))
+        y_train = np.concatenate((y_demo, y_roll))
+        ids_train = np.concatenate((id_demo, id_roll + offset))
+    if len(x_train) == 0 or len(np.unique(y_train)) != 2:
+        raise ValueError(f"{variant}: training rows must include both successful and failed attempts")
+    mean = x_train[:, :23].mean(axis=0, dtype=np.float64).astype(np.float32)
+    std = x_train[:, :23].std(axis=0, dtype=np.float64).astype(np.float32)
+    std[std < 1e-6] = 1.0
+    x_train_std = x_train.copy()
+    x_train_std[:, :23] = (x_train_std[:, :23] - mean) / std
+    class_count = np.bincount(y_train.astype(np.int32), minlength=2).astype(np.float32)
+    row_weights = (len(y_train) / (2.0 * class_count))[y_train.astype(np.int32)]
+
+    class Model(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            for _ in range(3):
+                x = nn.Dense(256)(x)
+                x = nn.LayerNorm()(x)
+                x = nn.gelu(x)
+            return nn.Dense(1)(x)[..., 0]
+
+    model = Model()
+    key = jax.random.PRNGKey(0)
+    params = model.init(key, jnp.zeros((1, 58), dtype=jnp.float32))["params"]
+    apply_fn = lambda p, x: model.apply({"params": p}, x)
+    optimizer = optax.adam(1e-3)
+    opt_state = optimizer.init(params)
+
+    @jax.jit
+    def train_step(p, state, xb, yb, wb):
+        def loss_fn(pp):
+            logits = apply_fn(pp, xb)
+            loss = optax.sigmoid_binary_cross_entropy(logits, yb)
+            return jnp.mean(loss * wb)
+        loss, grads = jax.value_and_grad(loss_fn)(p)
+        updates, state = optimizer.update(grads, state, p)
+        return optax.apply_updates(p, updates), state, loss
+
+    sample_rng = np.random.default_rng(0)
+    checkpoints = {}
+    start = time.monotonic()
+    for step in range(1, 20_001):
+        idx = sample_rng.integers(0, len(x_train_std), size=256, dtype=np.int64)
+        p, opt_state, loss = train_step(
+            params, opt_state, jnp.asarray(x_train_std[idx]), jnp.asarray(y_train[idx]),
+            jnp.asarray(row_weights[idx]),
+        )
+        params = p
+        if step in (5_000, 10_000, 15_000, 20_000):
+            jax.block_until_ready(loss)
+            checkpoints[step] = jax.tree_util.tree_map(lambda x: np.asarray(x), params)
+            print(f"{variant} step={step} loss={float(loss):.8f}", flush=True)
+
+    eval_sets = {
+        "a_subset_demo_heldout": data["demo_validation"],
+        "b_rollout_heldout": data["rollout_validation"],
+        "c_outside_okay_better": data["outside_validation"],
+    }
+    rows = {}
+    scores_by_set = {}
+    for set_name, (x, y, ids) in eval_sets.items():
+        rows[set_name] = _attempt_counts(y, ids)
+        scores_by_set[set_name] = {step: _predict(cp, x, mean, std, apply_fn) for step, cp in checkpoints.items()}
+    final_step = 20_000
+    negative_a = scores_by_set["a_subset_demo_heldout"][final_step][data["demo_validation"][1] == 0]
+    tau = float(np.quantile(negative_a, 0.9, method="higher")) if len(negative_a) else float("nan")
+    metrics = {}
+    for set_name, (x, y, ids) in eval_sets.items():
+        score = scores_by_set[set_name][final_step]
+        metrics[set_name] = {
+            **rows[set_name], "auc_by_step": {str(step): _auc(y, scores_by_set[set_name][step])
+                                               for step in checkpoints},
+            "tau": tau,
+            "success_pass_rate_at_tau": float(np.mean(score[y > 0.5] > tau)) if np.any(y > 0.5) else None,
+            "failure_pass_rate_at_tau": float(np.mean(score[y <= 0.5] > tau)) if np.any(y <= 0.5) else None,
+        }
+    cp_file = OUT / "verifier" / f"{variant}.pkl"
+    cp_file.parent.mkdir(parents=True, exist_ok=True)
+    with cp_file.open("wb") as f:
+        pickle.dump({"variant": variant, "params": checkpoints[final_step], "mean": mean, "std": std,
+                     "steps": [5000, 10000, 15000, 20000], "tau": tau,
+                     "model": "3x Dense(256)+LayerNorm+GELU, Dense(1)",
+                     "input": "23 standardized observation values + 5x7 action values"}, f,
+                    protocol=pickle.HIGHEST_PROTOCOL)
+    candidate_results = _candidate_scores(variant, checkpoints[final_step], mean, std, apply_fn, tau,
+                                          set(e1_data_key for e1_data_key in json.loads((OUT / "e1.json").read_text())
+                                              ["rollout_split"]["validation"]))
+    result = {"schema_version": "robomimic_v211a_verifier_v1", "variant": variant,
+              "training_rows": _attempt_counts(y_train, ids_train),
+              "training_step_count": 20_000, "batch_size": 256, "learning_rate": 1e-3,
+              "seed": 0, "balance_weights": [float(x) for x in class_count],
+              "standardization_mean": mean.tolist(), "standardization_std": std.tolist(),
+              "wall_seconds": time.monotonic() - start, "validation": metrics,
+              "candidate_score_confirmation": candidate_results, "checkpoint": str(cp_file.relative_to(ROOT)),
+              "candidate_note": "r > tau candidate pass is a model prediction; it is not verified by actual outcome."}
+    _write(OUT / "verifier" / f"{variant}.json", result)
+    print(json.dumps(result, indent=2), flush=True)
+    return 0
+
+
+def _candidate_scores(variant, params, mean, std, apply_fn, tau, heldout_keys):
+    output = {}
+    for step in CHECKPOINTS:
+        path = OUT / "candidate_states" / f"step_{step}.npz"
+        with np.load(path, allow_pickle=False) as z:
+            obs, cand, success, episode_key = z["observations"], z["candidates"], z["success"], z["episode_key"]
+        keep = np.asarray([str(k) in heldout_keys for k in episode_key], dtype=bool)
+        rows_by_label = {}
+        for label, val in (("successful_attempt_states", True), ("failed_attempt_states", False)):
+            ids = np.flatnonzero(keep & (success == val))
+            pass_any, pass_fraction = [], []
+            for idx in ids:
+                x = np.concatenate((np.repeat(obs[idx][None, :], 32, axis=0), cand[idx].reshape(32, 35)), axis=1)
+                scores = _predict(params, x, mean, std, apply_fn)
+                passing = scores > tau
+                pass_any.append(bool(np.any(passing)))
+                pass_fraction.append(float(np.mean(passing)))
+            rows_by_label[label] = {"decision_states": len(ids),
+                "states_with_one_or_more_r_gt_tau_fraction": _mean(pass_any),
+                "passing_candidates_fraction_mean": _mean(pass_fraction)}
+        output[str(step)] = rows_by_label
+    return output
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="stage", required=True)
+    sub.add_parser("gate0")
+    sub.add_parser("e1")
+    gate = sub.add_parser("g1-rollout")
+    for name in ("e2", "e3"):
+        p = sub.add_parser(name); p.add_argument("--checkpoint-step", type=int, choices=CHECKPOINTS, required=True)
+    p = sub.add_parser("verifier"); p.add_argument("--variant", choices=("v1", "v2"), required=True)
+    args = parser.parse_args()
+    OUT.mkdir(parents=True, exist_ok=True)
+    if args.stage == "gate0": return gate0()
+    if args.stage == "e1": return e1()
+    if args.stage == "g1-rollout": return g1_rollout_gate()
+    if args.stage == "e2": return e2(args.checkpoint_step)
+    if args.stage == "e3": return e3(args.checkpoint_step)
+    if args.stage == "verifier": return verifier(args.variant)
+    raise AssertionError(args.stage)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

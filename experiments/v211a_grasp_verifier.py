@@ -412,28 +412,196 @@ def _load_actor(step: int):
     return agent, flags, run_dir
 
 
-def _p4_summary(nut_pos, peg_pos, success_trace) -> dict:
-    p = np.asarray(nut_pos, dtype=np.float64)
+def _settling_frame(position, quaternion, *, window: int = 5) -> int | None:
+    """Match v2.0g: first frame >=1 with a quiet following five-frame pose span."""
+    p = np.asarray(position, dtype=np.float64)
+    q = np.asarray(quaternion, dtype=np.float64)
+    if p.ndim != 2 or p.shape[1] != 3 or q.shape != (len(p), 4):
+        raise ValueError("settling inputs must be aligned position and xyzw quaternion arrays")
+    for start in range(1, max(1, len(p) - window + 1)):
+        end = start + window - 1
+        if end >= len(p):
+            break
+        pos_span = float(np.max(np.linalg.norm(p[start:end + 1] - p[start], axis=1)))
+        q0 = q[start] / np.linalg.norm(q[start])
+        q_window = q[start:end + 1] / np.linalg.norm(q[start:end + 1], axis=1, keepdims=True)
+        dot = np.abs(np.sum(q_window * q0[None, :], axis=1))
+        rot_span = float(np.max(2.0 * np.arccos(np.clip(dot, 0.0, 1.0))))
+        if pos_span < 0.003 and rot_span < np.deg2rad(3.0):
+            return start
+    return None
+
+
+def _episode_pose_summary(observations, nut_pos, peg_pos, success_trace) -> dict:
+    """Classify an episode relative to its v2.0g settling height."""
+    obs = np.asarray(observations, dtype=np.float64)
+    if obs.ndim != 2 or obs.shape[1] != 23:
+        raise ValueError("episode observations must have shape (frames, 23)")
+    settle = _settling_frame(obs[:, 16:19], obs[:, 19:23])
+    z_rest = float(obs[settle, 18]) if settle is not None else None
+    post = np.asarray(nut_pos, dtype=np.float64)
     peg = np.asarray(peg_pos, dtype=np.float64)
-    gap = np.linalg.norm(p[:, :2] - peg[:, :2], axis=1)
-    initial_z = float(p[0, 2]) if len(p) else 0.0
-    lift = np.flatnonzero(p[:, 2] >= initial_z + 0.02)
-    near = np.flatnonzero(gap < 0.03)
-    success = bool(np.any(success_trace))
+    if len(post) != len(peg):
+        raise ValueError("nut and peg transition arrays must have equal length")
+    state_pos = np.concatenate((obs[:1, 16:19], post), axis=0)
+    if z_rest is None:
+        lift = np.empty(0, dtype=np.int64)
+        drop = False
+        near = np.flatnonzero(np.linalg.norm(post[:, :2] - peg[:, :2], axis=1) < 0.03)
+        success = bool(np.any(success_trace))
+        category = "no_settle"
+    else:
+        lift = np.flatnonzero(state_pos[:, 2] >= z_rest + 0.02)
+        near = np.flatnonzero(np.linalg.norm(post[:, :2] - peg[:, :2], axis=1) < 0.03)
+        success = bool(np.any(success_trace))
+        raised = bool(len(lift))
+        drop = bool(raised and np.any(state_pos[lift[0]:, 2] < z_rest + 0.01))
+        category = "success" if success else ("grasp_failure" if not raised else
+                    ("transport_failure" if drop or not len(near) else "insertion_failure"))
     raised = bool(len(lift))
-    category = "success" if success else ("grasp_failure" if not raised else
-                ("transport_failure" if not len(near) else "insertion_failure"))
-    drop = bool(len(lift) and np.any(p[lift[0]:, 2] < initial_z + 0.01))
     return {"success": success, "raised": raised, "ever_near_peg": bool(len(near)),
             "category": category, "drop_after_lift_below_1cm": drop,
-            "first_lift_step": int(lift[0] + 1) if len(lift) else None,
+            "settling_frame": settle, "z_rest_m": z_rest,
+            "first_frame_minus_z_rest_m": float(obs[0, 18] - z_rest) if z_rest is not None else None,
+            "first_lift_step": int(lift[0]) if len(lift) and lift[0] > 0 else (0 if len(lift) else None),
             "first_peg_3cm_step": int(near[0] + 1) if len(near) else None}
+
+
+def _p4_summary(nut_pos, peg_pos, success_trace, observations=None) -> dict:
+    """Use settled object height for episode labels; per-attempt labels stay unchanged."""
+    if observations is None:
+        raise ValueError("observations are required to compute the settling height")
+    return _episode_pose_summary(observations, nut_pos, peg_pos, success_trace)
+
+
+def _quantile_triplet(values):
+    array = np.asarray([x for x in values if x is not None], dtype=np.float64)
+    return ([float(x) for x in np.quantile(array, [0.1, 0.5, 0.9])] if len(array)
+            else [None, None, None])
+
+
+def reclassify_existing(step: int) -> int:
+    """Recheck saved partial rollout labels and compare settled-height metrics."""
+    import csv
+
+    g0 = json.loads((OUT / "g0.json").read_text())
+    e1 = json.loads((OUT / "e1.json").read_text())
+    summary_path = OUT / "rollouts" / f"step_{step}_partial_summary.json"
+    if not summary_path.is_file():
+        raise FileNotFoundError(f"existing partial summary is required: {summary_path}")
+    old_summary = json.loads(summary_path.read_text())
+    old_by_seed = {int(row["reset_seed"]): row for row in old_summary["episodes"]}
+    episode_rows = []
+    first_offsets, settling_frames = [], []
+    frame_records = []
+    for path in sorted((OUT / "rollouts" / str(step)).glob("episode_*.npz"),
+                       key=lambda p: int(p.stem.split("_")[-1])):
+        with np.load(path, allow_pickle=False) as z:
+            obs, nxt, actions = z["observations"], z["next_observations"], z["actions"]
+            seed = int(z["reset_seed"])
+            new_p4 = _p4_summary(z["nut_position"], z["peg_position"], z["success"], obs)
+        attempts = detect_attempts(actions, obs, nxt)
+        successful_attempts = sum(bool(a["success"]) for a in attempts)
+        old_category = old_by_seed[seed]["p4_category"]
+        row = {"reset_seed": seed, "old_category": old_category,
+               "new_category": new_p4["category"],
+               "classification_changed": old_category != new_p4["category"],
+               "settling_frame": new_p4["settling_frame"], "z_rest_m": new_p4["z_rest_m"],
+               "first_frame_minus_z_rest_m": new_p4["first_frame_minus_z_rest_m"],
+               "frames": int(len(actions)), "attempt_count": len(attempts),
+               "successful_attempts": int(successful_attempts),
+               "failed_attempts": int(len(attempts) - successful_attempts),
+               "new_category_success": new_p4["success"], "new_category_raised": new_p4["raised"],
+               "drop_after_lift_below_1cm": new_p4["drop_after_lift_below_1cm"]}
+        episode_rows.append(row)
+        if new_p4["settling_frame"] is not None:
+            first_offsets.append(new_p4["first_frame_minus_z_rest_m"])
+            settling_frames.append(new_p4["settling_frame"])
+        success_mismatch = new_p4["category"] == "success" and successful_attempts < 1
+        grasp_mismatch = new_p4["category"] == "grasp_failure" and successful_attempts != 0
+        if success_mismatch or grasp_mismatch or new_p4["category"] == "no_settle":
+            p = obs[:, 18].astype(np.float64)
+            z_rest = new_p4["z_rest_m"]
+            lift_indices = np.flatnonzero(p >= z_rest + 0.02) if z_rest is not None else np.array([], dtype=int)
+            first_lift = int(lift_indices[0]) if len(lift_indices) else None
+            for frame in range(len(obs)):
+                nut_z = float(obs[frame, 18])
+                frame_records.append({
+                    "checkpoint_step": step, "seed": seed, "frame": frame,
+                    "gripper_command_action6": float(actions[frame, 6]),
+                    "gripper_opening_obs7_minus_obs8": float(obs[frame, 7] - obs[frame, 8]),
+                    "nut_z_obs18": nut_z, "z_rest_m": z_rest,
+                    "lifted_by_frame": bool(z_rest is not None and nut_z >= z_rest + 0.02),
+                    "dropped_by_frame": bool(z_rest is not None and first_lift is not None
+                                              and frame >= first_lift and nut_z < z_rest + 0.01),
+                    "episode_classification": new_p4["category"],
+                    "successful_attempts": int(successful_attempts),
+                })
+    old_counts = {name: sum(row["old_category"] == name for row in episode_rows)
+                  for name in ("success", "grasp_failure", "transport_failure", "insertion_failure")}
+    new_counts = {name: sum(row["new_category"] == name for row in episode_rows)
+                  for name in ("success", "grasp_failure", "transport_failure", "insertion_failure", "no_settle")}
+    success_mismatch = [row["reset_seed"] for row in episode_rows
+                        if row["new_category"] == "success" and row["successful_attempts"] < 1]
+    grasp_mismatch = [row["reset_seed"] for row in episode_rows
+                      if row["new_category"] == "grasp_failure" and row["successful_attempts"] != 0]
+    frame_path = OUT / "reclassification" / f"step_{step}_g1_mismatch_frames.csv"
+    if frame_records:
+        frame_path.parent.mkdir(parents=True, exist_ok=True)
+        with frame_path.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(frame_records[0]))
+            writer.writeheader()
+            writer.writerows(frame_records)
+    result = {
+        "schema_version": "robomimic_v211a_settled_height_reclassification_v1",
+        "checkpoint_step": step, "episodes": episode_rows,
+        "preexisting_gates": {"G0": bool(g0.get("passed")),
+            "G1_subset": bool(e1.get("g1_subset", {}).get("passed")),
+            "G2": bool(e1.get("g2", {}).get("passed"))},
+        "old_category_counts": old_counts, "new_category_counts": new_counts,
+        "changed_seeds": [row["reset_seed"] for row in episode_rows if row["classification_changed"]],
+        "settled_height_metrics": {
+            "episodes": len(episode_rows), "settling_frame_p50": float(np.quantile(settling_frames, 0.5))
+                if settling_frames else None,
+            "settling_frame_defined_count": len(settling_frames),
+            "first_frame_z_minus_z_rest_m_p10_p50_p90": _quantile_triplet(first_offsets)},
+        "G1_success_without_successful_attempt": success_mismatch,
+        "G1_grasp_failure_with_successful_attempt": grasp_mismatch,
+        "episodes_without_settling_frame": [row["reset_seed"] for row in episode_rows
+                                              if row["settling_frame"] is None],
+        "G1_passed": bool(len(episode_rows) == 35 and not success_mismatch and not grasp_mismatch
+                           and len(settling_frames) == len(episode_rows)),
+        "mismatch_frame_csv": str(frame_path.relative_to(ROOT)) if frame_records else None,
+        "mismatch_frame_count": len(frame_records),
+    }
+    source_rows = []
+    with h5py.File(SOURCE, "r") as src:
+        for demo in _demo_names(src["data"]):
+            obs, _, _ = _raw_demo(src[f"data/{demo}"])
+            settle = _settling_frame(obs[:, 16:19], obs[:, 19:23])
+            source_rows.append({"demo": demo, "settling_frame": settle,
+                                "first_frame_minus_z_rest_m": (
+                                    float(obs[0, 18] - obs[settle, 18]) if settle is not None else None)})
+    result["square_mh_demo_metrics"] = {
+        "demos": len(source_rows),
+        "settling_frame_p50": float(np.quantile(
+            [r["settling_frame"] for r in source_rows if r["settling_frame"] is not None], 0.5))
+            if any(r["settling_frame"] is not None for r in source_rows) else None,
+        "settling_frame_defined_count": sum(r["settling_frame"] is not None for r in source_rows),
+        "first_frame_z_minus_z_rest_m_p10_p50_p90": _quantile_triplet(
+            [r["first_frame_minus_z_rest_m"] for r in source_rows]),
+    }
+    _write(OUT / "reclassification" / f"step_{step}.json", result)
+    print(json.dumps(result, indent=2), flush=True)
+    return 0 if result["G1_passed"] else 4
 
 
 def e2(step: int) -> int:
     e1_data = json.loads((OUT / "e1.json").read_text())
     if not e1_data["g1_subset"]["passed"] or not e1_data["g2"]["passed"]:
         raise RuntimeError("G1 subset and G2 must pass before E2")
+    if not json.loads((OUT / "g0.json").read_text())["passed"]:
+        raise RuntimeError("G0 must pass before E2")
     import jax
     import jax.numpy as jnp
     from utils.robomimic import make_robomimic_env
@@ -497,7 +665,8 @@ def e2(step: int) -> int:
             path = epi_dir / f"episode_{seed}.npz"
             np.savez_compressed(path, **arrays)
             attempts = detect_attempts(arrays["actions"], arrays["observations"], arrays["next_observations"])
-            p4 = _p4_summary(arrays["nut_position"], arrays["peg_position"], arrays["success"])
+            p4 = _p4_summary(arrays["nut_position"], arrays["peg_position"], arrays["success"],
+                             arrays["observations"])
             row = {"checkpoint_step": step, "reset_seed": seed, "frames": len(action_rows),
                    "attempt_count": len(attempts), "successful_attempts": sum(a["success"] for a in attempts),
                    "failed_attempts": sum(not a["success"] for a in attempts), "attempts": attempts,
@@ -513,18 +682,20 @@ def e2(step: int) -> int:
                       if r["p4"]["category"] == "grasp_failure" and r["successful_attempts"] != 0]
     success_mismatch = [r["reset_seed"] for r in episode_rows
                         if r["p4"]["category"] == "success" and r["successful_attempts"] < 1]
+    no_settle = [r["reset_seed"] for r in episode_rows if r["p4"]["category"] == "no_settle"]
     result = {
         "schema_version": "robomimic_v211a_e2_v1", "checkpoint_step": step,
         "checkpoint": str((run_dir / f"params_{step}.pkl").resolve()), "ema_actor": True,
         "reset_seeds": list(ROLLOUT_SEEDS), "horizon": 400, "episodes": episode_rows,
         "episode_category_counts": {key: sum(r["p4"]["category"] == key for r in episode_rows)
-                                     for key in ("success", "grasp_failure", "transport_failure", "insertion_failure")},
+                                     for key in ("success", "grasp_failure", "transport_failure", "insertion_failure", "no_settle")},
         "transport_failures_with_drop": sum(r["p4"]["category"] == "transport_failure" and
                                              r["p4"]["drop_after_lift_below_1cm"] for r in episode_rows),
         "G1_rollout_success_without_successful_attempt": success_mismatch,
         "G1_grasp_failure_with_successful_attempt": grasp_mismatch,
+        "episodes_without_settling_frame": no_settle,
     }
-    result["G1_passed"] = not success_mismatch and not grasp_mismatch
+    result["G1_passed"] = not success_mismatch and not grasp_mismatch and not no_settle
     _write(OUT / "rollouts" / f"step_{step}.json", result)
     return 0 if result["G1_passed"] else 4
 
@@ -559,7 +730,7 @@ def summarize_partial(step: int) -> int:
         with np.load(path, allow_pickle=False) as z:
             obs, nxt, actions = z["observations"], z["next_observations"], z["actions"]
             seed = int(z["reset_seed"])
-            p4 = _p4_summary(z["nut_position"], z["peg_position"], z["success"])
+            p4 = _p4_summary(z["nut_position"], z["peg_position"], z["success"], obs)
         attempts = detect_attempts(actions, obs, nxt)
         all_attempts.extend(attempts)
         episode_rows.append({
@@ -578,7 +749,7 @@ def summarize_partial(step: int) -> int:
         "expected_episodes": 50, "episodes_recorded": seen, "complete": seen == 50,
         "reset_seeds_recorded": [r["reset_seed"] for r in episode_rows],
         "episode_category_counts": {key: sum(r["p4_category"] == key for r in episode_rows)
-                                     for key in ("success", "grasp_failure", "transport_failure", "insertion_failure")},
+                                     for key in ("success", "grasp_failure", "transport_failure", "insertion_failure", "no_settle")},
         "transport_failures_with_drop": sum(r["p4_category"] == "transport_failure"
                                              and r["drop_after_lift_below_1cm"] for r in episode_rows),
         "attempts": {"count": len(all_attempts),
@@ -594,9 +765,12 @@ def summarize_partial(step: int) -> int:
             [a["relative_rotation_angle_rad"] for a in all_attempts if not a["success"]]),
         "G1_success_without_successful_attempt": success_mismatch,
         "G1_grasp_failure_with_successful_attempt": grasp_mismatch,
+        "episodes_without_settling_frame": [r["reset_seed"] for r in episode_rows
+                                              if r["p4_category"] == "no_settle"],
         "episodes": episode_rows,
     }
-    result["G1_passed"] = bool(seen == 50 and not success_mismatch and not grasp_mismatch)
+    result["G1_passed"] = bool(seen == 50 and not success_mismatch and not grasp_mismatch
+                               and not result["episodes_without_settling_frame"])
     path = OUT / "rollouts" / f"step_{step}_partial_summary.json"
     _write(path, result)
     print(json.dumps(result, indent=2), flush=True)
@@ -962,6 +1136,7 @@ def main() -> int:
         p = sub.add_parser(name); p.add_argument("--checkpoint-step", type=int, choices=CHECKPOINTS, required=True)
     p = sub.add_parser("verifier"); p.add_argument("--variant", choices=("v1", "v2"), required=True)
     p = sub.add_parser("summarize-partial"); p.add_argument("--checkpoint-step", type=int, choices=CHECKPOINTS, required=True)
+    p = sub.add_parser("reclassify-existing"); p.add_argument("--checkpoint-step", type=int, choices=CHECKPOINTS, required=True)
     args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     if args.stage == "gate0": return gate0()
@@ -969,6 +1144,7 @@ def main() -> int:
     if args.stage == "diagnose-demo": return diagnose_demo(args.demo)
     if args.stage == "g1-rollout": return g1_rollout_gate()
     if args.stage == "summarize-partial": return summarize_partial(args.checkpoint_step)
+    if args.stage == "reclassify-existing": return reclassify_existing(args.checkpoint_step)
     if args.stage == "e2": return e2(args.checkpoint_step)
     if args.stage == "e3": return e3(args.checkpoint_step)
     if args.stage == "verifier": return verifier(args.variant)

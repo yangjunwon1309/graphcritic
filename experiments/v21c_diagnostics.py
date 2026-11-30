@@ -505,6 +505,7 @@ def stage_p1(out: Path, task: str, actor: str) -> dict:
             save_path = None
             if split == "train" and step in saved_steps:
                 save_path = out / "predictions" / task / actor / f"step_{step}" / "train_samples.npy"
+                save_path.parent.mkdir(parents=True, exist_ok=True)
                 rows_path = save_path.with_name("row_ids.npy")
                 np.save(rows_path, rows, allow_pickle=False)
             record["actors"][split] = _p1_group(

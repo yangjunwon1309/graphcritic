@@ -343,9 +343,9 @@ def stage_gate(out: Path) -> dict:
             agent, _, _, _ = _config_agent(task, actor, run, 300_000)
             dim = int(agent.config.get("actor_action_dim", agent.config["ac_action_dim"]))
             noise = _fixed_noise(probe_rows, 2, dim, 4100 + TASKS.index(task))
-            left = _flow_batch(agent, obs, noise.reshape(-1, dim))
-            right = _flow_batch(agent, obs.copy(), noise.reshape(-1, dim))
-            delta = float(np.max(np.abs(left[:, :35] - right[:, :35]))) if len(left) else 0.0
+            left = _sample_actions(agent, obs, noise)
+            right = _sample_actions(agent, obs.copy(), noise)
+            delta = float(np.max(np.abs(left[:, :, :5] - right[:, :, :5]))) if len(left) else 0.0
             d4[actor] = {"rows": int(len(obs)), "delta_zero_max_abs_action_difference": delta,
                          "passed": delta == 0.0}
             del agent

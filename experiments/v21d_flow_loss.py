@@ -48,7 +48,8 @@ def _split_loss(agent, data, rows: np.ndarray, task: str) -> dict:
 
 def run_task(task: str, out: Path) -> dict:
     run_dir = ROOT / "outputs/robomimic" / f"{task}_mh/v21d/runs/BC_AdaLN_W512/seed0/dqc"
-    runs = sorted(p for p in run_dir.glob("v21d-*") if (p / "flags.json").is_file())
+    runs = sorted({p.parent for p in run_dir.glob("v21d-*/**/flags.json")})
+    runs = [p for p in runs if (p / "params_300000.pkl").is_file()]
     if len(runs) != 1:
         raise RuntimeError(f"expected one v2.1d run under {run_dir}, found {runs}")
     run = runs[0]

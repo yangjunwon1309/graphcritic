@@ -116,10 +116,12 @@ def _raw_demo(group) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def _attempt_stats(rows: list[dict]) -> dict:
-    successes = [r for r in rows if r["success"]]
-    failures = [r for r in rows if not r["success"]]
+    attempts = [attempt for demo in rows for attempt in demo["attempts"]]
+    successes = [attempt for attempt in attempts if attempt["success"]]
+    failures = [attempt for attempt in attempts if not attempt["success"]]
     return {
-        "close_events": len(rows), "successful_attempts": len(successes), "failed_attempts": len(failures),
+        "demos": len(rows), "close_events": len(attempts),
+        "successful_attempts": len(successes), "failed_attempts": len(failures),
         "demos_with_failed_attempt": int(sum(bool(r["failed_attempts"]) for r in rows)),
         "attempts_per_demo": [int(r["attempt_count"]) for r in rows],
         "attempts_per_demo_p10_p50_p90": [float(x) for x in np.percentile(

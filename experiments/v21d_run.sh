@@ -32,7 +32,9 @@ run_train() {
   local task_out=$ROOT/outputs/robomimic/${task}_mh/v21d/runs/BC_AdaLN_W512/seed0
   local run_group="v21d-${task}-bc-adaln-w512-s0"
   local gpu_processes
+  mkdir -p "$OUT/logs"
   gpu_processes=$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv)
+  printf '%s\n' "$gpu_processes" > "$OUT/logs/${task}-bc.gpu-before.csv"
   printf '%s\n' "$gpu_processes"
   if [[ $(printf '%s\n' "$gpu_processes" | tail -n +2 | sed '/^[[:space:]]*$/d' | wc -l) -ne 0 ]]; then
     echo "GPU compute process detected; refusing to start ${task} training" >&2

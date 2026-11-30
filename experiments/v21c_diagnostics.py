@@ -84,10 +84,10 @@ def _load_fields(task: str, path: Path | None = None):
 
 
 def _config_agent(task: str, actor: str, run_dir: Path, step: int):
+    import flax.serialization
     from ml_collections import ConfigDict
     from agents import agents
     from utils.datasets import CSingleDataset, Dataset
-    from utils.flax_utils import restore_agent
 
     flags = json.loads((run_dir / "flags.json").read_text())
     config = ConfigDict(flags["agent"])
@@ -102,7 +102,15 @@ def _config_agent(task: str, actor: str, run_dir: Path, step: int):
     sampler = CSingleDataset(dataset, config, robomimic_absorbing_goals=True)
     example = sampler.sample(1, idxs=np.asarray([int(dataset.valid_idxs[0])], dtype=np.int64))
     agent = agents[config["agent_name"]].create(int(flags["seed"]), example, config)
-    agent = restore_agent(agent, str(run_dir), int(step))
+    checkpoint_path = run_dir / f"params_{int(step)}.pkl"
+    with checkpoint_path.open("rb") as f:
+        state = pickle.load(f)["agent"]
+    # The v2.1b flow checkpoints predate the two EMA fields in the current
+    # DQCAgent pytree. They never used EMA; restore their historical defaults.
+    if actor == "flow":
+        state.setdefault("ema_actor_params", None)
+        state.setdefault("ema_updates", 0)
+    agent = flax.serialization.from_state_dict(agent, state)
     return agent, flags, fields, dataset_path
 
 

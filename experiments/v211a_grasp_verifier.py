@@ -65,7 +65,7 @@ def _quat_angle(q) -> float:
     return float(2.0 * np.arccos(np.clip(abs(q[3] / norm), 0.0, 1.0)))
 
 
-def detect_attempts(actions, observations, next_observations=None) -> list[dict]:
+def detect_attempts(actions, observations, next_observations=None, *, max_frames: int = 80) -> list[dict]:
     """Detect close-onset attempts; states[t] is the observation before action[t]."""
     a = np.asarray(actions, dtype=np.float32)
     obs = np.asarray(observations, dtype=np.float32)
@@ -84,9 +84,10 @@ def detect_attempts(actions, observations, next_observations=None) -> list[dict]
             i += 1
             continue
         tc = i
-        end = min(n - 1, tc + 39)
+        last_action = min(n - 1, tc + max_frames - 1)
+        end = last_action
         reopen = None
-        for j in range(tc + 1, min(n - 2, tc + 39) + 1):
+        for j in range(tc + 1, min(n - 2, last_action - 2) + 1):
             if np.all(a[j:j + 3, 6] <= 0.0):
                 reopen = j
                 end = j - 1
@@ -152,7 +153,7 @@ def _quantiles(values, vector=False):
     return [float(x) for x in np.quantile(a, [0.1, 0.5, 0.9])]
 
 
-def _episode_source_rows():
+def _episode_source_rows(max_frames: int):
     with h5py.File(SOURCE, "r") as src, h5py.File(SUBSET, "r") as sub:
         names = _demo_names(src["data"])
         masks = _masks(src)
@@ -161,7 +162,7 @@ def _episode_source_rows():
         records = []
         for name in names:
             obs, nxt, actions = _raw_demo(src[f"data/{name}"])
-            attempts = detect_attempts(actions, obs, nxt)
+            attempts = detect_attempts(actions, obs, nxt, max_frames=max_frames)
             records.append({
                 "demo": name, "quality": quality[name], "in_wo50_subset": name in subset_names,
                 "attempt_count": len(attempts), "failed_attempts": sum(not a["success"] for a in attempts),
@@ -200,7 +201,7 @@ def diagnose_demo(demo: str) -> int:
     with h5py.File(SOURCE, "r") as src:
         obs, nxt, actions = _raw_demo(src[f"data/{demo}"])
     states = np.concatenate((obs[:1], nxt), axis=0) if len(obs) else obs
-    existing = detect_attempts(actions, obs, nxt)
+    existing = detect_attempts(actions, obs, nxt, max_frames=40)
     current = [_inspect_attempt_window(actions, states, int(a["tc"]), 40) for a in existing]
     extended = [_inspect_attempt_window(actions, states, int(a["tc"]), 80) for a in existing]
     initial_closed = bool(len(actions) >= 3 and np.all(actions[:3, 6] > 0.0))
@@ -311,13 +312,34 @@ def e1() -> int:
     g0_path = OUT / "g0.json"
     if not g0_path.is_file() or not json.loads(g0_path.read_text())["passed"]:
         raise RuntimeError("G0 must pass before E1")
-    records, masks, subset_names = _episode_source_rows()
-    groups = {}
-    for quality in ("worse", "okay", "better"):
-        groups[f"all_{quality}"] = [r for r in records if r["quality"] == quality]
-        groups[f"wo50_{quality}"] = [r for r in records if r["quality"] == quality and r["in_wo50_subset"]]
-    e1_result = {name: _attempt_stats(rows) for name, rows in groups.items()}
-    subset_mismatch = [r["demo"] for r in records if r["in_wo50_subset"] and not any(a["success"] for a in r["attempts"])]
+    before_records, masks, subset_names = _episode_source_rows(40)
+    after_records, masks_after, subset_names_after = _episode_source_rows(80)
+    if masks != masks_after or subset_names != subset_names_after:
+        raise ValueError("source or WO50 demo membership changed during E1")
+    def group_records(records):
+        groups = {}
+        for quality in ("worse", "okay", "better"):
+            groups[f"all_{quality}"] = [r for r in records if r["quality"] == quality]
+            groups[f"wo50_{quality}"] = [r for r in records if r["quality"] == quality and r["in_wo50_subset"]]
+        return groups
+    groups_before = group_records(before_records)
+    groups_after = group_records(after_records)
+    e1_before = {name: _attempt_stats(rows) for name, rows in groups_before.items()}
+    e1_after = {name: _attempt_stats(rows) for name, rows in groups_after.items()}
+    before_by_demo = {r["demo"]: {int(a["tc"]): bool(a["success"]) for a in r["attempts"]}
+                      for r in before_records}
+    after_by_demo = {r["demo"]: {int(a["tc"]): bool(a["success"]) for a in r["attempts"]}
+                     for r in after_records}
+    changed_labels = []
+    for name in sorted(after_by_demo, key=lambda n: int(n.removeprefix("demo_"))):
+        for tc, label_after in after_by_demo[name].items():
+            label_before = before_by_demo[name].get(tc)
+            if label_before is not None and label_before != label_after:
+                changed_labels.append({"demo": name, "tc": tc,
+                    "before": "success" if label_before else "failure",
+                    "after": "success" if label_after else "failure"})
+    subset_mismatch = [r["demo"] for r in after_records
+                       if r["in_wo50_subset"] and not any(a["success"] for a in r["attempts"])]
     rng_demo = np.random.default_rng(0)
     subset_order = np.asarray(sorted(subset_names, key=lambda n: int(n.removeprefix("demo_"))), dtype=object)
     perm = rng_demo.permutation(len(subset_order))
@@ -340,16 +362,24 @@ def e1() -> int:
                         and not (set(ROLLOUT_SEEDS) & EXISTING_SEEDS)),
     }
     result = {
-        "schema_version": "robomimic_v211a_e1_v1", "detection_rule": {
+        "schema_version": "robomimic_v211a_e1_v2", "detection_rule": {
             "close": "action[6] transitions <=0 to >0 and remains >0 for 3 frames",
-            "window": "tc through frame before 3 consecutive <=0 actions, capped at 40 frames",
+            "window_before": "tc through frame before 3 consecutive <=0 actions, capped at 40 frames",
+            "window_after": "tc through frame before 3 consecutive <=0 actions, capped at 80 frames",
             "success": "any world nut z in obs[18] reaches z(tc)+0.02m during window",
             "relative_pose": "obs[9:12], relative quaternion obs[12:16], xyzw",
         },
         "quality_counts": {q: len(masks[q]) for q in ("worse", "okay", "better")},
-        "wo50_subset_counts": {q: sum(r["in_wo50_subset"] and r["quality"] == q for r in records)
+        "wo50_subset_counts": {q: sum(r["in_wo50_subset"] and r["quality"] == q for r in after_records)
                                 for q in ("worse", "okay", "better")},
-        "groups": e1_result, "g1_subset": {"demos_checked": len(subset_names),
+        "groups_before_40": e1_before, "groups_after_80": e1_after,
+        "changed_attempt_labels": changed_labels,
+        "g1_subset_before_40": {"demos_checked": len(subset_names),
+            "mismatching_demos": sorted(r["demo"] for r in before_records if r["in_wo50_subset"]
+                                         and not any(a["success"] for a in r["attempts"])),
+            "passed": not any(r["in_wo50_subset"] and not any(a["success"] for a in r["attempts"])
+                               for r in before_records)},
+        "g1_subset": {"demos_checked": len(subset_names),
             "mismatching_demos": sorted(subset_mismatch), "passed": not subset_mismatch},
         "g2": g2,
         "demo_split": {"train": sorted(train), "validation": sorted(held)},
@@ -695,6 +725,13 @@ def _auc(y, scores):
     return float((ranks[y].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
 
 
+def _failure_threshold(scores, labels):
+    scores = np.asarray(scores, dtype=np.float64)
+    labels = np.asarray(labels, dtype=np.float32)
+    failures = scores[labels <= 0.5]
+    return float(np.quantile(failures, 0.9, method="higher")) if len(failures) else None
+
+
 def _predict(params, x, mean, std, apply_fn):
     x = np.asarray(x, dtype=np.float32)
     out = []
@@ -784,35 +821,45 @@ def verifier(variant: str) -> int:
         rows[set_name] = _attempt_counts(y, ids)
         scores_by_set[set_name] = {step: _predict(cp, x, mean, std, apply_fn) for step, cp in checkpoints.items()}
     final_step = 20_000
-    negative_a = scores_by_set["a_subset_demo_heldout"][final_step][data["demo_validation"][1] == 0]
-    tau = float(np.quantile(negative_a, 0.9, method="higher")) if len(negative_a) else float("nan")
+    tau = _failure_threshold(scores_by_set["a_subset_demo_heldout"][final_step],
+                             data["demo_validation"][1])
+    tau_b = _failure_threshold(scores_by_set["b_rollout_heldout"][final_step],
+                               data["rollout_validation"][1])
     metrics = {}
     for set_name, (x, y, ids) in eval_sets.items():
         score = scores_by_set[set_name][final_step]
+        thresholds = {}
+        for threshold_name, threshold in (("tau", tau), ("tau_b", tau_b)):
+            thresholds[threshold_name] = {
+                "value": threshold,
+                "success_pass_rate": float(np.mean(score[y > 0.5] > threshold))
+                    if threshold is not None and np.any(y > 0.5) else None,
+                "failure_pass_rate": float(np.mean(score[y <= 0.5] > threshold))
+                    if threshold is not None and np.any(y <= 0.5) else None,
+            }
         metrics[set_name] = {
             **rows[set_name], "auc_by_step": {str(step): _auc(y, scores_by_set[set_name][step])
                                                for step in checkpoints},
-            "tau": tau,
-            "success_pass_rate_at_tau": float(np.mean(score[y > 0.5] > tau)) if np.any(y > 0.5) else None,
-            "failure_pass_rate_at_tau": float(np.mean(score[y <= 0.5] > tau)) if np.any(y <= 0.5) else None,
+            "thresholds": thresholds,
         }
     cp_file = OUT / "verifier" / f"{variant}.pkl"
     cp_file.parent.mkdir(parents=True, exist_ok=True)
     with cp_file.open("wb") as f:
         pickle.dump({"variant": variant, "params": checkpoints[final_step], "mean": mean, "std": std,
-                     "steps": [5000, 10000, 15000, 20000], "tau": tau,
+                     "steps": [5000, 10000, 15000, 20000], "tau": tau, "tau_b": tau_b,
                      "model": "3x Dense(256)+LayerNorm+GELU, Dense(1)",
                      "input": "23 standardized observation values + 5x7 action values"}, f,
                     protocol=pickle.HIGHEST_PROTOCOL)
-    candidate_results = _candidate_scores(variant, checkpoints[final_step], mean, std, apply_fn, tau,
-                                          set(e1_data_key for e1_data_key in json.loads((OUT / "e1.json").read_text())
-                                              ["rollout_split"]["validation"]))
+    heldout_keys = set(json.loads((OUT / "e1.json").read_text())["rollout_split"]["validation"])
+    candidate_results = _candidate_scores(checkpoints[final_step], mean, std, apply_fn,
+                                          {"tau": tau, "tau_b": tau_b}, heldout_keys)
     result = {"schema_version": "robomimic_v211a_verifier_v1", "variant": variant,
               "training_rows": _attempt_counts(y_train, ids_train),
               "training_step_count": 20_000, "batch_size": 256, "learning_rate": 1e-3,
               "seed": 0, "balance_weights": [float(x) for x in class_count],
               "standardization_mean": mean.tolist(), "standardization_std": std.tolist(),
-              "wall_seconds": time.monotonic() - start, "validation": metrics,
+              "wall_seconds": time.monotonic() - start, "tau": tau, "tau_b": tau_b,
+              "validation": metrics,
               "candidate_score_confirmation": candidate_results, "checkpoint": str(cp_file.relative_to(ROOT)),
               "candidate_note": "r > tau candidate pass is a model prediction; it is not verified by actual outcome."}
     _write(OUT / "verifier" / f"{variant}.json", result)
@@ -820,27 +867,31 @@ def verifier(variant: str) -> int:
     return 0
 
 
-def _candidate_scores(variant, params, mean, std, apply_fn, tau, heldout_keys):
+def _candidate_scores(params, mean, std, apply_fn, thresholds, heldout_keys):
     output = {}
     for step in CHECKPOINTS:
         path = OUT / "candidate_states" / f"step_{step}.npz"
         with np.load(path, allow_pickle=False) as z:
             obs, cand, success, episode_key = z["observations"], z["candidates"], z["success"], z["episode_key"]
         keep = np.asarray([str(k) in heldout_keys for k in episode_key], dtype=bool)
-        rows_by_label = {}
-        for label, val in (("successful_attempt_states", True), ("failed_attempt_states", False)):
-            ids = np.flatnonzero(keep & (success == val))
-            pass_any, pass_fraction = [], []
-            for idx in ids:
-                x = np.concatenate((np.repeat(obs[idx][None, :], 32, axis=0), cand[idx].reshape(32, 35)), axis=1)
-                scores = _predict(params, x, mean, std, apply_fn)
-                passing = scores > tau
-                pass_any.append(bool(np.any(passing)))
-                pass_fraction.append(float(np.mean(passing)))
-            rows_by_label[label] = {"decision_states": len(ids),
-                "states_with_one_or_more_r_gt_tau_fraction": _mean(pass_any),
-                "passing_candidates_fraction_mean": _mean(pass_fraction)}
-        output[str(step)] = rows_by_label
+        all_thresholds = {}
+        for threshold_name, tau in thresholds.items():
+            rows_by_label = {}
+            for label, val in (("successful_attempt_states", True), ("failed_attempt_states", False)):
+                ids = np.flatnonzero(keep & (success == val))
+                pass_any, pass_fraction = [], []
+                for idx in ids:
+                    x = np.concatenate((np.repeat(obs[idx][None, :], 32, axis=0),
+                                        cand[idx].reshape(32, 35)), axis=1)
+                    scores = _predict(params, x, mean, std, apply_fn)
+                    passing = scores > tau if tau is not None else np.zeros(32, dtype=bool)
+                    pass_any.append(bool(np.any(passing)))
+                    pass_fraction.append(float(np.mean(passing)))
+                rows_by_label[label] = {"decision_states": len(ids),
+                    "states_with_one_or_more_r_gt_threshold_fraction": _mean(pass_any),
+                    "passing_candidates_fraction_mean": _mean(pass_fraction)}
+            all_thresholds[threshold_name] = {"value": tau, "groups": rows_by_label}
+        output[str(step)] = all_thresholds
     return output
 
 

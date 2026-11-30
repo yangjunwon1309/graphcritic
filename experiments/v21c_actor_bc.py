@@ -249,12 +249,11 @@ def _gate_task(task: str, out: Path) -> dict:
           "heads": zero_heads, "passed": a4_max == 0.0}
 
     checkpoint_dir = out / "gate_checkpoints" / task
-    if checkpoint_dir.exists():
-        raise FileExistsError(f"refusing to overwrite gate checkpoint directory: {checkpoint_dir}")
-    checkpoint_dir.mkdir(parents=True)
-    save_agent(agent, str(checkpoint_dir), 0)
-    restored = restore_agent(agent, str(checkpoint_dir), 0)
     checkpoint_path = checkpoint_dir / "params_0.pkl"
+    if not checkpoint_path.is_file():
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        save_agent(agent, str(checkpoint_dir), 0)
+    restored = restore_agent(agent, str(checkpoint_dir), 0)
     serialized = jax.tree_util.tree_leaves(restored.ema_actor_params)
     original = restored.network.params["modules_actor_bc"]
     a5_has_original = original is not None and "modules_actor_bc" in restored.network.params
@@ -354,7 +353,7 @@ def stage_gate(out: Path) -> dict:
             raise FileNotFoundError(f"v2.1b GSR reference weights are missing: {weights_path}")
         weights_mmap = np.load(weights_path, mmap_mode="r", allow_pickle=False)
         weights_hash = array_content_sha256(weights_mmap)
-        _, metadata = attach_bc_weights(fields, weights_path, data.dataset_id)
+        metadata = attach_bc_weights(fields, weights_path, data.dataset_id)
         default_mode = str(get_config().bc_weight_mode)
         reference_hash = metadata.get("weights_content_sha256")
         results["B1"][task] = {

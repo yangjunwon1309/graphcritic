@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import math
@@ -167,6 +168,102 @@ def _episode_source_rows():
                 "attempts": attempts,
             })
         return records, masks, subset_names
+
+
+def _inspect_attempt_window(actions, states, tc: int, max_frames: int) -> dict:
+    n = len(actions)
+    last_action = min(n - 1, tc + max_frames - 1)
+    end = last_action
+    reopen = None
+    for j in range(tc + 1, min(n - 2, last_action - 2) + 1):
+        if np.all(actions[j:j + 3, 6] <= 0.0):
+            reopen = j
+            end = j - 1
+            break
+    base_z = float(states[tc, 18])
+    stop_state = min(end + 2, len(states))
+    hit = np.flatnonzero(states[tc + 1:stop_state, 18] >= base_z + 0.02)
+    first_frame = int(tc + 1 + hit[0]) if len(hit) else None
+    return {
+        "tc": int(tc), "window_first_action_frame": int(tc), "window_last_action_frame": int(end),
+        "window_frame_count": int(end - tc + 1), "reopen_start_frame": reopen,
+        "cap_frames": int(max_frames), "base_nut_z_m": base_z,
+        "threshold_nut_z_m": base_z + 0.02, "first_threshold_frame": first_frame,
+        "first_threshold_z_m": float(states[first_frame, 18]) if first_frame is not None else None,
+        "successful": first_frame is not None,
+    }
+
+
+def diagnose_demo(demo: str) -> int:
+    if demo != "demo_55":
+        raise ValueError("this follow-up diagnostic is scoped to demo_55")
+    with h5py.File(SOURCE, "r") as src:
+        obs, nxt, actions = _raw_demo(src[f"data/{demo}"])
+    states = np.concatenate((obs[:1], nxt), axis=0) if len(obs) else obs
+    existing = detect_attempts(actions, obs, nxt)
+    current = [_inspect_attempt_window(actions, states, int(a["tc"]), 40) for a in existing]
+    extended = [_inspect_attempt_window(actions, states, int(a["tc"]), 80) for a in existing]
+    initial_closed = bool(len(actions) >= 3 and np.all(actions[:3, 6] > 0.0))
+    initial = _inspect_attempt_window(actions, states, 0, 40) if initial_closed else None
+    reason_i = initial_closed
+    reason_ii_tcs = [int(old["tc"]) for old, new in zip(current, extended, strict=True)
+                     if not old["successful"] and new["successful"]
+                     and new["first_threshold_frame"] is not None
+                     and new["first_threshold_frame"] - new["tc"] > 39]
+    current_by_tc = {int(r["tc"]): r for r in current}
+    extended_by_tc = {int(r["tc"]): r for r in extended}
+    event_tcs = set(current_by_tc)
+    if initial_closed:
+        event_tcs.add(0)
+    out_dir = OUT / "diagnostic"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = out_dir / "demo_55_frames.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=(
+            "frame", "action_6", "gripper_opening_obs_7_minus_8", "nut_z_obs_18",
+            "detected_close_event_tc", "current_40_window_tc", "current_40_window_end",
+            "current_40_threshold_first_frame", "candidate_t0_close_event",
+            "candidate_t0_window_end", "candidate_t0_threshold_first_frame",
+        ))
+        writer.writeheader()
+        for frame in range(len(actions)):
+            tc = next((x for x in sorted(event_tcs) if (
+                frame >= (0 if x == 0 and initial_closed else x)
+                and frame <= (initial["window_last_action_frame"] if x == 0 and initial_closed
+                              else current_by_tc[x]["window_last_action_frame"])
+            )), None)
+            writer.writerow({
+                "frame": frame, "action_6": float(actions[frame, 6]),
+                "gripper_opening_obs_7_minus_8": float(obs[frame, 7] - obs[frame, 8]),
+                "nut_z_obs_18": float(obs[frame, 18]),
+                "detected_close_event_tc": frame if frame in current_by_tc else "",
+                "current_40_window_tc": tc if tc is not None and tc in current_by_tc else "",
+                "current_40_window_end": current_by_tc[tc]["window_last_action_frame"]
+                    if tc is not None and tc in current_by_tc else "",
+                "current_40_threshold_first_frame": current_by_tc[tc]["first_threshold_frame"]
+                    if tc is not None and tc in current_by_tc else "",
+                "candidate_t0_close_event": int(initial_closed) if frame == 0 else "",
+                "candidate_t0_window_end": initial["window_last_action_frame"]
+                    if initial_closed and frame <= initial["window_last_action_frame"] else "",
+                "candidate_t0_threshold_first_frame": initial["first_threshold_frame"] if initial_closed else "",
+            })
+    alignment = float(np.max(np.abs(obs[1:] - nxt[:-1]))) if len(obs) > 1 else 0.0
+    result = {
+        "schema_version": "robomimic_v211a_demo55_diagnostic_v1", "demo": demo,
+        "frames": int(len(actions)), "max_abs_obs_next_obs_alignment_error": alignment,
+        "initial_three_action6_values": actions[:3, 6].astype(float).tolist(),
+        "initial_three_gripper_opening_values": (obs[:3, 7] - obs[:3, 8]).astype(float).tolist(),
+        "initial_three_nut_z_values": obs[:3, 18].astype(float).tolist(),
+        "initial_closed_for_three_frames": initial_closed,
+        "current_rule_events_40_frames": current,
+        "same_events_80_frame_audit": extended,
+        "candidate_t0_event_40_frame_audit": initial,
+        "reason_i_confirmed": reason_i, "reason_ii_tc_frames": reason_ii_tcs,
+        "diagnostic_csv": str(csv_path.relative_to(ROOT)),
+    }
+    _write(out_dir / "demo_55_diagnostic.json", result)
+    print(json.dumps(result, indent=2), flush=True)
+    return 0
 
 
 def gate0() -> int:
@@ -752,6 +849,7 @@ def main() -> int:
     sub = parser.add_subparsers(dest="stage", required=True)
     sub.add_parser("gate0")
     sub.add_parser("e1")
+    p = sub.add_parser("diagnose-demo"); p.add_argument("--demo", required=True)
     gate = sub.add_parser("g1-rollout")
     for name in ("e2", "e3"):
         p = sub.add_parser(name); p.add_argument("--checkpoint-step", type=int, choices=CHECKPOINTS, required=True)
@@ -760,6 +858,7 @@ def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     if args.stage == "gate0": return gate0()
     if args.stage == "e1": return e1()
+    if args.stage == "diagnose-demo": return diagnose_demo(args.demo)
     if args.stage == "g1-rollout": return g1_rollout_gate()
     if args.stage == "e2": return e2(args.checkpoint_step)
     if args.stage == "e3": return e3(args.checkpoint_step)

@@ -17,6 +17,9 @@ import h5py
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
+DQC = ROOT / "third_party/dqc"
+if str(DQC) not in sys.path:
+    sys.path.insert(0, str(DQC))
 OUT = ROOT / "outputs/robomimic/square_mh/v2.1.1a"
 SOURCE = Path.home() / ".robomimic/square/mh/low_dim_v15.hdf5"
 SUBSET = ROOT / "outputs/robomimic/square_mh/v21/data/gsr_subset.hdf5"

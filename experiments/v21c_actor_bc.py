@@ -19,8 +19,9 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 DQC = ROOT / "third_party" / "dqc"
-if str(DQC) not in sys.path:
-    sys.path.insert(0, str(DQC))
+if str(DQC) in sys.path:
+    sys.path.remove(str(DQC))
+sys.path.insert(0, str(DQC))
 
 TASKS = {
     "can": {

@@ -42,11 +42,11 @@ def run_gates(out: Path) -> dict:
                              "passed": count == EXPECTED_PARAMS}
         a2 = task_result["A2"]
         expected = EXPECTED_A2[task]
-        a2["expected_rows_available_to_actor"] = expected["rows"]
+        a2["expected_first_five_valid_training_rows"] = expected["rows"]
         a2["expected_padded_steps"] = expected["padded_steps"]
         a2["passed"] = bool(
             a2["passed"]
-            and a2["rows_available_to_actor"] == expected["rows"]
+            and a2["first_five_valid_policy_rows"] == expected["rows"]
             and a2["padded_steps"] == expected["padded_steps"]
         )
         result["tasks"][task] = task_result

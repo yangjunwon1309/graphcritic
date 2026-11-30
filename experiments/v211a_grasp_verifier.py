@@ -551,6 +551,58 @@ def g1_rollout_gate() -> int:
     return 0 if result["passed"] else 4
 
 
+def summarize_partial(step: int) -> int:
+    epi_dir = OUT / "rollouts" / str(step)
+    episode_rows = []
+    all_attempts = []
+    for path in sorted(epi_dir.glob("episode_*.npz"), key=lambda p: int(p.stem.split("_")[-1])):
+        with np.load(path, allow_pickle=False) as z:
+            obs, nxt, actions = z["observations"], z["next_observations"], z["actions"]
+            seed = int(z["reset_seed"])
+            p4 = _p4_summary(z["nut_position"], z["peg_position"], z["success"])
+        attempts = detect_attempts(actions, obs, nxt)
+        all_attempts.extend(attempts)
+        episode_rows.append({
+            "reset_seed": seed, "frames": int(len(actions)), "p4_category": p4["category"],
+            "p4_success": p4["success"], "drop_after_lift_below_1cm": p4["drop_after_lift_below_1cm"],
+            "attempt_count": len(attempts), "successful_attempts": sum(a["success"] for a in attempts),
+            "failed_attempts": sum(not a["success"] for a in attempts),
+        })
+    grasp_mismatch = [r["reset_seed"] for r in episode_rows
+                      if r["p4_category"] == "grasp_failure" and r["successful_attempts"] > 0]
+    success_mismatch = [r["reset_seed"] for r in episode_rows
+                        if r["p4_category"] == "success" and r["successful_attempts"] < 1]
+    seen = len(episode_rows)
+    result = {
+        "schema_version": "robomimic_v211a_e2_partial_summary_v1", "checkpoint_step": step,
+        "expected_episodes": 50, "episodes_recorded": seen, "complete": seen == 50,
+        "reset_seeds_recorded": [r["reset_seed"] for r in episode_rows],
+        "episode_category_counts": {key: sum(r["p4_category"] == key for r in episode_rows)
+                                     for key in ("success", "grasp_failure", "transport_failure", "insertion_failure")},
+        "transport_failures_with_drop": sum(r["p4_category"] == "transport_failure"
+                                             and r["drop_after_lift_below_1cm"] for r in episode_rows),
+        "attempts": {"count": len(all_attempts),
+            "successful": sum(a["success"] for a in all_attempts),
+            "failed": sum(not a["success"] for a in all_attempts)},
+        "relative_position_m_p10_p50_p90_success": _quantiles(
+            [a["relative_position"] for a in all_attempts if a["success"]], vector=True),
+        "relative_position_m_p10_p50_p90_failure": _quantiles(
+            [a["relative_position"] for a in all_attempts if not a["success"]], vector=True),
+        "relative_rotation_angle_rad_p10_p50_p90_success": _quantiles(
+            [a["relative_rotation_angle_rad"] for a in all_attempts if a["success"]]),
+        "relative_rotation_angle_rad_p10_p50_p90_failure": _quantiles(
+            [a["relative_rotation_angle_rad"] for a in all_attempts if not a["success"]]),
+        "G1_success_without_successful_attempt": success_mismatch,
+        "G1_grasp_failure_with_successful_attempt": grasp_mismatch,
+        "episodes": episode_rows,
+    }
+    result["G1_passed"] = bool(seen == 50 and not success_mismatch and not grasp_mismatch)
+    path = OUT / "rollouts" / f"step_{step}_partial_summary.json"
+    _write(path, result)
+    print(json.dumps(result, indent=2), flush=True)
+    return 0
+
+
 def e3(step: int) -> int:
     import jax
     import jax.numpy as jnp
@@ -909,12 +961,14 @@ def main() -> int:
     for name in ("e2", "e3"):
         p = sub.add_parser(name); p.add_argument("--checkpoint-step", type=int, choices=CHECKPOINTS, required=True)
     p = sub.add_parser("verifier"); p.add_argument("--variant", choices=("v1", "v2"), required=True)
+    p = sub.add_parser("summarize-partial"); p.add_argument("--checkpoint-step", type=int, choices=CHECKPOINTS, required=True)
     args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     if args.stage == "gate0": return gate0()
     if args.stage == "e1": return e1()
     if args.stage == "diagnose-demo": return diagnose_demo(args.demo)
     if args.stage == "g1-rollout": return g1_rollout_gate()
+    if args.stage == "summarize-partial": return summarize_partial(args.checkpoint_step)
     if args.stage == "e2": return e2(args.checkpoint_step)
     if args.stage == "e3": return e3(args.checkpoint_step)
     if args.stage == "verifier": return verifier(args.variant)

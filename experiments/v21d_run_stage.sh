@@ -32,7 +32,7 @@ CAP=$("$PY" "$ROOT/experiments/v20_memory.py" --record "$OUT/logs/${STAGE}.memor
 ABORT="$OUT/logs/${STAGE}.memory_abort.json"
 TIME_LOG="$OUT/logs/${STAGE}.time.log"
 GPU_LOG="$OUT/logs/${STAGE}.gpu-memory.csv"
-printf 'timestamp,pid,used_gpu_memory\n' > "$GPU_LOG"
+printf 'timestamp,gpu_index,used_gpu_memory\n' > "$GPU_LOG"
 set +e
 systemd-run --user --scope -p "MemoryMax=${CAP}B" \
   /usr/bin/time -v env V20_MEMORY_CAP_BYTES="$CAP" V20_ABORT_JSON="$ABORT" \
@@ -45,8 +45,8 @@ SYSTEMD_PID=$!
 (
   while kill -0 "$SYSTEMD_PID" 2>/dev/null; do
     STAMP=$(date +%s.%N)
-    nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader \
-      | awk -F, -v stamp="$STAMP" '{pid=$1; mem=$2; gsub(/[[:space:]]/, "", pid); gsub(/^[[:space:]]+|[[:space:]]+$/, "", mem); print stamp "," pid "," mem}'
+    nvidia-smi --query-gpu=index,memory.used --format=csv,noheader \
+      | awk -F, -v stamp="$STAMP" '{idx=$1; mem=$2; gsub(/[[:space:]]/, "", idx); gsub(/^[[:space:]]+|[[:space:]]+$/, "", mem); print stamp "," idx "," mem}'
     sleep 1
   done
 ) >> "$GPU_LOG" 2>&1 &

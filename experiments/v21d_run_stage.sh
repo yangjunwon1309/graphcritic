@@ -31,6 +31,8 @@ free -b > "$OUT/logs/${STAGE}.free-before.txt"
 CAP=$("$PY" "$ROOT/experiments/v20_memory.py" --record "$OUT/logs/${STAGE}.memory_cap.jsonl" --print-cap)
 ABORT="$OUT/logs/${STAGE}.memory_abort.json"
 TIME_LOG="$OUT/logs/${STAGE}.time.log"
+GPU_LOG="$OUT/logs/${STAGE}.gpu-memory.csv"
+printf 'timestamp,pid,used_gpu_memory\n' > "$GPU_LOG"
 set +e
 systemd-run --user --scope -p "MemoryMax=${CAP}B" \
   /usr/bin/time -v env V20_MEMORY_CAP_BYTES="$CAP" V20_ABORT_JSON="$ABORT" \
@@ -38,8 +40,21 @@ systemd-run --user --scope -p "MemoryMax=${CAP}B" \
   PYTHONPATH="$ROOT:$QC:$DQC:$FQL" \
   "$PY" "$ROOT/experiments/v19_run_with_watch.py" \
     --stage "v21d-${STAGE}" --memory-cap-bytes "$CAP" --abort-json "$ABORT" -- "$@" \
-  > "$TIME_LOG" 2>&1
+  > "$TIME_LOG" 2>&1 &
+SYSTEMD_PID=$!
+(
+  while kill -0 "$SYSTEMD_PID" 2>/dev/null; do
+    STAMP=$(date +%s.%N)
+    nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader \
+      | awk -F, -v stamp="$STAMP" '{pid=$1; mem=$2; gsub(/[[:space:]]/, "", pid); gsub(/^[[:space:]]+|[[:space:]]+$/, "", mem); print stamp "," pid "," mem}'
+    sleep 1
+  done
+) >> "$GPU_LOG" 2>&1 &
+GPU_MONITOR_PID=$!
+wait "$SYSTEMD_PID"
 STATUS=$?
+kill "$GPU_MONITOR_PID" 2>/dev/null || true
+wait "$GPU_MONITOR_PID" 2>/dev/null || true
 set -e
 printf '%s\n' "$STATUS" > "$OUT/logs/${STAGE}.exit_code"
 exit "$STATUS"

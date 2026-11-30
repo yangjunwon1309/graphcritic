@@ -408,7 +408,7 @@ def summarize(out: Path) -> dict:
             elapsed = None
             for line in time_text.splitlines():
                 if "Elapsed (wall clock) time (h:mm:ss or m:ss):" in line:
-                    elapsed = line.split(":", 1)[1].strip()
+                    elapsed = line.split("): ", 1)[1].strip()
             final_path = out / "final" / f"{task}.json"
             final = json.loads(final_path.read_text())["runs"][run_kind]
             task_result["runs"][run_kind] = {

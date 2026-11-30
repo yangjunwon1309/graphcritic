@@ -9,6 +9,7 @@ import hashlib
 import json
 import pickle
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -928,6 +929,14 @@ def _stage_resources(out: Path):
     return rows
 
 
+def _pending_commits(repo: Path, branch: str):
+    result = subprocess.run(
+        ["git", "-C", str(repo), "log", "--oneline", f"origin/{branch}..HEAD"],
+        check=True, capture_output=True, text=True,
+    )
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
 def _fmt(value):
     if value is None: return "—"
     if isinstance(value, float): return f"{value:.6g}"
@@ -938,11 +947,11 @@ def _write_report(out: Path, result):
     # Report tables retain requested numerical summaries and avoid interpretive prose.
     lines = ["# Graph Critic v2.1c diagnostics", "", "Date: 2026-11-30", "", "## 1. Checkpoints and gates", "",
              "All available checkpoints are listed; missing checkpoints are skipped.", "",
-             "| Task | Actor | Available steps | Missing steps |", "|---|---|---|---|"]
+             "| Task | Actor | Run directory | Available steps | Missing steps |", "|---|---|---|---|---|"]
     for task in TASKS:
         for actor in ACTORS:
             inv = result["checkpoint_inventory"][task][actor]
-            lines.append(f"| {task} | {actor} | {', '.join(map(str, inv['found_steps']))} | {', '.join(map(str, inv['missing_steps'])) or 'None'} |")
+            lines.append(f"| {task} | {actor} | `{inv['run_dir']}` | {', '.join(map(str, inv['found_steps']))} | {', '.join(map(str, inv['missing_steps'])) or 'None'} |")
     lines += ["", f"Gate D0–D4 overall: **{'PASS' if result['gates']['passed'] else 'FAIL'}**.", "",
               "| Task | Gate | Result / details |", "|---|---|---|"]
     for task in TASKS:
@@ -954,21 +963,22 @@ def _write_report(out: Path, result):
         lines += ["", "Hard gate failed; P1–P4 were not run."]
     else:
         lines += ["", "## 2. P1 — fit and action error", "",
-                  "| Task | Actor | Step | Split | Rows | Flow loss by fixed t | Flow loss mean | E_sample pos / rot / grip | E_mean pos / rot / grip |", "|---|---|---:|---|---:|---|---:|---|---|"]
+                  "Action units are the unnormalized robomimic delta actions: position 0:3, rotation 3:6, gripper 6.", "",
+                  "| Task | Actor | Step | Split | Rows | First-five loss by t | Full masked loss by t | First-five / full masked mean | E_sample pos / rot / grip | E_mean pos / rot / grip |", "|---|---|---:|---|---:|---|---|---|---|---|"]
         for key, actor_data in result["P1"].items():
             for step, rec in actor_data["checkpoints"].items():
                 for split, metrics in rec["actors"].items():
                     es, em = metrics["action_error_E_sample"], metrics["action_error_E_mean"]
-                    lines.append(f"| {actor_data['task']} | {actor_data['actor']} | {step} | {split} | {metrics['rows']} | `{json.dumps(metrics['flow_loss_by_t'])}` | {_fmt(metrics['flow_loss_first5_mean'])} | {_fmt(es['position'])} / {_fmt(es['rotation'])} / {_fmt(es['gripper'])} | {_fmt(em['position'])} / {_fmt(em['rotation'])} / {_fmt(em['gripper'])} |")
-        lines += ["", "Fixed flow-time grid: `0.05, 0.15, …, 0.95`. v2.1c full masked-horizon losses are in each linked P1 JSON artifact.", "",
+                    lines.append(f"| {actor_data['task']} | {actor_data['actor']} | {step} | {split} | {metrics['rows']} | `{json.dumps(metrics['flow_loss_by_t'])}` | `{json.dumps(metrics['flow_loss_full_masked_by_t'])}` | {_fmt(metrics['flow_loss_first5_mean'])} / {_fmt(metrics['flow_loss_full_masked_mean'])} | {_fmt(es['position'])} / {_fmt(es['rotation'])} / {_fmt(es['gripper'])} | {_fmt(em['position'])} / {_fmt(em['rotation'])} / {_fmt(em['gripper'])} |")
+        lines += ["", "Fixed flow-time grid: `0.05, 0.15, …, 0.95`.", "",
                   "### P1 fixed-time loss at 300k and best checkpoint", "",
-                  "| Task | Actor | Step | Split | First-five / full masked fixed-time loss means |", "|---|---|---:|---|---|"]
+                  "| Task | Actor | Step | Split | First-five loss by t | Full masked loss by t | First-five / full masked mean |", "|---|---|---:|---|---|---|---|"]
         for key, actor_data in result["P1"].items():
             target_steps = {"300000", str(BEST[actor_data['task']][actor_data['actor']])}
             for step, rec in actor_data["checkpoints"].items():
                 if step not in target_steps: continue
                 for split, m in rec["actors"].items():
-                    lines.append(f"| {actor_data['task']} | {actor_data['actor']} | {step} | {split} | {_fmt(m['flow_loss_first5_mean'])} / {_fmt(m['flow_loss_full_masked_mean'])} |")
+                    lines.append(f"| {actor_data['task']} | {actor_data['actor']} | {step} | {split} | `{json.dumps(m['flow_loss_by_t'])}` | `{json.dumps(m['flow_loss_full_masked_by_t'])}` | {_fmt(m['flow_loss_first5_mean'])} / {_fmt(m['flow_loss_full_masked_mean'])} |")
         lines += ["", "## 3. P2 — phase and prediction-step errors", "",
                   "| Task | Actor | Step | Phase | Rows | E_sample pos / rot / grip | E_mean pos / rot / grip | Position E_sample by step |", "|---|---|---:|---|---:|---|---|---|"]
         for key, pdata in result["P2P3"].items():
@@ -996,11 +1006,11 @@ def _write_report(out: Path, result):
             for category, metrics in p4["time_metrics_by_category"].items():
                 a, b, c = (metrics[k] for k in ("first_lift_step", "first_peg_3cm_step", "success_step"))
                 lines.append(f"| {actor} | {category} | {_fmt(a['p50'])} / {_fmt(a['mean'])} | {_fmt(b['p50'])} / {_fmt(b['mean'])} | {_fmt(c['p50'])} / {_fmt(c['mean'])} |")
-        lines += ["", "| Actor | Contact type | Duration | Position action norm mean | Gripper switches | Min / end peg gap | Mean nut tilt |", "|---|---|---|---:|---:|---|---:|---|"]
+        lines += ["", "| Actor | Contact type | Duration p50 / mean (frames) | Position action norm p50 / mean | Gripper switches p50 / mean | Min gap p50 / mean | End gap p50 / mean | Nut tilt p50 / mean (rad) |", "|---|---|---|---|---|---|---|---|"]
         for actor, p4 in result["P4"].items():
             for category, metrics in p4["contact_metrics"].items():
                 d, a, g, mi, en, ti = (metrics[k] for k in ("duration", "position_action_norm_mean", "gripper_sign_switches", "minimum_peg_xy_gap", "end_peg_xy_gap", "nut_tilt_mean"))
-                lines.append(f"| {actor} | {category} | {_fmt(d['p50'])} / {_fmt(d['mean'])} | {_fmt(a['p50'])} / {_fmt(a['mean'])} | {_fmt(g['p50'])} / {_fmt(g['mean'])} | {_fmt(mi['p50'])} / {_fmt(en['p50'])} | {_fmt(ti['p50'])} / {_fmt(ti['mean'])} |")
+                lines.append(f"| {actor} | {category} | {_fmt(d['p50'])} / {_fmt(d['mean'])} | {_fmt(a['p50'])} / {_fmt(a['mean'])} | {_fmt(g['p50'])} / {_fmt(g['mean'])} | {_fmt(mi['p50'])} / {_fmt(mi['mean'])} | {_fmt(en['p50'])} / {_fmt(en['mean'])} | {_fmt(ti['p50'])} / {_fmt(ti['mean'])} |")
         lines += ["", "| Actor | Action interval | J_b count / mean | J_w count / mean |", "|---|---|---|---|"]
         for actor, p4 in result["P4"].items():
             for scope, metrics in p4["action_change"].items():
@@ -1013,11 +1023,30 @@ def _write_report(out: Path, result):
               "| Stage | MemoryMax (B) | Wall time | Maximum RSS (KiB) | Exit |", "|---|---:|---:|---:|---:|"]
     for stage in result.get("stage_resources", []):
         lines.append(f"| {stage['stage']} | {_fmt(stage['memory_max_bytes'])} | {_fmt(stage['wall_time'])} | {_fmt(stage['maximum_rss_kib'])} | {_fmt(stage['exit_code'])} |")
-    lines += ["", "Memory caps were recomputed before each stage. Watchdog aborts and `/usr/bin/time -v` logs are in `outputs/robomimic/v21c_diag/logs/`.",
-              "## 7. Artifacts and commits", "",
-              "Diagnostic artifacts: `outputs/robomimic/v21c_diag/`. The source v2.1b and v2.1c runs were read only.", "",
-              "## push 명령", "",
-              "Push was not performed. Pending commit lists are recorded below; use the commands in QC, FQL, DQC, root order.", "",
+    lines += ["", "MemoryMax was recalculated before each stage as `min(40% × MemAvailable, 12 GiB)`. Stages used a one-second psutil process-tree watcher, `/usr/bin/time -v`, `.pixi/envs/bench/bin/python`, and `XLA_PYTHON_CLIENT_PREALLOCATE=false`. Watcher records and timing logs are in `outputs/robomimic/v21c_diag/logs/`.",
+              "", "## 7. Artifacts and commits", "",
+              "- Gate/checkpoint inventory: `outputs/robomimic/v21c_diag/gates.json`",
+              "- P1 tables: `outputs/robomimic/v21c_diag/p1/`",
+              "- P1 saved predictions and row IDs: `outputs/robomimic/v21c_diag/predictions/`",
+              "- P2/P3 tables: `outputs/robomimic/v21c_diag/p2p3/`",
+              "- P4 episode NPZ files and summaries: `outputs/robomimic/v21c_diag/p4/`",
+              "- Summary and stage resource records: `outputs/robomimic/v21c_diag/summary.json`, `outputs/robomimic/v21c_diag/stage_resources.json`",
+              "- Implementation and runner: `experiments/v21c_diagnostics.py`, `experiments/v21c_diag_run_stage.sh`",
+              "- The source v2.1b and v2.1c runs were read only.", "",
+              "Pending commits (newest first):", ""]
+    for title, repo, branch in (
+        ("QC (`graph-critic`)", ROOT / "third_party/qc", "graph-critic"),
+        ("FQL (`master`)", ROOT / "third_party/fql", "master"),
+        ("DQC (`graph-critic`)", ROOT / "third_party/dqc", "graph-critic"),
+        ("Root (`quasi_develop`)", ROOT, "quasi_develop"),
+    ):
+        lines += [f"### {title}", ""]
+        commits = _pending_commits(repo, branch)
+        lines += [f"- `{commit}`" for commit in commits] if commits else ["- 변경 없음."]
+        lines.append("")
+    lines += ["The report commit will be current root `HEAD`; the final push-list update commit is printed by the root command below.",
+              "", "## push 명령", "",
+              "Push was not performed. Run the commands in QC, FQL, DQC, root order.", "",
               "```bash",
               "cd /home/url/graphcritic/third_party/qc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic",
               "cd /home/url/graphcritic/third_party/fql && git status -sb && git log --oneline origin/master..HEAD && git push origin master",

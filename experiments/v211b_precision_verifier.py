@@ -330,6 +330,13 @@ def _make_env():
     return make_robomimic_env("square", seed=0, dataset_type="mh", dataset_path=str(SUBSET))
 
 
+def _restore_simulator_state(env, sim_state: np.ndarray, frame: int) -> np.ndarray:
+    env.reset()
+    env.env.reset_to({"states": np.asarray(sim_state)})
+    env.t = int(frame)
+    return np.asarray(env.get_observation(), dtype=np.float32)
+
+
 def _episode_npz(seed: int) -> Path:
     return OUT / "rollouts" / f"episode_{seed}.npz"
 
@@ -501,9 +508,7 @@ def stage_g1() -> int:
                 expected_obs = np.asarray(episode["observations"], dtype=np.float32)
                 expected_next = np.asarray(episode["next_observations"], dtype=np.float32)
                 start = row["action_start"]
-                env.env.reset_to({"states": row["sim_state"]})
-                env.t = int(row["frame"])
-                obs = np.asarray(env.get_observation(), dtype=np.float32)
+                obs = _restore_simulator_state(env, row["sim_state"], row["frame"])
                 error = float(np.max(np.abs(obs - expected_obs[start])))
                 for step in range(5):
                     obs, _, terminated, truncated, _ = env.step(actions[start + step])
@@ -516,9 +521,7 @@ def stage_g1() -> int:
             for row in selected_demo:
                 sim_state = np.asarray(source[f"data/{row['demo']}/states"][row["frame"]])
                 expected = np.asarray(graph["data"].observations[row["row"]], dtype=np.float32)
-                env.env.reset_to({"states": sim_state})
-                env.t = int(row["frame"])
-                actual = np.asarray(env.get_observation(), dtype=np.float32)
+                actual = _restore_simulator_state(env, sim_state, row["frame"])
                 demo_errors.append(float(np.max(np.abs(actual - expected))))
     finally:
         env.close()
@@ -582,9 +585,7 @@ def _simulate_candidate(env, agent, sim_state: np.ndarray, frame: int, action35:
     original_limit = int(env.max_episode_length)
     env.max_episode_length = max(original_limit, int(frame) + 26)
     try:
-        env.env.reset_to({"states": np.asarray(sim_state)})
-        env.t = int(frame)
-        obs = np.asarray(env.get_observation(), dtype=np.float32)
+        obs = _restore_simulator_state(env, sim_state, frame)
         success = False
         executed = 0
         done = False

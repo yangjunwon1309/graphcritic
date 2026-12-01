@@ -378,7 +378,8 @@ def _get_mujoco_integration_state(env) -> np.ndarray:
 
 def _set_mujoco_integration_state(env, state: np.ndarray) -> None:
     mujoco, model, data, state_spec = _mujoco_parts(env)
-    mujoco.mj_setState(model, data, np.asarray(state, dtype=np.float64), state_spec)
+    state_buffer = np.array(state, dtype=np.float64, copy=True, order="C")
+    mujoco.mj_setState(model, data, state_buffer, state_spec)
 
 
 def _pack_gripper_current_action(action: np.ndarray) -> tuple[np.ndarray, int]:

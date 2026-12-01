@@ -909,7 +909,7 @@ def stage_report_rev7() -> int:
         f"| 예측 scope 최대 RSS bytes | `{p0.get('projected_scope_max_rss_bytes', '—')}` |",
         f"| P0 실측 scope 최대 RSS bytes | `{p0.get('scope_rss_bytes', '—')}` |",
         f"| scope 70% 이내 | `{p0.get('scope_within_70_percent', '—')}` |",
-        f"| scope 확인 후 W 감소 | `{p0.get('scope_reduced_workers', '—')}` |",
+        f"| 공식 W 이후 최종 W 조정 | `{int(p0.get('workers', 0) < p0.get('formula_worker_count', 0)) if p0 else '—'}` |",
         f"| P1 상태 × 후보 | `{p1.get('state_count', '—')} × {p1.get('candidate_count_per_state', '—')}` |",
         f"| P1 tasks | `{p1.get('task_count', '—')}` |",
         f"| P1 label/frame/result 동일 | `{p1.get('labels_success_frames_executed_frames_equal', '—')}` |",

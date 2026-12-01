@@ -1229,6 +1229,85 @@ def _critic_scores(agent, observation: np.ndarray, candidates: np.ndarray) -> np
     return np.asarray(jax.device_get(scores), dtype=np.float64).reshape(len(candidates), -1).mean(axis=1)
 
 
+def _dqc_sample_actions_with_scores(agent, observation: np.ndarray, sample_key):
+    """Return DQC's selected action, candidates, scores, and index without recomputation."""
+    output = agent.sample_actions_with_scores(
+        observations=jnp.asarray(observation, dtype=jnp.float32),
+        seed=sample_key, best_of_n_override=8,
+    )
+    return tuple(np.asarray(jax.device_get(value)) for value in output)
+
+
+def _max_abs_difference(first, second) -> float:
+    a, b = np.asarray(first), np.asarray(second)
+    if a.shape != b.shape:
+        return float("inf")
+    if not a.size:
+        return 0.0
+    return float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64))))
+
+
+def _g2_recorded_observation(source: str, row: dict, data) -> np.ndarray:
+    if source == "demo":
+        with h5py.File(SOURCE, "r") as source_file:
+            group = source_file[f"data/{row['demo']}"]
+            return np.concatenate([
+                np.asarray(group[f"obs/{key}"][int(row["frame"])], dtype=np.float32)
+                for key in OBS_KEYS
+            ], axis=-1)
+    with np.load(_episode_npz(int(row["seed"])), allow_pickle=False) as episode:
+        return np.asarray(episode["observations"][int(row["action_start"])], dtype=np.float32)
+
+
+def _dqc_function_body_diff(before_revision: str, after_revision: str) -> dict:
+    import ast
+    import subprocess
+
+    repo = ROOT / "third_party/dqc"
+    names = ("sample_actions", "apply_bfn")
+
+    def definitions(revision):
+        source = subprocess.check_output(
+            ["git", "-C", str(repo), "show", f"{revision}:agents/dqc.py"], text=True
+        )
+        tree = ast.parse(source)
+        found = {name: [] for name in names}
+        stack = []
+
+        class Visitor(ast.NodeVisitor):
+            def visit_ClassDef(self, node):
+                stack.append(node.name)
+                self.generic_visit(node)
+                stack.pop()
+
+            def visit_FunctionDef(self, node):
+                if node.name in found:
+                    found[node.name].append({
+                        "scope": ".".join(stack),
+                        "body": ast.dump(node, include_attributes=False),
+                    })
+                self.generic_visit(node)
+
+        Visitor().visit(tree)
+        return found
+
+    before = definitions(before_revision)
+    after = definitions(after_revision)
+    unchanged = {
+        name: bool(before[name] and before[name] == after[name]) for name in names
+    }
+    changed_files = subprocess.check_output(
+        ["git", "-C", str(repo), "diff", "--name-only", before_revision, after_revision],
+        text=True,
+    ).splitlines()
+    return {
+        "from": before_revision, "to": after_revision,
+        "sample_actions_body_unchanged": unchanged["sample_actions"],
+        "apply_bfn_body_unchanged": unchanged["apply_bfn"],
+        "changed_files": changed_files,
+    }
+
+
 def _sample_one_chunk(agent, observation: np.ndarray, key) -> np.ndarray:
     chunk = np.asarray(jax.device_get(agent.sample_actions(
         observations=jnp.asarray(observation, dtype=jnp.float32),
@@ -1255,6 +1334,8 @@ def _split_units(demo_names: list[str], rollout_seeds: list[int]) -> dict:
 
 
 def stage_g2() -> int:
+    import subprocess
+
     _require_gates("G0", "G1")
     actor, _, _, data, _ = _load_agent()
     graph = _load_graph_and_data()
@@ -1273,30 +1354,115 @@ def stage_g2() -> int:
             else:
                 obs = row["observation"]
                 identity = f"episode_{row['seed']}:{row['decision_index']}"
-            chosen.append({"source": source, "identity": identity, "observation": obs})
-    max_action_error = 0.0
-    chosen_actions = []
+            recorded_obs = _g2_recorded_observation(source, row, data)
+            chosen.append({"source": source, "identity": identity,
+                           "observation": np.asarray(obs, dtype=np.float32),
+                           "recorded_observation": recorded_obs})
+    selected_action_max_error = 0.0
+    repeat_candidate_max_error = 0.0
+    repeat_score_max_error = 0.0
+    repeat_selected_max_error = 0.0
+    legacy_candidate_max_error = 0.0
+    legacy_score_max_error = 0.0
+    legacy_selected_max_error = 0.0
+    observation_record_max_error = 0.0
+    state_rows = []
     for state_index, row in enumerate(chosen):
         base_key = jax.random.fold_in(jax.random.PRNGKey(0), state_index)
-        candidates = _actor_candidates(actor, row["observation"], base_key, count=8)
-        scores = _critic_scores(actor, row["observation"], candidates)
-        selected = int(np.argmax(scores))
-        dqc_selected = np.asarray(jax.device_get(actor.sample_actions(
-            observations=jnp.asarray(row["observation"], dtype=jnp.float32), goals=None,
-            seed=base_key, best_of_n_override=8,
-        )), dtype=np.float32).reshape(-1)[:35]
-        error = float(np.max(np.abs(candidates[selected] - dqc_selected)))
-        max_action_error = max(max_action_error, error)
-        chosen_actions.append({"identity": row["identity"], "candidate_index": selected,
-                               "max_abs_error": error})
+        observation = np.asarray(row["observation"], dtype=np.float32)
+        selected_action, candidates, scores, selected_index = _dqc_sample_actions_with_scores(
+            actor, observation, base_key
+        )
+        selected_again, candidates_again, scores_again, selected_index_again = \
+            _dqc_sample_actions_with_scores(actor, observation, base_key)
+        sample_actions_selected = np.asarray(jax.device_get(actor.sample_actions(
+            observations=jnp.asarray(observation, dtype=jnp.float32), seed=base_key,
+            best_of_n_override=8,
+        )), dtype=np.float32)
+        selected_action = np.asarray(selected_action, dtype=np.float32).reshape(-1)[:35]
+        candidates = np.asarray(candidates, dtype=np.float32).reshape(8, -1)[:, :35]
+        scores = np.asarray(scores, dtype=np.float64).reshape(8)
+        selected_again = np.asarray(selected_again, dtype=np.float32).reshape(-1)[:35]
+        candidates_again = np.asarray(candidates_again, dtype=np.float32).reshape(8, -1)[:, :35]
+        scores_again = np.asarray(scores_again, dtype=np.float64).reshape(8)
+        sample_actions_selected = sample_actions_selected.reshape(-1)[:35]
+        selected = int(np.asarray(selected_index).reshape(-1)[0])
+        selected_again_index = int(np.asarray(selected_index_again).reshape(-1)[0])
+        selected_action_error = _max_abs_difference(selected_action, sample_actions_selected)
+        repeat_candidate_error = _max_abs_difference(candidates, candidates_again)
+        repeat_score_error = _max_abs_difference(scores, scores_again)
+        repeat_selected_error = _max_abs_difference(selected_action, selected_again)
+
+        # Revision 5 path is retained here only for the requested G2 diagnostic.
+        legacy_candidates = _actor_candidates(actor, observation, base_key, count=8)
+        legacy_scores = _critic_scores(actor, observation, legacy_candidates)
+        legacy_selected_index = int(np.argmax(legacy_scores))
+        legacy_candidate_error = _max_abs_difference(legacy_candidates, candidates)
+        legacy_score_error = _max_abs_difference(legacy_scores, scores)
+        legacy_selected_error = _max_abs_difference(
+            legacy_candidates[legacy_selected_index], selected_action
+        )
+        observation_record_error = _max_abs_difference(
+            observation, row["recorded_observation"]
+        )
+
+        selected_action_max_error = max(selected_action_max_error, selected_action_error)
+        repeat_candidate_max_error = max(repeat_candidate_max_error, repeat_candidate_error)
+        repeat_score_max_error = max(repeat_score_max_error, repeat_score_error)
+        repeat_selected_max_error = max(repeat_selected_max_error, repeat_selected_error)
+        legacy_candidate_max_error = max(legacy_candidate_max_error, legacy_candidate_error)
+        legacy_score_max_error = max(legacy_score_max_error, legacy_score_error)
+        legacy_selected_max_error = max(legacy_selected_max_error, legacy_selected_error)
+        observation_record_max_error = max(observation_record_max_error, observation_record_error)
+        state_rows.append({
+            "identity": row["identity"], "source": row["source"],
+            "selected_index": selected,
+            "selected_index_repeat": selected_again_index,
+            "sample_actions_selected_max_abs_error": selected_action_error,
+            "repeat_candidate_max_abs_error": repeat_candidate_error,
+            "repeat_score_max_abs_error": repeat_score_error,
+            "repeat_selected_action_max_abs_error": repeat_selected_error,
+            "legacy_candidate_max_abs_difference": legacy_candidate_error,
+            "legacy_score_max_abs_difference": legacy_score_error,
+            "legacy_selected_action_max_abs_difference": legacy_selected_error,
+            "original_vs_recorded_observation_max_abs_difference": observation_record_error,
+        })
+    dqc_revision = subprocess.check_output(
+        ["git", "-C", str(ROOT / "third_party/dqc"), "rev-parse", "HEAD"], text=True
+    ).strip()
+    dqc_diff = _dqc_function_body_diff("be94481", "6eb751e")
+    actor_type = str(actor.config.get("actor_type", "flow"))
+    ema_actor_used = actor_type == "adaln_zero"
     result = {
-        "schema_version": "robomimic_v211b_g2_v2", "states_tested": len(chosen),
+        "schema_version": "robomimic_v211b_g2_rev6_v1", "states_tested": len(chosen),
         "state_sources": [row["source"] for row in chosen],
-        "candidate_selected_action_max_abs_error": max_action_error,
+        "candidate_selected_action_max_abs_error": selected_action_max_error,
         "candidate_action_limit": 1e-6,
-        "states": chosen_actions,
+        "repeat_candidate_max_abs_error": repeat_candidate_max_error,
+        "repeat_score_max_abs_error": repeat_score_max_error,
+        "repeat_selected_action_max_abs_error": repeat_selected_max_error,
+        "repeat_limit": 1e-6,
+        "legacy_revision5_diagnostic": {
+            "same_observation_candidate_max_abs_difference": legacy_candidate_max_error,
+            "same_observation_score_max_abs_difference": legacy_score_max_error,
+            "same_observation_selected_action_max_abs_difference": legacy_selected_max_error,
+            "original_vs_recorded_observation_max_abs_difference": observation_record_max_error,
+            "actor_type": actor_type,
+            "ema_actor_used": ema_actor_used,
+            "ema_actor_parameter_path": "ema_actor_params/modules_actor_bc" if ema_actor_used else "network.params",
+            "revision5_batching": "jax.vmap(sample_fn), jax.vmap(score_fn)",
+            "sample_actions_with_scores_batching": "jax.vmap(sample_fn), jax.vmap(score_fn)",
+        },
+        "dqc_revision": dqc_revision,
+        "dqc_diff_from_be94481_to_6eb751e": dqc_diff,
+        "states": state_rows,
     }
-    result["passed"] = bool(len(chosen) == 8 and max_action_error <= 1e-6)
+    result["passed"] = bool(
+        len(chosen) == 8
+        and selected_action_max_error <= 1e-6
+        and repeat_candidate_max_error <= 1e-6
+        and repeat_score_max_error <= 1e-6
+    )
     _write(OUT / "gates/g2.json", result)
     print(json.dumps(result, indent=2), flush=True)
     return 0 if result["passed"] else 4
@@ -1710,9 +1876,12 @@ def stage_counterfactual() -> int:
             copy_records.append({"state_index": index, "source_id": row["source_id"],
                                  "clone_label": "snapshot-S", **state_clone})
             candidate_key = jax.random.fold_in(jax.random.PRNGKey(0), index)
-            candidates = _actor_candidates(actor, observations[index], candidate_key, count=8)
-            scores = _critic_scores(actor, observations[index], candidates)
-            chosen = int(np.argmax(scores))
+            _, candidates, scores, chosen_index = _dqc_sample_actions_with_scores(
+                actor, observations[index], candidate_key
+            )
+            candidates = np.asarray(candidates, dtype=np.float32).reshape(8, -1)[:, :35]
+            scores = np.asarray(scores, dtype=np.float64).reshape(8)
+            chosen = int(np.asarray(chosen_index).reshape(-1)[0])
             candidates_out[index] = candidates
             scores_out[index] = scores
             selected_out[index] = chosen
@@ -2184,9 +2353,12 @@ def stage_report() -> int:
     gates = {name: json.loads(path.read_text(encoding="utf-8"))
              for name, path in gate_paths.items() if path.is_file()}
     g0 = gates.get("G0", {})
-    start_path = OUT / "logs/intermediate/g1_attempt6_rev5/start.json"
+    start_path = OUT / "logs/g2_rev6_start.json"
     start = json.loads(start_path.read_text(encoding="utf-8")) if start_path.is_file() else {}
-    root_head = start.get("root_head") or subprocess.check_output(
+    start_root_head = start.get("root_head") or subprocess.check_output(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True
+    ).strip()
+    current_root_head = subprocess.check_output(
         ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True
     ).strip()
     r1_path = OUT / "rollouts/r1.json"
@@ -2196,6 +2368,9 @@ def stage_report() -> int:
     previous_g1a_path = OUT / "logs/intermediate/g1_attempt6_rev5/gates/g1a_rev5.json"
     previous_g1a = (json.loads(previous_g1a_path.read_text(encoding="utf-8"))
                     if previous_g1a_path.is_file() else {})
+    previous_g2_path = OUT / "logs/intermediate/g2_attempt1/gates/g2.json"
+    previous_g2 = (json.loads(previous_g2_path.read_text(encoding="utf-8"))
+                   if previous_g2_path.is_file() else {})
 
     lines = [
         "# Graph Critic v2.1.1b precision verifier — Square",
@@ -2207,7 +2382,7 @@ def stage_report() -> int:
         "## 1. 동기화, 시작 상태, 데이터 확인, 게이트",
         "",
         "| 항목 | 값 |", "|---|---|",
-        f"| 시작 HEAD | `{root_head[:7]}` |",
+        f"| 시작 HEAD | `{start_root_head[:7]}` |",
         "| 시작 작업 트리 | 루트·QC·FQL·DQC clean |",
         f"| G0 | {('통과' if g0.get('passed') else '실패' if g0 else '미실행')} |",
         f"| 원본 HDF5 SHA256 | `{g0.get('source_sha256', '—')}` |",
@@ -2251,6 +2426,18 @@ def stage_report() -> int:
             lines.append(f"| `{state_id}` | `{frame}` | `{saved_time:.17g}` | `{delta:.17g}` |")
     else:
         lines.append("미실행.")
+    if previous_g2:
+        worst_previous_g2 = max(previous_g2.get("states", []),
+                                key=lambda row: row.get("max_abs_error", -1.0), default={})
+        lines.extend([
+            "",
+            "### 개정 5.1 첫 G2 실패와 진단",
+            "",
+            f"통과: `{int(bool(previous_g2.get('passed')))}`; 상태 수: `{previous_g2.get('states_tested', '—')}`; "
+            f"최대 오차: `{previous_g2.get('candidate_selected_action_max_abs_error', '—')}`; "
+            f"한계: `{previous_g2.get('candidate_action_limit', '—')}`; "
+            f"상태: `{worst_previous_g2.get('identity', '—')}`; 후보 인덱스: `{worst_previous_g2.get('candidate_index', '—')}`.",
+        ])
     lines.extend(["", "### G1 개정 5.1", "", "| 게이트 | 통과 | 상태 수 | 기준 |", "|---|---:|---:|---|"])
     for name, criterion in (
         ("G1a", "A/B/A; early success/horizon allowed; A frame/reason equal; executed-frame integration state·observation `≤1e-9`; A labels equal; B end ignored"),
@@ -2271,20 +2458,49 @@ def stage_report() -> int:
     if "G1" in gates:
         lines.append(f"| G1 | {int(bool(gates['G1'].get('passed')))} | `60` | G1a–G1d |")
     lines.extend(["", "### G2–G3", "", "| 게이트 | 통과 | 상태 수 | 기준 | 최대 오차 / 상태 |", "|---|---:|---:|---|---|"])
-    for name, criterion in (("G2", "candidate action max abs error `≤1e-6`"),
+    for name, criterion in (("G2", "returned selection vs `sample_actions` `≤1e-6`; repeated candidates and scores `≤1e-6`"),
                             ("G3", "split unit disjoint; seeds `3000–3049` disjoint from `0–49`, `1000–1049`, `2000–2049`")):
         gate = gates.get(name)
         if gate is None:
             lines.append(f"| {name} | 미실행 | — | {criterion} | — |")
         elif name == "G2":
-            worst = max(gate.get("states", []), key=lambda row: row.get("max_abs_error", -1.0), default={})
-            detail = (f"`{gate.get('candidate_selected_action_max_abs_error')}` / "
-                      f"`{worst.get('identity', '—')}:candidate={worst.get('candidate_index', '—')}`")
+            worst = max(gate.get("states", []),
+                        key=lambda row: row.get("sample_actions_selected_max_abs_error", -1.0),
+                        default={})
+            detail = (f"selected `{gate.get('candidate_selected_action_max_abs_error')}`; "
+                      f"repeat candidates `{gate.get('repeat_candidate_max_abs_error')}`; "
+                      f"repeat scores `{gate.get('repeat_score_max_abs_error')}`; "
+                      f"`{worst.get('identity', '—')}`")
             lines.append(f"| G2 | {int(bool(gate.get('passed')))} | `{gate.get('states_tested', '—')}` | {criterion} | {detail} |")
         else:
             lines.append(f"| G3 | {int(bool(gate.get('passed')))} | — | {criterion} | — |")
     if gates.get("G2", {}).get("passed") is False:
         lines.append("G2 실패 뒤 G3, E1, 상태 선택, counterfactual, verifier: 미실행.")
+    if "G2" in gates and gates["G2"].get("legacy_revision5_diagnostic"):
+        g2 = gates["G2"]
+        diagnostic = g2["legacy_revision5_diagnostic"]
+        dqc_diff = g2.get("dqc_diff_from_be94481_to_6eb751e", {})
+        lines.extend(["", "#### G2 개정 6 진단", "",
+                      f"DQC 포인터: `{start.get('dqc_head', '—')[:7]}` → `{g2.get('dqc_revision', '—')[:7]}`; "
+                      f"변경 파일: `{dqc_diff.get('changed_files', [])}`; "
+                      f"`sample_actions` 본문 동일: `{dqc_diff.get('sample_actions_body_unchanged', '—')}`; "
+                      f"`apply_bfn` 본문 동일: `{dqc_diff.get('apply_bfn_body_unchanged', '—')}`.",
+                      f"개정 5 대비 동일 obs 최대 차이: 후보 `{diagnostic.get('same_observation_candidate_max_abs_difference', '—')}`; "
+                      f"점수 `{diagnostic.get('same_observation_score_max_abs_difference', '—')}`; "
+                      f"선택 행동 `{diagnostic.get('same_observation_selected_action_max_abs_difference', '—')}`.",
+                      f"원래 obs와 기록 obs 최대 차이: `{diagnostic.get('original_vs_recorded_observation_max_abs_difference', '—')}`.",
+                      f"actor type: `{diagnostic.get('actor_type', '—')}`; EMA actor 사용: `{diagnostic.get('ema_actor_used', '—')}`; "
+                      f"파라미터: `{diagnostic.get('ema_actor_parameter_path', '—')}`.",
+                      f"배치: 개정 5 `{diagnostic.get('revision5_batching', '—')}`; "
+                      f"`sample_actions_with_scores` `{diagnostic.get('sample_actions_with_scores_batching', '—')}`.",
+                      "",
+                      "| 상태 | 선택 vs `sample_actions` | 반복 후보 | 반복 점수 | 개정 5 후보 차이 | 기록 obs 차이 |",
+                      "|---|---:|---:|---:|---:|---:|"])
+        for row in g2.get("states", []):
+            lines.append(f"| `{row['identity']}` | `{row['sample_actions_selected_max_abs_error']}` | "
+                         f"`{row['repeat_candidate_max_abs_error']}` | `{row['repeat_score_max_abs_error']}` | "
+                         f"`{row['legacy_candidate_max_abs_difference']}` | "
+                         f"`{row['original_vs_recorded_observation_max_abs_difference']}` |")
     if "G1a" in gates:
         lines.extend(["", "#### G1a 최대 반복 오차", "",
                       "| 블록 | 최대 오차 | 상태 | frame |", "|---|---:|---|---:|"])
@@ -2401,7 +2617,7 @@ def stage_report() -> int:
     commands, _ = _report_commands()
     lines.extend(["", "## 7. 산출물, 커밋, push 명령", "",
                   "산출물 경로: `outputs/robomimic/square_mh/v2.1.1b/`.  ",
-                  f"현재 root HEAD: `{root_head[:7]}`  ",
+                  f"보고서 작성 시 root HEAD: `{current_root_head[:7]}`  ",
                   "R1은 개정 2 수집본을 사용했고 이번 작업에서 재수집하지 않았다.",
                   "", "저장소별 push 대상 commit:", "", "| 저장소 | commit |", "|---|---|"])
     for name, _, commits in commands:
@@ -2414,7 +2630,7 @@ def stage_report() -> int:
     report_path.parent.mkdir(parents=True, exist_ok=True)
     content = "\n".join(line.rstrip() for line in lines).rstrip() + "\n"
     report_path.write_text(content, encoding="utf-8")
-    print(json.dumps({"report": str(report_path), "root_head_before_report_commit": root_head,
+    print(json.dumps({"report": str(report_path), "root_head_before_report_commit": current_root_head,
                       "g1_passed": gates.get("G1", {}).get("passed"),
                       "resource_rows": len(resources)}, indent=2), flush=True)
     return 0

@@ -41,11 +41,13 @@ def _evaluation_specs() -> list[dict]:
     def add(task: str, source: str, step: int, n: int, seed_start: int, seed_end: int, hard=False):
         if source == "small_n":
             base = ROOT / "outputs/robomimic/v21e/small_n/evaluations"
+            phase = "final"
+            path = base / task / f"actor_{step:06d}_n{n}"
         else:
             base = ROOT / "outputs/robomimic/v21e/gc_select/evaluations"
-        phase = "final" if seed_start == 1000 else "screen"
-        stem = f"actor_{step:06d}_n{n}"
-        path = base / task / phase / stem
+            phase = "final" if seed_start == 1000 else "screen"
+            stem = f"actor_{step:06d}_n{n}"
+            path = base / task / phase / stem
         rows.append({
             "task": task, "source": source, "step": step, "n": n,
             "seed_start": seed_start, "seed_end": seed_end,

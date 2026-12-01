@@ -27,11 +27,13 @@ require_replay() {
 
 case "$STAGE" in
   gate)
-    if [[ -e $OUT ]]; then
-      echo "refusing to reuse existing diagnostic output directory: $OUT" >&2
+    if [[ -f $OUT/gates.json ]]; then
+      echo "input gate has already run; preserve it and do not overwrite: $OUT/gates.json" >&2
       exit 4
     fi
-    "$DRIVER" "$STAGE" "$OUT" -- "$PY" "$PROGRAM" "$STAGE" --output "$OUT"
+    DRIVER_STAGE=gate
+    if [[ -d $OUT ]]; then DRIVER_STAGE=gate-retry; fi
+    "$DRIVER" "$DRIVER_STAGE" "$OUT" -- "$PY" "$PROGRAM" "$STAGE" --output "$OUT"
     ;;
   replay-can|replay-square)
     require_gate

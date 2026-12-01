@@ -456,7 +456,7 @@ def _load_cached_node_graph(task, data, geom, world_order, eef_order, graph_dir,
     components = np.load(graph_dir / "components.npy", mmap_mode="r", allow_pickle=False)
     delta = np.load(graph_dir / "delta_components.npy", mmap_mode="r", allow_pickle=False)
     radii = np.load(graph_dir / "local_radii.npy", mmap_mode="r", allow_pickle=False)
-    nearest = np.load(graph_dir / "nearest.npy", mmap_mode="r", allow_pickle=False)
+    nearest = np.array(np.load(graph_dir / "nearest.npy", mmap_mode="r", allow_pickle=False), copy=True)
     delta_f = np.load(graph_dir / "delta_feature.npy", mmap_mode="r", allow_pickle=False)
     tau_f = np.asarray(delta_f[nearest].mean(axis=1), dtype=np.float64)
     radius_stats = {

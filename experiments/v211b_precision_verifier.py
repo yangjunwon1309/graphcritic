@@ -342,6 +342,13 @@ def _reconstruct_gripper_current_action(actions: np.ndarray) -> np.ndarray:
     return current_action
 
 
+def _panda_gripper(env):
+    robot = env.env.env.robots[0]
+    if len(robot.arms) != 1:
+        raise RuntimeError(f"expected one Panda arm, found {robot.arms}")
+    return robot.gripper[robot.arms[0]]
+
+
 def _state_gripper_current_action(*, source: str, frame: int,
                                   demo: str | None = None, seed: int | None = None) -> np.ndarray:
     if source == "demo":
@@ -365,7 +372,7 @@ def _restore_simulator_state(env, sim_state: np.ndarray, frame: int,
     env.t = int(frame)
     env.episode_return = 0
     env.episode_length = 0
-    env.env.env.robots[0].gripper.current_action = np.asarray(gripper_current_action).copy()
+    _panda_gripper(env).current_action = np.asarray(gripper_current_action).copy()
     return np.asarray(env.get_observation(), dtype=np.float32)
 
 
@@ -734,7 +741,7 @@ def stage_g1c() -> int:
             obs, _ = env.reset(options={"seed": seed})
             key_stream = jax.random.PRNGKey(seed)
             expected_current_action = np.zeros(1, dtype=np.float64)
-            actual = np.asarray(env.env.env.robots[0].gripper.current_action).copy()
+            actual = np.asarray(_panda_gripper(env).current_action).copy()
             initial_actual = actual.copy()
             initial_match = np.array_equal(actual, expected_current_action)
             seed_mismatch_count = 0
@@ -764,7 +771,7 @@ def stage_g1c() -> int:
                     obs, _, terminated, truncated, _ = env.step(action)
                     frames += 1
                     done = bool(terminated or truncated)
-                    actual = np.asarray(env.env.env.robots[0].gripper.current_action).copy()
+                    actual = np.asarray(_panda_gripper(env).current_action).copy()
                     equal = actual.shape == expected_current_action.shape and np.array_equal(
                         actual, expected_current_action
                     )

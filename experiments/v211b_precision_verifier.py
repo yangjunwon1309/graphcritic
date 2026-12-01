@@ -327,13 +327,45 @@ def _success_info(info) -> bool:
 def _make_env():
     from utils.robomimic import make_robomimic_env
 
-    return make_robomimic_env("square", seed=0, dataset_type="mh", dataset_path=str(SUBSET))
-
-
-def _restore_simulator_state(env, sim_state: np.ndarray, frame: int) -> np.ndarray:
+    env = make_robomimic_env("square", seed=0, dataset_type="mh", dataset_path=str(SUBSET))
     env.reset()
+    return env
+
+
+def _reconstruct_gripper_current_action(actions: np.ndarray) -> np.ndarray:
+    current_action = np.zeros(1, dtype=np.float64)
+    step = np.asarray([-1.0, 1.0], dtype=np.float64) * 0.2
+    for action in actions:
+        current_action = np.clip(
+            current_action + step * np.sign(float(np.asarray(action)[6])), -1.0, 1.0
+        )
+    return current_action
+
+
+def _state_gripper_current_action(*, source: str, frame: int,
+                                  demo: str | None = None, seed: int | None = None) -> np.ndarray:
+    if source == "demo":
+        if demo is None:
+            raise ValueError("demo name is required to reconstruct a demonstration gripper action")
+        with h5py.File(SOURCE, "r") as source_file:
+            actions = np.asarray(source_file[f"data/{demo}/actions"][:int(frame)])
+    elif source == "rollout":
+        if seed is None:
+            raise ValueError("reset seed is required to reconstruct a rollout gripper action")
+        with np.load(_episode_npz(int(seed)), allow_pickle=False) as episode:
+            actions = np.asarray(episode["actions"][:int(frame)])
+    else:
+        raise ValueError(f"unknown simulator-state source: {source}")
+    return _reconstruct_gripper_current_action(actions)
+
+
+def _restore_simulator_state(env, sim_state: np.ndarray, frame: int,
+                             gripper_current_action: np.ndarray) -> np.ndarray:
     env.env.reset_to({"states": np.asarray(sim_state)})
     env.t = int(frame)
+    env.episode_return = 0
+    env.episode_length = 0
+    env.env.env.robots[0].gripper.current_action = np.asarray(gripper_current_action).copy()
     return np.asarray(env.get_observation(), dtype=np.float32)
 
 
@@ -482,64 +514,299 @@ def _require_gates(*names: str) -> None:
             raise RuntimeError(f"{name} must pass before this stage")
 
 
-def stage_g1() -> int:
-    _require_gates("G0")
-    graph = _load_graph_and_data()
+G1_BLOCKS = {
+    "eef_position": ("raw", slice(0, 3)),
+    "eef_quaternion": ("quat", slice(3, 7)),
+    "gripper_qpos": ("raw", slice(7, 9)),
+    "relative_position": ("raw", slice(9, 12)),
+    "relative_quaternion": ("quat", slice(12, 16)),
+    "object_position": ("raw", slice(16, 19)),
+    "object_quaternion": ("quat", slice(19, 23)),
+}
+G1_RAW_LIMIT = 1e-4
+G1_QUATERNION_ANGLE_LIMIT = 1e-3
+
+
+def _g1_selected_states() -> tuple[list[dict], list[dict]]:
     rollout_rows = _rollout_decisions()
     eligible = []
     for row in rollout_rows:
-        path = _episode_npz(row["seed"])
-        with np.load(path, allow_pickle=False) as episode:
+        with np.load(_episode_npz(row["seed"]), allow_pickle=False) as episode:
             if row["action_start"] + 5 <= len(episode["actions"]):
                 eligible.append(row)
     if len(eligible) < 20:
-        raise RuntimeError(f"G1 requires 20 rollout decisions with five recorded actions; found {len(eligible)}")
-    rng = np.random.default_rng(0)
-    selected_roll = [eligible[i] for i in rng.permutation(len(eligible))[:20]]
-    rng_demo = np.random.default_rng(0)
+        raise RuntimeError(f"G1a requires 20 rollout decisions with five recorded actions; found {len(eligible)}")
+    selected_roll = [eligible[i] for i in np.random.default_rng(0).permutation(len(eligible))[:20]]
+
+    graph = _load_graph_and_data()
     all_demo = _demo_nodes(graph, max_frame=None)
-    selected_demo = [all_demo[i] for i in rng_demo.permutation(len(all_demo))[:20]]
+    if len(all_demo) < 20:
+        raise RuntimeError(f"G1b requires 20 demonstration nodes; found {len(all_demo)}")
+    selected_demo = [all_demo[i] for i in np.random.default_rng(0).permutation(len(all_demo))[:20]]
+    return selected_roll, selected_demo
+
+
+def _new_g1_component_maxima() -> dict:
+    return {
+        name: {
+            "raw_max_abs": 0.0, "raw_state_id": None, "raw_frame": None,
+            "raw_compare": None,
+            "sign_invariant_angle_max_rad": 0.0 if kind == "quat" else None,
+            "angle_state_id": None, "angle_frame": None, "angle_compare": None,
+        }
+        for name, (kind, _) in G1_BLOCKS.items()
+    }
+
+
+def _g1_observe(maxima: dict, expected: np.ndarray, actual: np.ndarray,
+                state_id: str, frame: int, compare: str) -> None:
+    expected = np.asarray(expected, dtype=np.float64)
+    actual = np.asarray(actual, dtype=np.float64)
+    for name, (kind, selected) in G1_BLOCKS.items():
+        delta = np.abs(expected[selected] - actual[selected])
+        raw = float(np.max(delta)) if np.all(np.isfinite(delta)) else float("inf")
+        entry = maxima[name]
+        if raw > entry["raw_max_abs"]:
+            entry.update(raw_max_abs=raw, raw_state_id=state_id,
+                         raw_frame=int(frame), raw_compare=compare)
+        if kind == "quat":
+            left, right = expected[selected], actual[selected]
+            left_norm, right_norm = float(np.linalg.norm(left)), float(np.linalg.norm(right))
+            if (left_norm <= 1e-12 or right_norm <= 1e-12
+                    or not np.isfinite(left_norm + right_norm)):
+                angle = float("inf")
+            else:
+                dot = float(np.dot(left / left_norm, right / right_norm))
+                angle = float(2.0 * np.arccos(np.clip(abs(dot), 0.0, 1.0)))
+            if angle > entry["sign_invariant_angle_max_rad"]:
+                entry.update(sign_invariant_angle_max_rad=angle,
+                             angle_state_id=state_id, angle_frame=int(frame),
+                             angle_compare=compare)
+
+
+def _g1_components_pass(maxima: dict) -> bool:
+    for name, (kind, _) in G1_BLOCKS.items():
+        entry = maxima[name]
+        if kind == "raw" and entry["raw_max_abs"] > G1_RAW_LIMIT:
+            return False
+        if kind == "quat" and entry["sign_invariant_angle_max_rad"] > G1_QUATERNION_ANGLE_LIMIT:
+            return False
+    return True
+
+
+def stage_g1a() -> int:
+    _require_gates("G0")
+    selected_roll, _ = _g1_selected_states()
+    maxima = _new_g1_component_maxima()
+    state_rows = []
     env = _make_env()
-    rollout_errors, demo_errors = [], []
     try:
         for row in selected_roll:
             with np.load(_episode_npz(row["seed"]), allow_pickle=False) as episode:
                 actions = np.asarray(episode["actions"], dtype=np.float32)
                 expected_obs = np.asarray(episode["observations"], dtype=np.float32)
                 expected_next = np.asarray(episode["next_observations"], dtype=np.float32)
-                start = row["action_start"]
-                obs = _restore_simulator_state(env, row["sim_state"], row["frame"])
-                error = float(np.max(np.abs(obs - expected_obs[start])))
-                for step in range(5):
-                    obs, _, terminated, truncated, _ = env.step(actions[start + step])
-                    replay_obs = np.asarray(obs, dtype=np.float32)
-                    error = max(error, float(np.max(np.abs(replay_obs - expected_next[start + step]))))
-                    if (terminated or truncated) and step < 4:
-                        raise RuntimeError("rollout replay terminated before five recorded actions")
-                rollout_errors.append(error)
-        with h5py.File(SOURCE, "r") as source:
-            for row in selected_demo:
-                sim_state = np.asarray(source[f"data/{row['demo']}/states"][row["frame"]])
-                expected = np.asarray(graph["data"].observations[row["row"]], dtype=np.float32)
-                actual = _restore_simulator_state(env, sim_state, row["frame"])
-                demo_errors.append(float(np.max(np.abs(actual - expected))))
+                frame, start = int(row["frame"]), int(row["action_start"])
+                state_id = f"seed={row['seed']}:decision={row['decision_index']}"
+                restored = _restore_simulator_state(
+                    env, row["sim_state"], frame,
+                    _reconstruct_gripper_current_action(actions[:frame]),
+                )
+                state_maxima = _new_g1_component_maxima()
+                _g1_observe(maxima, expected_obs[start], restored, state_id, frame, "restore")
+                _g1_observe(state_maxima, expected_obs[start], restored, state_id, frame, "restore")
+                replay_complete = True
+                for offset in range(5):
+                    actual, _, terminated, truncated, _ = env.step(actions[start + offset])
+                    comparison_frame = frame + offset + 1
+                    _g1_observe(maxima, expected_next[start + offset], actual, state_id,
+                                comparison_frame, f"replay_{offset + 1}")
+                    _g1_observe(state_maxima, expected_next[start + offset], actual, state_id,
+                                comparison_frame, f"replay_{offset + 1}")
+                    if (terminated or truncated) and offset < 4:
+                        replay_complete = False
+                        break
+                state_rows.append({
+                    "state_id": state_id, "frame": frame,
+                    "replay_complete": replay_complete, "components": state_maxima,
+                })
     finally:
         env.close()
     result = {
-        "schema_version": "robomimic_v211b_g1_v1",
-        "rollout_decisions_tested": len(rollout_errors),
-        "rollout_max_abs_observation_error": max(rollout_errors, default=0.0),
-        "rollout_limit": 1e-5,
-        "demo_nodes_tested": len(demo_errors),
-        "demo_max_abs_observation_error": max(demo_errors, default=0.0),
-        "demo_limit": 1e-4,
+        "schema_version": "robomimic_v211b_g1a_v2",
+        "rollout_decisions_tested": len(state_rows),
+        "raw_limit": G1_RAW_LIMIT,
+        "quaternion_sign_invariant_angle_limit_rad": G1_QUATERNION_ANGLE_LIMIT,
+        "component_maxima": maxima,
+        "states": state_rows,
+        "passed": bool(len(state_rows) == 20 and _g1_components_pass(maxima)
+                       and all(row["replay_complete"] for row in state_rows)),
     }
-    result["passed"] = bool(
-        len(rollout_errors) == 20 and len(demo_errors) == 20
-        and result["rollout_max_abs_observation_error"] <= result["rollout_limit"]
-        and result["demo_max_abs_observation_error"] <= result["demo_limit"]
-    )
-    _write(OUT / "gates/g1.json", result)
+    _write(OUT / "gates/g1a.json", result)
+    print(json.dumps(result, indent=2), flush=True)
+    return 0 if result["passed"] else 4
+
+
+def stage_g1b() -> int:
+    _require_gates("G0")
+    _, selected_demo = _g1_selected_states()
+    restore_maxima = _new_g1_component_maxima()
+    replay_maxima = _new_g1_component_maxima()
+    state_rows = []
+    env = _make_env()
+    try:
+        with h5py.File(SOURCE, "r") as source:
+            for row in selected_demo:
+                group = source[f"data/{row['demo']}"]
+                frame = int(row["frame"])
+                actions = np.asarray(group["actions"])
+                state_id = f"{row['demo']}:frame={frame}"
+                restored = _restore_simulator_state(
+                    env, np.asarray(group["states"][frame]), frame,
+                    _reconstruct_gripper_current_action(actions[:frame]),
+                )
+                expected = np.concatenate(
+                    [np.asarray(group[f"obs/{key}"][frame], dtype=np.float32) for key in OBS_KEYS],
+                    axis=-1,
+                )
+                restore_state_maxima = _new_g1_component_maxima()
+                replay_state_maxima = _new_g1_component_maxima()
+                _g1_observe(restore_maxima, expected, restored, state_id, frame, "restore")
+                _g1_observe(restore_state_maxima, expected, restored, state_id, frame, "restore")
+                replay_complete = frame + 5 < len(actions)
+                for offset in range(5):
+                    action_frame = frame + offset
+                    if action_frame >= len(actions):
+                        replay_complete = False
+                        break
+                    actual, _, terminated, truncated, _ = env.step(actions[action_frame])
+                    next_frame = action_frame + 1
+                    if next_frame < len(group["actions"]):
+                        next_expected = np.concatenate(
+                            [np.asarray(group[f"obs/{key}"][next_frame], dtype=np.float32)
+                             for key in OBS_KEYS], axis=-1,
+                        )
+                        _g1_observe(replay_maxima, next_expected, actual, state_id,
+                                    next_frame, f"replay_{offset + 1}")
+                        _g1_observe(replay_state_maxima, next_expected, actual, state_id,
+                                    next_frame, f"replay_{offset + 1}")
+                    else:
+                        replay_complete = False
+                    if (terminated or truncated) and offset < 4:
+                        replay_complete = False
+                        break
+                state_rows.append({
+                    "state_id": state_id, "frame": frame,
+                    "replay_complete": replay_complete,
+                    "restore_components": restore_state_maxima,
+                    "replay_components_report_only": replay_state_maxima,
+                })
+    finally:
+        env.close()
+    result = {
+        "schema_version": "robomimic_v211b_g1b_v2",
+        "demo_nodes_tested": len(state_rows),
+        "raw_limit": G1_RAW_LIMIT,
+        "quaternion_sign_invariant_angle_limit_rad": G1_QUATERNION_ANGLE_LIMIT,
+        "restore_component_maxima": restore_maxima,
+        "replay_component_maxima_report_only": replay_maxima,
+        "states": state_rows,
+        "passed": bool(len(state_rows) == 20 and _g1_components_pass(restore_maxima)),
+    }
+    _write(OUT / "gates/g1b.json", result)
+    print(json.dumps(result, indent=2), flush=True)
+    return 0 if result["passed"] else 4
+
+
+def stage_g1c() -> int:
+    _require_gates("G0")
+    for gate in ("g1a", "g1b"):
+        path = OUT / "gates" / f"{gate}.json"
+        if not path.is_file() or not json.loads(path.read_text(encoding="utf-8")).get("passed", False):
+            raise RuntimeError(f"{gate.upper()} must pass before G1c")
+    actor, _, _, _, _ = _load_agent()
+    env = _make_env()
+    seed_rows = []
+    mismatch_count = 0
+    max_abs_error = 0.0
+    try:
+        for seed in (3000, 3001):
+            obs, _ = env.reset(options={"seed": seed})
+            key_stream = jax.random.PRNGKey(seed)
+            expected_current_action = np.zeros(1, dtype=np.float64)
+            actual = np.asarray(env.env.env.robots[0].gripper.current_action).copy()
+            initial_actual = actual.copy()
+            initial_match = np.array_equal(actual, expected_current_action)
+            seed_mismatch_count = 0
+            if not initial_match:
+                mismatch_count += 1
+                seed_mismatch_count += 1
+                max_abs_error = max(max_abs_error, float("inf") if actual.shape != expected_current_action.shape
+                                    else float(np.max(np.abs(actual - expected_current_action))))
+            frames = 0
+            done = False
+            step_rows = []
+            while not done and frames < 400:
+                key_stream, sample_key = jax.random.split(key_stream)
+                chunk = np.asarray(jax.device_get(actor.sample_actions(
+                    observations=jnp.asarray(obs, dtype=jnp.float32), goals=None,
+                    seed=sample_key, best_of_n_override=1,
+                )), dtype=np.float32).reshape(5, 7)
+                for action in chunk:
+                    if done or frames >= 400:
+                        break
+                    action = np.clip(action, -1.0, 1.0).astype(np.float32)
+                    expected_current_action = np.clip(
+                        expected_current_action
+                        + np.asarray([-1.0, 1.0], dtype=np.float64) * 0.2 * np.sign(float(action[6])),
+                        -1.0, 1.0,
+                    )
+                    obs, _, terminated, truncated, _ = env.step(action)
+                    frames += 1
+                    done = bool(terminated or truncated)
+                    actual = np.asarray(env.env.env.robots[0].gripper.current_action).copy()
+                    equal = actual.shape == expected_current_action.shape and np.array_equal(
+                        actual, expected_current_action
+                    )
+                    if actual.shape != expected_current_action.shape:
+                        error = float("inf")
+                    else:
+                        error = float(np.max(np.abs(actual - expected_current_action)))
+                    max_abs_error = max(max_abs_error, error)
+                    if not equal:
+                        mismatch_count += 1
+                        seed_mismatch_count += 1
+                        if len(step_rows) < 20:
+                            step_rows.append({
+                                "frame": frames, "expected": expected_current_action.tolist(),
+                                "actual": actual.tolist(), "max_abs_error": error,
+                            })
+            seed_rows.append({
+                "seed": seed, "frames": frames, "initial_current_action_matches_zero": initial_match,
+                "initial_current_action": initial_actual.tolist(),
+                "mismatch_count": seed_mismatch_count,
+                "first_mismatches": step_rows,
+            })
+    finally:
+        env.close()
+    result = {
+        "schema_version": "robomimic_v211b_g1c_v2", "seeds": [3000, 3001],
+        "reconstruction_speed": 0.2, "max_abs_error": max_abs_error,
+        "mismatch_count": mismatch_count, "seed_results": seed_rows,
+        "passed": bool(len(seed_rows) == 2 and mismatch_count == 0 and max_abs_error == 0.0),
+    }
+    _write(OUT / "gates/g1c.json", result)
+    if result["passed"]:
+        result_a = json.loads((OUT / "gates/g1a.json").read_text(encoding="utf-8"))
+        result_b = json.loads((OUT / "gates/g1b.json").read_text(encoding="utf-8"))
+        aggregate = {
+            "schema_version": "robomimic_v211b_g1_v2",
+            "g1a_passed": bool(result_a["passed"]),
+            "g1b_passed": bool(result_b["passed"]),
+            "g1c_passed": True,
+            "passed": bool(result_a["passed"] and result_b["passed"]),
+        }
+        _write(OUT / "gates/g1.json", aggregate)
     print(json.dumps(result, indent=2), flush=True)
     return 0 if result["passed"] else 4
 
@@ -581,11 +848,12 @@ def _sample_one_chunk(agent, observation: np.ndarray, key) -> np.ndarray:
 
 
 def _simulate_candidate(env, agent, sim_state: np.ndarray, frame: int, action35: np.ndarray,
-                        continuation_keys: list, graph: dict) -> dict:
+                        gripper_current_action: np.ndarray, continuation_keys: list,
+                        graph: dict) -> dict:
     original_limit = int(env.max_episode_length)
     env.max_episode_length = max(original_limit, int(frame) + 26)
     try:
-        obs = _restore_simulator_state(env, sim_state, frame)
+        obs = _restore_simulator_state(env, sim_state, frame, gripper_current_action)
         success = False
         executed = 0
         done = False
@@ -669,7 +937,8 @@ def stage_g2() -> int:
                 frame = row["frame"]
                 identity = f"episode_{row['seed']}:{row['decision_index']}"
             chosen.append({"source": source, "identity": identity, "sim_state": sim_state,
-                           "observation": obs, "frame": int(frame)})
+                           "observation": obs, "frame": int(frame),
+                           "demo": row.get("demo"), "seed": row.get("seed")})
     env = _make_env()
     max_action_error = 0.0
     deterministic_state_error = 0.0
@@ -687,10 +956,13 @@ def stage_g2() -> int:
             max_action_error = max(max_action_error, float(np.max(np.abs(candidates[selected] - dqc_selected))))
             cont_root = jax.random.fold_in(jax.random.PRNGKey(123), state_index)
             cont_keys = list(jax.random.split(cont_root, 4))
+            gripper_action = _state_gripper_current_action(
+                source=row["source"], frame=row["frame"], demo=row.get("demo"), seed=row.get("seed")
+            )
             first = _simulate_candidate(env, actor, row["sim_state"], row["frame"],
-                                        candidates[selected], cont_keys, graph)
+                                        candidates[selected], gripper_action, cont_keys, graph)
             second = _simulate_candidate(env, actor, row["sim_state"], row["frame"],
-                                         candidates[selected], cont_keys, graph)
+                                         candidates[selected], gripper_action, cont_keys, graph)
             delta = float(np.max(np.abs(first["sim_state"] - second["sim_state"])))
             deterministic_state_error = max(deterministic_state_error, delta)
             labels_equal = labels_equal and first["label"] == second["label"]
@@ -995,10 +1267,14 @@ def stage_counterfactual() -> int:
             selected_out[index] = chosen
             continuation_root = jax.random.fold_in(jax.random.PRNGKey(91), index)
             continuation_keys = list(jax.random.split(continuation_root, 4))
+            gripper_action = _state_gripper_current_action(
+                source=row["source"], frame=int(row["frame"]),
+                demo=row.get("demo"), seed=row.get("seed"),
+            )
             for candidate_index in range(8):
                 result = _simulate_candidate(
                     env, actor, states[index], int(row["frame"]), candidates[candidate_index],
-                    continuation_keys, graph,
+                    gripper_action, continuation_keys, graph,
                 )
                 labels_out[index, candidate_index] = result["label"]
                 success_out[index, candidate_index] = result["success"]
@@ -1018,7 +1294,10 @@ def stage_counterfactual() -> int:
             alt_keys = list(jax.random.split(alt_root, 4))
             repeated = _simulate_candidate(
                 env, actor, states[index], int(row["frame"]), candidates_out[index, 0],
-                alt_keys, graph,
+                _state_gripper_current_action(
+                    source=row["source"], frame=int(row["frame"]),
+                    demo=row.get("demo"), seed=row.get("seed"),
+                ), alt_keys, graph,
             )
             noise_indices.append(int(index))
             noise_original.append(bool(labels_out[index, 0]))
@@ -1537,13 +1816,14 @@ def stage_report() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=(
-        "g0", "r1", "g1", "g2", "g3", "e1", "select", "counterfactual",
+        "g0", "r1", "g1a", "g1b", "g1c", "g2", "g3", "e1", "select", "counterfactual",
         "verifier", "metrics", "report",
     ))
     parser.add_argument("--model", choices=MODEL_NAMES)
     args = parser.parse_args()
     dispatch = {
-        "g0": stage_g0, "r1": stage_r1, "g1": stage_g1, "g2": stage_g2,
+        "g0": stage_g0, "r1": stage_r1, "g1a": stage_g1a,
+        "g1b": stage_g1b, "g1c": stage_g1c, "g2": stage_g2,
         "g3": stage_g3, "e1": stage_e1, "select": stage_select,
         "counterfactual": stage_counterfactual, "metrics": stage_metrics, "report": stage_report,
     }

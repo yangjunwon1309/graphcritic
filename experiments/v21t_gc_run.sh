@@ -39,7 +39,8 @@ gpu_gate() {
 }
 
 train() {
-  local condition=$1 mode=$2 stage_name="transport-mh-${condition,,}"
+  local condition=$1 mode=$2
+  local stage_name="transport-mh-${condition,,}"
   local save_dir=$OUT/runs/$condition/seed0
   local data_path=$OUT/data/wo_subset.hdf5
   local cache=$OUT/data/cache

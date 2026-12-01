@@ -708,6 +708,23 @@ G1_BLOCKS = {
     "object_position": ("raw", slice(16, 19)),
     "object_quaternion": ("quat", slice(19, 23)),
 }
+
+
+def _g1_block_errors(expected: np.ndarray, actual: np.ndarray) -> dict:
+    expected = np.asarray(expected, dtype=np.float64)
+    actual = np.asarray(actual, dtype=np.float64)
+    result = {}
+    for name, (kind, selected) in G1_BLOCKS.items():
+        if kind == "quat":
+            result[name] = min(
+                float(np.max(np.abs(expected[selected] - actual[selected]))),
+                float(np.max(np.abs(expected[selected] + actual[selected]))),
+            )
+        else:
+            result[name] = float(np.max(np.abs(expected[selected] - actual[selected])))
+    return result
+
+
 def _g1_selected_states_rev5() -> dict[str, list[dict]]:
     rollout_rows = _rollout_decisions(max_frame=375)
     graph = _load_graph_and_data()

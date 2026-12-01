@@ -355,8 +355,10 @@ def run_calibrate() -> dict:
         changed[spec["id"]] = {"record": spec, "decision_count": int(len(scores)),
                                "candidate_u": u, "scores": scores, "old_selected": old_selected}
     candidate_u = np.concatenate(all_u)
-    tau = float(np.percentile(self_u, 90))
-    q90 = float(np.percentile(candidate_u, 90))
+    self_percentiles = np.percentile(np.asarray(self_u, dtype=np.float64), [50, 90, 99])
+    candidate_percentiles = np.percentile(np.asarray(candidate_u, dtype=np.float64), [50, 90, 99])
+    tau = float(self_percentiles[1])
+    q90 = float(candidate_percentiles[1])
     passed = q90 > tau
     lam = float(1.0 / (q90 - tau)) if passed else None
     per_record = []
@@ -380,9 +382,9 @@ def run_calibrate() -> dict:
         "self_u_definition": "row action chunk against 16 nearest observations outside the same demo",
         "candidate_u_definition": "v2.1.1d standardized observation KNN and minimum standardized 35D action-chunk distance",
         "self_u_count": int(len(self_u)),
-        "self_u_percentiles_p50_p90_p99": [float(x) for x in np.percentile(self_u, [50, 90, 99])],
+        "self_u_percentiles_p50_p90_p99": [float(x) for x in self_percentiles],
         "candidate_u_count": int(len(candidate_u)),
-        "candidate_u_percentiles_p50_p90_p99": [float(x) for x in np.percentile(candidate_u, [50, 90, 99])],
+        "candidate_u_percentiles_p50_p90_p99": [float(x) for x in candidate_percentiles],
         "tau": tau, "q90": q90, "lambda": lam, "q90_gt_tau": passed,
         "penalty_at_tau_plus_0_1_gap": float(lam * (report_u - tau)) if passed else None,
         "value_range_max_minus_min_p50_p90": [

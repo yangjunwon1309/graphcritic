@@ -2510,6 +2510,47 @@ def stage_report() -> int:
                          f"`{row['repeat_candidate_max_abs_error']}` | `{row['repeat_score_max_abs_error']}` | "
                          f"`{row['legacy_candidate_max_abs_difference']}` | "
                          f"`{row['original_vs_recorded_observation_max_abs_difference']}` |")
+    lines.extend(["", "### Counterfactual·verifier 실행 재시도", "",
+                  "| 단계 | 종료 코드 | wall time | 최대 RSS KiB | 수치 / 오류 |",
+                  "|---|---:|---:|---:|---|"])
+    for stage in ("counterfactual_rev6", "counterfactual_rev6_retry1"):
+        resource_path = OUT / f"logs/{stage}.resources.json"
+        if not resource_path.is_file():
+            continue
+        resource = json.loads(resource_path.read_text(encoding="utf-8"))
+        detail = "—"
+        if stage == "counterfactual_rev6":
+            time_log = OUT / f"logs/{stage}.time.log"
+            if time_log.is_file():
+                error_line = next((line.strip() for line in time_log.read_text(
+                    encoding="utf-8", errors="replace").splitlines()
+                    if "TypeError: mj_setState()" in line), None)
+                detail = error_line or "mj_setState writable state buffer"
+        else:
+            cf_path = OUT / "counterfactual_rev5.json"
+            if cf_path.is_file():
+                cf = json.loads(cf_path.read_text(encoding="utf-8"))
+                detail = (f"states `{cf.get('state_count', '—')}`; "
+                          f"clone records `{cf.get('copy_measurements', {}).get('record_count', '—')}`")
+        lines.append(f"| {stage} | `{resource.get('exit_code', '—')}` | "
+                     f"`{resource.get('wall_time', '—')}` | `{resource.get('maximum_rss_kib', '—')}` | {detail} |")
+    for attempt_name in ("verifier_v_mlp_attempt1_label_shape_bug",
+                         "verifier_v_mlp_attempt2_integer_complement"):
+        diagnosis_path = OUT / f"logs/intermediate/{attempt_name}/diagnosis.json"
+        if diagnosis_path.is_file():
+            diagnosis = json.loads(diagnosis_path.read_text(encoding="utf-8"))
+            lines.append(f"| {diagnosis.get('attempt', attempt_name)} | `{diagnosis.get('exit_code', '—')}` | — | — | "
+                         f"reported mixed test states demo/rollout `"
+                         f"{diagnosis.get('verifier_reported_demo_confirmed_test_state_count', '—')}/"
+                         f"{diagnosis.get('verifier_reported_rollout_confirmed_test_state_count', '—')}`; "
+                         f"counterfactual mixed states `{diagnosis.get('counterfactual_mixed_label_state_count', '—')}` |")
+    final_v_mlp_path = OUT / "verifier/v_mlp.json"
+    if final_v_mlp_path.is_file():
+        final_v_mlp = json.loads(final_v_mlp_path.read_text(encoding="utf-8"))
+        selection = final_v_mlp.get("selection_success") or {}
+        demo_count = selection.get("demo", {}).get("confirmed_test_state_count", "—")
+        rollout_count = selection.get("rollout", {}).get("confirmed_test_state_count", "—")
+        lines.append(f"| verifier_v_mlp_rev6_retry2 | `0` | — | — | confirmed test states demo/rollout `{demo_count}/{rollout_count}` |")
     if "G1a" in gates:
         lines.extend(["", "#### G1a 최대 반복 오차", "",
                       "| 블록 | 최대 오차 | 상태 | frame |", "|---|---:|---|---:|"])

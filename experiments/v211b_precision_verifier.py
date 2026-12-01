@@ -2184,7 +2184,9 @@ def stage_report() -> int:
     gates = {name: json.loads(path.read_text(encoding="utf-8"))
              for name, path in gate_paths.items() if path.is_file()}
     g0 = gates.get("G0", {})
-    root_head = subprocess.check_output(
+    start_path = OUT / "logs/intermediate/g1_attempt6_rev5/start.json"
+    start = json.loads(start_path.read_text(encoding="utf-8")) if start_path.is_file() else {}
+    root_head = start.get("root_head") or subprocess.check_output(
         ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True
     ).strip()
     r1_path = OUT / "rollouts/r1.json"
@@ -2270,6 +2272,23 @@ def stage_report() -> int:
             if name == "G1b":
                 count = len(gate.get("states", []))
             lines.append(f"| {name} | {int(bool(gate.get('passed')))} | {count} | {criterion} |")
+    if "G1" in gates:
+        lines.append(f"| G1 | {int(bool(gates['G1'].get('passed')))} | `60` | G1a–G1d |")
+    lines.extend(["", "### G2–G3", "", "| 게이트 | 통과 | 상태 수 | 기준 | 최대 오차 / 상태 |", "|---|---:|---:|---|---|"])
+    for name, criterion in (("G2", "candidate action max abs error `≤1e-6`"),
+                            ("G3", "split unit disjoint; seeds `3000–3049` disjoint from `0–49`, `1000–1049`, `2000–2049`")):
+        gate = gates.get(name)
+        if gate is None:
+            lines.append(f"| {name} | 미실행 | — | {criterion} | — |")
+        elif name == "G2":
+            worst = max(gate.get("states", []), key=lambda row: row.get("max_abs_error", -1.0), default={})
+            detail = (f"`{gate.get('candidate_selected_action_max_abs_error')}` / "
+                      f"`{worst.get('identity', '—')}:candidate={worst.get('candidate_index', '—')}`")
+            lines.append(f"| G2 | {int(bool(gate.get('passed')))} | `{gate.get('states_tested', '—')}` | {criterion} | {detail} |")
+        else:
+            lines.append(f"| G3 | {int(bool(gate.get('passed')))} | — | {criterion} | — |")
+    if gates.get("G2", {}).get("passed") is False:
+        lines.append("G2 실패 뒤 G3, E1, 상태 선택, counterfactual, verifier: 미실행.")
     if "G1a" in gates:
         lines.extend(["", "#### G1a 최대 반복 오차", "",
                       "| 블록 | 최대 오차 | 상태 | frame |", "|---|---:|---|---:|"])
@@ -2363,11 +2382,16 @@ def stage_report() -> int:
                   "| 단계 | MemoryMax GiB | wall time | 최대 RSS KiB | 종료 코드 |",
                   "|---|---:|---:|---:|---:|"])
     resources = []
+    seen_resource_records = set()
     for path in sorted((OUT / "logs").rglob("*.resources.json")):
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
+        record_key = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        if record_key in seen_resource_records:
+            continue
+        seen_resource_records.add(record_key)
         resources.append((path, record))
     for path, record in resources:
         stage = path.relative_to(OUT / "logs").as_posix().removesuffix(".resources.json")

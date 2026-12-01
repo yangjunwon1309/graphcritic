@@ -19,7 +19,21 @@ OBS_KEYS = (
     "robot0_gripper_qpos",
     "object",
 )
+TRANSPORT_OBS_KEYS = (
+    "robot0_eef_pos",
+    "robot0_eef_quat",
+    "robot0_gripper_qpos",
+    "robot1_eef_pos",
+    "robot1_eef_quat",
+    "robot1_gripper_qpos",
+    "object",
+)
 SKILLS = {"better": 0, "okay": 1, "worse": 2}
+
+
+def observation_keys_for_task(task: str) -> tuple[str, ...]:
+    """Return the recorded low-dimensional sensor order for a robomimic task."""
+    return TRANSPORT_OBS_KEYS if task == "transport" else OBS_KEYS
 
 
 def make_dqc_absorbing_goal_arrays(
@@ -257,12 +271,136 @@ class RobomimicMH:
     demo_lengths: np.ndarray
 
 
+@dataclass(frozen=True)
+class RobomimicTaskData:
+    """Generic row-aligned low-dimensional data for newly supported tasks."""
+
+    task: str
+    dataset_type: str
+    env_name: str
+    path: Path
+    dataset_id: str
+    observations: np.ndarray
+    next_observations: np.ndarray
+    actions: np.ndarray
+    rewards: np.ndarray
+    terminals: np.ndarray
+    source_demo: np.ndarray
+    demo_names: tuple[str, ...]
+    demo_offsets: np.ndarray
+    demo_lengths: np.ndarray
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def load_robomimic_task(
+    task: str,
+    dataset_type: str,
+    path: str | Path | None = None,
+    *,
+    cache_dir: str | Path,
+) -> RobomimicTaskData:
+    """Load Transport MH or Tool Hang PH into read-only NPY memmaps."""
+    supported = {"can": "mh", "square": "mh", "transport": "mh", "tool_hang": "ph"}
+    if supported.get(task) != dataset_type:
+        raise ValueError("supported task/data pairs are Can MH, Square MH, Transport MH, and Tool Hang PH")
+    try:
+        import h5py
+    except ImportError as exc:  # pragma: no cover - bench environment only
+        raise RuntimeError("robomimic loading requires h5py") from exc
+
+    selected = Path(path) if path is not None else (
+        Path.home() / ".robomimic" / task / dataset_type / "low_dim_v15.hdf5"
+    )
+    selected = selected.expanduser().resolve()
+    if not selected.is_file():
+        raise FileNotFoundError(selected)
+    digest = _sha256(selected)
+    dataset_id = f"robomimic:{task}-{dataset_type}-low_dim:{digest}"
+    keys = observation_keys_for_task(task)
+    cache = Path(cache_dir).expanduser().resolve()
+    with h5py.File(selected, "r") as source:
+        demos = tuple(sorted(source["data"].keys(), key=lambda name: int(name.removeprefix("demo_"))))
+        lengths = np.asarray([source[f"data/{name}/actions"].shape[0] for name in demos], dtype=np.int64)
+        if not demos or np.any(lengths <= 0):
+            raise ValueError("robomimic dataset must contain nonempty demonstrations")
+        offsets = np.r_[0, np.cumsum(lengths, dtype=np.int64)]
+        n_rows = int(offsets[-1])
+        first = source[f"data/{demos[0]}"]
+        obs_dim = sum(int(first[f"obs/{key}"].shape[-1]) for key in keys)
+        action_dim = int(first["actions"].shape[-1])
+        cache.mkdir(parents=True, exist_ok=True)
+        meta_path = cache / "dataset.json"
+        array_names = ("observations", "next_observations", "actions", "rewards", "terminals", "source_demo")
+        expected_meta = {
+            "dataset_sha256": digest, "dataset_id": dataset_id, "demo_names": list(demos),
+            "demo_lengths": lengths.tolist(), "observation_keys": list(keys),
+            "observation_dim": obs_dim, "action_dim": action_dim,
+        }
+        cached = False
+        if meta_path.is_file():
+            try:
+                cached = json.loads(meta_path.read_text(encoding="utf-8")) == expected_meta and all(
+                    (cache / f"{name}.npy").is_file() for name in array_names
+                )
+            except (OSError, ValueError):
+                cached = False
+        if cached:
+            arrays = {
+                name: np.load(cache / f"{name}.npy", mmap_mode="r", allow_pickle=False)
+                for name in array_names
+            }
+        else:
+            shapes = {
+                "observations": (n_rows, obs_dim), "next_observations": (n_rows, obs_dim),
+                "actions": (n_rows, action_dim), "rewards": (n_rows,), "terminals": (n_rows,),
+                "source_demo": (n_rows,),
+            }
+            arrays = {
+                name: np.lib.format.open_memmap(
+                    cache / f"{name}.npy", mode="w+",
+                    dtype=np.int32 if name == "source_demo" else np.float32, shape=shape,
+                )
+                for name, shape in shapes.items()
+            }
+            for demo_id, (name, lo_raw, hi_raw) in enumerate(zip(demos, offsets[:-1], offsets[1:])):
+                lo, hi = int(lo_raw), int(hi_raw)
+                group = source[f"data/{name}"]
+                obs = np.concatenate([np.asarray(group[f"obs/{key}"]) for key in keys], axis=-1)
+                nxt = np.concatenate([np.asarray(group[f"next_obs/{key}"]) for key in keys], axis=-1)
+                actions = np.asarray(group["actions"])
+                rewards = np.asarray(group["rewards"]).reshape(-1)
+                terminals = np.asarray(group["dones"]).reshape(-1)
+                if any(len(value) != hi - lo for value in (obs, nxt, actions, rewards, terminals)):
+                    raise ValueError(f"{name} has misaligned low-dimensional arrays")
+                arrays["observations"][lo:hi] = obs
+                arrays["next_observations"][lo:hi] = nxt
+                arrays["actions"][lo:hi] = actions
+                arrays["rewards"][lo:hi] = rewards
+                arrays["terminals"][lo:hi] = terminals
+                arrays["source_demo"][lo:hi] = demo_id
+            for array in arrays.values():
+                array.flush()
+            meta_tmp = meta_path.with_suffix(".json.tmp")
+            meta_tmp.write_text(json.dumps(expected_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            meta_tmp.replace(meta_path)
+            arrays = {
+                name: np.load(cache / f"{name}.npy", mmap_mode="r", allow_pickle=False)
+                for name in array_names
+            }
+    return RobomimicTaskData(
+        task=task, dataset_type=dataset_type, env_name=f"{task}-{dataset_type}-low_dim",
+        path=selected, dataset_id=dataset_id, observations=arrays["observations"],
+        next_observations=arrays["next_observations"], actions=arrays["actions"],
+        rewards=arrays["rewards"], terminals=arrays["terminals"], source_demo=arrays["source_demo"],
+        demo_names=demos, demo_offsets=offsets, demo_lengths=lengths,
+    )
 
 
 def _skill_by_demo(source, demo_names: list[str]) -> np.ndarray:

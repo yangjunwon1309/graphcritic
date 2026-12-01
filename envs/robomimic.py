@@ -16,6 +16,19 @@ LOW_DIM_KEYS = (
     "robot0_gripper_qpos",
     "object",
 )
+TRANSPORT_LOW_DIM_KEYS = (
+    "robot0_eef_pos",
+    "robot0_eef_quat",
+    "robot0_gripper_qpos",
+    "robot1_eef_pos",
+    "robot1_eef_quat",
+    "robot1_gripper_qpos",
+    "object",
+)
+
+
+def low_dim_keys_for_task(task: str) -> tuple[str, ...]:
+    return TRANSPORT_LOW_DIM_KEYS if task == "transport" else LOW_DIM_KEYS
 
 
 def _sha256(path: Path) -> str:
@@ -70,6 +83,7 @@ def load_robomimic_transitions(
     if len(parts) != 3 or parts[1] not in {"mh", "ph", "mg"} or parts[2] != "low_dim":
         raise ValueError("env_name must look like 'lift-mh-low_dim'")
     task, dataset_type, _ = parts
+    low_dim_keys = low_dim_keys_for_task(task)
     if dataset_path is None:
         filename = "low_dim_sparse_v15.hdf5" if dataset_type == "mg" else "low_dim_v15.hdf5"
         dataset_path = Path.home() / ".robomimic" / task / dataset_type / filename
@@ -94,10 +108,10 @@ def load_robomimic_transitions(
             rewards = np.asarray(group["rewards"], dtype=np.float32).reshape(-1)
             terminals = np.asarray(group["dones"], dtype=np.bool_).reshape(-1)
             observations = np.concatenate(
-                [np.asarray(group[f"obs/{key}"]) for key in LOW_DIM_KEYS], axis=-1
+                [np.asarray(group[f"obs/{key}"]) for key in low_dim_keys], axis=-1
             ).astype(np.float32, copy=False)
             next_observations = np.concatenate(
-                [np.asarray(group[f"next_obs/{key}"]) for key in LOW_DIM_KEYS], axis=-1
+                [np.asarray(group[f"next_obs/{key}"]) for key in low_dim_keys], axis=-1
             ).astype(np.float32, copy=False)
             length = actions.shape[0]
             if any(array.shape[0] != length for array in (rewards, terminals, observations, next_observations)):

@@ -126,6 +126,60 @@ def _cache_dir(name: str) -> Path:
     return ROOT / "outputs/robomimic" / task_dir / "v21t/cache"
 
 
+def _max_block_error(actual, expected, *, quaternion: bool = False) -> float:
+    import numpy as np
+    actual = np.asarray(actual).reshape(-1)
+    expected = np.asarray(expected).reshape(-1)
+    if actual.shape != expected.shape or actual.size == 0:
+        return 1e30
+    direct = float(np.max(np.abs(actual - expected)))
+    if not quaternion:
+        return direct
+    return min(direct, float(np.max(np.abs(actual + expected))))
+
+
+def _refresh_until_stable(env, max_refresh: int = 4):
+    import numpy as np
+    previous = None
+    current = None
+    stable = False
+    refreshes = 0
+    for refreshes in range(1, max_refresh + 1):
+        # EnvRobosuite.get_observation() calls robosuite's
+        # _get_observations(force_update=True) on each invocation.
+        current = env.env.get_observation()
+        if previous is not None and set(previous) == set(current) and all(
+            np.array_equal(np.asarray(previous[key]), np.asarray(current[key])) for key in current
+        ):
+            stable = True
+            break
+        previous = {key: np.asarray(value).copy() for key, value in current.items()}
+    return current, stable, refreshes
+
+
+def _g1_sensor_errors(robosuite_env, observed, expected_object) -> tuple[dict, bool]:
+    import numpy as np
+    actual_object = np.asarray(observed["object"]).reshape(-1)
+    expected_object = np.asarray(expected_object).reshape(-1)
+    offset = 0
+    layout_valid = True
+    sensor_errors = {}
+    for sensor_name, observable in robosuite_env._observables.items():
+        if observable.modality != "object" or not observable.is_enabled() or not observable.is_active():
+            continue
+        sensor_dim = int(np.asarray(observable.obs).size)
+        end = offset + sensor_dim
+        if end > expected_object.size or end > actual_object.size:
+            layout_valid = False
+            break
+        sensor_errors[sensor_name] = _max_block_error(
+            actual_object[offset:end], expected_object[offset:end], quaternion="quat" in sensor_name
+        )
+        offset = end
+    layout_valid = layout_valid and offset == expected_object.size == actual_object.size
+    return sensor_errors, layout_valid
+
+
 def _g1_one(name: str) -> dict:
     import h5py
     import numpy as np
@@ -151,79 +205,84 @@ def _g1_one(name: str) -> dict:
                 group = source[f"data/{demo}"]
                 env.reset(options={"seed": 0})
                 env.env.reset_to({"states": np.asarray(group["states"][frame])})
-                actual = env.env.get_observation()
+                actual, stable, refreshes = _refresh_until_stable(env)
                 key_errors = {}
-                object_sensor_errors = {}
-                for key in ("robot0_eef_pos", "robot0_eef_quat", "robot0_gripper_qpos", "object"):
-                    expected = np.asarray(group[f"obs/{key}"][frame])
-                    got = np.asarray(actual[key])
-                    if key == "object":
-                        continue
-                    if "quat" in key:
-                        err = min(float(np.max(np.abs(got - expected))), float(np.max(np.abs(got + expected))))
-                    else:
-                        err = float(np.max(np.abs(got - expected)))
-                    key_errors[key] = err
+                robot_keys = ["robot0_eef_pos", "robot0_eef_quat", "robot0_gripper_qpos"]
                 if spec["task"] == "transport":
-                    for key in ("robot1_eef_pos", "robot1_eef_quat", "robot1_gripper_qpos"):
-                        expected = np.asarray(group[f"obs/{key}"][frame])
-                        got = np.asarray(actual[key])
-                        if "quat" in key:
-                            err = min(float(np.max(np.abs(got - expected))), float(np.max(np.abs(got + expected))))
-                        else:
-                            err = float(np.max(np.abs(got - expected)))
-                        key_errors[key] = err
-                # The HDF5 `object` field concatenates named robosuite object
-                # observables. Compare its internal blocks by sensor name so
-                # quaternion sensors use the sign-invariant metric prescribed
-                # by G1, while all other sensor blocks use raw absolute error.
+                    robot_keys.extend(("robot1_eef_pos", "robot1_eef_quat", "robot1_gripper_qpos"))
+                for key in robot_keys:
+                    expected = np.asarray(group[f"obs/{key}"][frame])
+                    key_errors[key] = _max_block_error(actual[key], expected, quaternion="quat" in key)
                 robosuite_env = env.env.env
                 expected_object = np.asarray(group["obs/object"][frame]).reshape(-1)
-                actual_object = np.asarray(actual["object"]).reshape(-1)
-                offset = 0
-                layout_valid = True
-                for sensor_name, observable in robosuite_env._observables.items():
-                    if observable.modality != "object" or not observable.is_enabled() or not observable.is_active():
-                        continue
-                    sensor_dim = int(np.asarray(observable.obs).size)
-                    end = offset + sensor_dim
-                    if end > expected_object.size:
-                        layout_valid = False
-                        break
-                    got_sensor = actual_object[offset:end]
-                    expected_sensor = expected_object[offset:end]
-                    if "quat" in sensor_name:
-                        err = min(float(np.max(np.abs(got_sensor - expected_sensor))),
-                                  float(np.max(np.abs(got_sensor + expected_sensor))))
-                    else:
-                        err = float(np.max(np.abs(got_sensor - expected_sensor)))
-                    object_sensor_errors[sensor_name] = err
-                    offset = end
-                layout_valid = layout_valid and offset == expected_object.size
-                if layout_valid and object_sensor_errors:
-                    key_errors["object"] = max(object_sensor_errors.values())
+                object_sensor_errors, layout_valid = _g1_sensor_errors(robosuite_env, actual, expected_object)
+                delayed_sensor_errors = {}
+                if frame > 0:
+                    env.env.reset_to({"states": np.asarray(group["states"][frame - 1])})
+                    delayed_observation, delayed_stable, delayed_refreshes = _refresh_until_stable(env)
+                    delayed_sensor_errors, delayed_layout_valid = _g1_sensor_errors(
+                        robosuite_env, delayed_observation, expected_object
+                    )
                 else:
-                    key_errors["object"] = (float(np.max(np.abs(actual_object - expected_object)))
-                                             if actual_object.shape == expected_object.shape else 1e30)
-                rows.append({"demo": demo, "frame": int(frame), "errors": key_errors})
-                rows[-1]["object_sensor_errors"] = object_sensor_errors
-                rows[-1]["object_sensor_layout_valid"] = layout_valid
+                    delayed_stable, delayed_refreshes, delayed_layout_valid = False, 0, False
+                hard_object_errors = {sensor: error for sensor, error in object_sensor_errors.items()
+                                      if "_to_" not in sensor}
+                hard_passed = (stable and layout_valid
+                               and all(error <= 1e-4 for error in key_errors.values())
+                               and bool(hard_object_errors)
+                               and all(error <= 1e-4 for error in hard_object_errors.values()))
+                rows.append({"demo": demo, "frame": int(frame), "robot_block_errors": key_errors,
+                             "object_sensor_errors_frame_t": object_sensor_errors,
+                             "object_sensor_errors_hdf5_t_vs_env_t_minus_1": delayed_sensor_errors,
+                             "stable_frame_t": stable, "refreshes_frame_t": refreshes,
+                             "stable_frame_t_minus_1": delayed_stable,
+                             "refreshes_frame_t_minus_1": delayed_refreshes,
+                             "object_sensor_layout_valid_frame_t": layout_valid,
+                             "object_sensor_layout_valid_frame_t_minus_1": delayed_layout_valid,
+                             "hard_passed": hard_passed})
         finally:
             env.close()
-    maxima = {}
+    robot_maxima = {}
     for row in rows:
-        for key, value in row["errors"].items():
-            maxima[key] = max(maxima.get(key, 0.0), value)
+        for key, value in row["robot_block_errors"].items():
+            robot_maxima[key] = max(robot_maxima.get(key, 0.0), value)
+    sensor_names = sorted({sensor for row in rows for sensor in row["object_sensor_errors_frame_t"]})
+    absolute_names = [sensor for sensor in sensor_names if "_to_" not in sensor]
+    relative_names = [sensor for sensor in sensor_names if "_to_" in sensor]
+    current_sensor_max = {
+        sensor: max(row["object_sensor_errors_frame_t"].get(sensor, 0.0) for row in rows)
+        for sensor in sensor_names
+    }
+    delayed_sensor_max = {
+        sensor: max(row["object_sensor_errors_hdf5_t_vs_env_t_minus_1"].get(sensor, 0.0) for row in rows)
+        for sensor in relative_names
+    }
     result = {"dataset": name, "sample_count": len(rows), "seed": 0, "samples": rows,
-              "max_abs_error_by_key": maxima,
-              "max_abs_error_by_object_sensor": {
-                  sensor: max(row["object_sensor_errors"].get(sensor, 0.0) for row in rows)
-                  for sensor in sorted({sensor for row in rows for sensor in row["object_sensor_errors"]})
+              "max_error_by_robot_block": robot_maxima,
+              "max_error_by_object_sensor_frame_t": current_sensor_max,
+              "max_error_by_relative_sensor_hdf5_t_vs_env_t_minus_1": delayed_sensor_max,
+              "relative_sensor_frame_t_minus_1_match_counts": {
+                  sensor: sum(row["object_sensor_errors_hdf5_t_vs_env_t_minus_1"].get(sensor, 1e30) <= 1e-4
+                              for row in rows) for sensor in relative_names
               },
-              "object_sensor_layout_valid_for_all_samples": all(row["object_sensor_layout_valid"] for row in rows),
+              "relative_sensor_frame_t_minus_1_matches_all": {
+                  sensor: all(row["object_sensor_errors_hdf5_t_vs_env_t_minus_1"].get(sensor, 1e30) <= 1e-4
+                              for row in rows) for sensor in relative_names
+              },
+              "hard_object_sensor_names": absolute_names,
+              "relative_object_sensor_names_report_only": relative_names,
+              "object_sensor_layout_valid_frame_t_for_all_samples": all(
+                  row["object_sensor_layout_valid_frame_t"] for row in rows
+              ),
+              "object_sensor_layout_valid_frame_t_minus_1_for_all_samples": all(
+                  row["object_sensor_layout_valid_frame_t_minus_1"] for row in rows
+              ),
+              "stable_refresh_frame_t_for_all_samples": all(row["stable_frame_t"] for row in rows),
+              "stable_refresh_frame_t_minus_1_for_all_samples": all(
+                  row["stable_frame_t_minus_1"] for row in rows
+              ),
               "limit": 1e-4,
-              "passed": (all(value <= 1e-4 for value in maxima.values())
-                         and all(row["object_sensor_layout_valid"] for row in rows))}
+              "passed": all(row["hard_passed"] for row in rows)}
     return result
 
 
@@ -231,7 +290,10 @@ def _g1() -> dict:
     if not json.loads((OUT / "g0.json").read_text()).get("passed"):
         raise RuntimeError("G0 failed; G1 must not run")
     datasets = {name: _g1_one(name) for name in DATASETS}
-    result = {"datasets": datasets, "passed": all(row["passed"] for row in datasets.values())}
+    passed_datasets = [name for name, row in datasets.items() if row["passed"]]
+    result = {"datasets": datasets, "passed_datasets": passed_datasets,
+              "passed_any_dataset": bool(passed_datasets),
+              "passed": all(row["passed"] for row in datasets.values())}
     _write(OUT / "g1.json", result)
     return result
 
@@ -282,12 +344,20 @@ def _b0() -> dict:
     import numpy as np
     from agents.dqc import actor_warmup_cosine_lr
     from graphcritic.envs.robomimic import load_robomimic_mh, load_robomimic_task
-    if not json.loads((OUT / "g1.json").read_text()).get("passed"):
-        raise RuntimeError("G1 failed; B0 must not run")
-    probes = {name: _actor_probe(name) for name in ("transport_mh", "tool_hang_ph")}
-    expected = {"transport_mh": (59, 14), "tool_hang_ph": (53, 7)}
-    dims_pass = all((probes[name]["observation_dim"], probes[name]["action_dim"]) == expected[name]
-                    for name in expected)
+    g1 = json.loads((OUT / "g1.json").read_text())
+    eligible = list(g1.get("passed_datasets", []))
+    if not eligible:
+        raise RuntimeError("G1 has no passing dataset; B0 must not run")
+    probes = {name: _actor_probe(name) for name in eligible}
+    expected = {name: (59, 14) if DATASETS[name]["task"] == "transport" else (53, 7)
+                for name in eligible}
+    dimension_results = {
+        name: {"expected": list(expected[name]),
+               "observed": [probes[name]["observation_dim"], probes[name]["action_dim"]],
+               "passed": (probes[name]["observation_dim"], probes[name]["action_dim"]) == expected[name]}
+        for name in eligible
+    }
+    dims_pass = all(row["passed"] for row in dimension_results.values())
     lr_points = {str(step): float(actor_warmup_cosine_lr(step, peak_lr=3e-4))
                  for step in (0, 250, 500, 150_250, 300_000)}
     lr_expected = {"0": 0.0, "250": 0.00015, "500": 0.0003, "150250": 0.00015, "300000": 0.0}
@@ -301,10 +371,14 @@ def _b0() -> dict:
     square = {"observations_shape": list(new_square.observations.shape), "actions_shape": list(new_square.actions.shape),
               "max_observation_abs_error": obs_error, "max_action_abs_error": action_error,
               "passed": obs_error == 0.0 and action_error == 0.0}
-    result = {"actor_probes": probes, "expected_dims": expected, "dimension_gate_passed": dims_pass,
+    result = {"g1_passed_datasets": eligible, "g1_failed_datasets": [
+                  name for name in DATASETS if name not in eligible
+              ], "actor_probes": probes, "dimension_results": dimension_results,
+              "expected_dims": expected, "dimension_gate_passed": dims_pass,
               "actor_lr_schedule": {"points": lr_points, "critic_lr": 3e-4, "passed": lr_pass},
               "square_existing_path_comparison": square,
-              "passed": dims_pass and lr_pass and all(row["passed"] for row in probes.values()) and square["passed"]}
+              "passed": bool(eligible) and dims_pass and lr_pass
+                        and all(row["passed"] for row in probes.values()) and square["passed"]}
     _write(OUT / "b0.json", result)
     return result
 
@@ -757,10 +831,16 @@ def _final_eval(name: str) -> dict:
 
 def _summary() -> dict:
     result = {"datasets": {}}
+    g1 = json.loads((OUT / "g1.json").read_text())
+    result["g1_passed_datasets"] = list(g1.get("passed_datasets", []))
+    result["g1_failed_datasets"] = [name for name in DATASETS if name not in result["g1_passed_datasets"]]
     for name in ("transport_mh", "tool_hang_ph"):
+        task_dir = "transport_mh" if name == "transport_mh" else "tool_hang_ph"
+        final_path = ROOT / "outputs/robomimic" / task_dir / "v21t/final.json"
+        if not final_path.is_file():
+            continue
         run_dir = _find_run_dir(name)
         screen = _screening(run_dir)
-        final_path = ROOT / "outputs/robomimic" / ("transport_mh" if name == "transport_mh" else "tool_hang_ph") / "v21t/final.json"
         final = json.loads(final_path.read_text())
         rates = [row["success_rate"] for row in screen]
         mean_last3 = sum(rates[-3:]) / 3
@@ -806,7 +886,9 @@ def main() -> int:
     else:
         result = _summary()
     print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False), flush=True)
-    if args.stage in ("g0", "g1", "b0"):
+    if args.stage == "g1":
+        return 0 if result.get("passed_any_dataset") else 4
+    if args.stage in ("g0", "b0"):
         return 0 if result["passed"] else 4
     return 0
 

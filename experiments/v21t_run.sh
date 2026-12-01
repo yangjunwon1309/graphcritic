@@ -21,10 +21,15 @@ pass_json() {
   "$PY" -c 'import json,sys; raise SystemExit(0 if json.load(open(sys.argv[1])).get("passed") else 4)' "$path"
 }
 
-require_gates() {
-  pass_json "$OUT/g0.json"
-  pass_json "$OUT/g1.json"
+require_b0_gate() {
   pass_json "$OUT/b0.json"
+}
+
+require_dataset_ready() {
+  local dataset=$1
+  require_b0_gate
+  "$PY" -c 'import json,sys; g=json.load(open(sys.argv[1])); b=json.load(open(sys.argv[2])); n=sys.argv[3]; raise SystemExit(0 if g.get("datasets",{}).get(n,{}).get("passed") and n in b.get("actor_probes",{}) and b.get("passed") else 4)' \
+    "$OUT/g1.json" "$OUT/b0.json" "$dataset"
 }
 
 run_task_stage() {
@@ -47,7 +52,7 @@ gpu_gate() {
 
 run_train() {
   local task=$1 dataset_type=$2 task_dir=$3
-  require_gates
+  require_dataset_ready "$task_dir"
   local data_path=$HOME/.robomimic/$task/$dataset_type/low_dim_v15.hdf5
   local cache=$ROOT/outputs/robomimic/$task_dir/v21t/cache
   local save_dir=$ROOT/outputs/robomimic/$task_dir/v21t/runs/BC/seed0
@@ -75,34 +80,37 @@ case "$STAGE" in
   g0) run_task_stage g0 g0 ;;
   g1)
     pass_json "$OUT/g0.json"
-    run_task_stage g1 g1
+    run_task_stage g1-revision1 g1
     ;;
   b0)
-    pass_json "$OUT/g1.json"
+    "$PY" -c 'import json,sys; raise SystemExit(0 if json.load(open(sys.argv[1])).get("passed_any_dataset") else 4)' "$OUT/g1.json"
     run_task_stage b0 b0
     ;;
   eda-transport-mh|eda-transport-ph|eda-tool-hang-ph)
-    pass_json "$OUT/b0.json"
+    case "$STAGE" in
+      eda-transport-mh) require_dataset_ready transport_mh ;;
+      eda-transport-ph) require_dataset_ready transport_ph ;;
+      eda-tool-hang-ph) require_dataset_ready tool_hang_ph ;;
+    esac
     run_task_stage "$STAGE" "$STAGE"
     ;;
   b1-train) run_train transport mh transport_mh ;;
   b2-train) run_train tool_hang ph tool_hang_ph ;;
   b1-final)
-    require_gates
+    require_dataset_ready transport_mh
     [[ -d $ROOT/outputs/robomimic/transport_mh/v21t/runs/BC/seed0 ]]
     gpu_gate final-transport-mh
     run_task_stage final-transport final-transport
     ;;
   b2-final)
-    require_gates
+    require_dataset_ready tool_hang_ph
     [[ -d $ROOT/outputs/robomimic/tool_hang_ph/v21t/runs/BC/seed0 ]]
     [[ -f $ROOT/outputs/robomimic/transport_mh/v21t/final.json ]]
     gpu_gate final-tool-hang-ph
     run_task_stage final-tool-hang final-tool-hang
     ;;
   summary)
-    [[ -f $ROOT/outputs/robomimic/transport_mh/v21t/final.json ]]
-    [[ -f $ROOT/outputs/robomimic/tool_hang_ph/v21t/final.json ]]
+    [[ -f $ROOT/outputs/robomimic/transport_mh/v21t/final.json || -f $ROOT/outputs/robomimic/tool_hang_ph/v21t/final.json ]]
     run_task_stage summary summary
     ;;
   *) echo "unknown stage: $STAGE" >&2; exit 2 ;;

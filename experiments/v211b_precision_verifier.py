@@ -342,6 +342,41 @@ def _reconstruct_gripper_current_action(actions: np.ndarray) -> np.ndarray:
     return current_action
 
 
+def _mujoco_parts(env):
+    import mujoco
+
+    sim = env.env.env.sim
+    model = sim.model._model
+    data = sim.data._data
+    state_spec = mujoco.mjtState.mjSTATE_INTEGRATION
+    return mujoco, model, data, state_spec
+
+
+def _get_mujoco_integration_state(env) -> np.ndarray:
+    mujoco, model, data, state_spec = _mujoco_parts(env)
+    state = np.empty(mujoco.mj_stateSize(model, state_spec), dtype=np.float64)
+    mujoco.mj_getState(model, data, state, state_spec)
+    return state
+
+
+def _set_mujoco_integration_state(env, state: np.ndarray) -> None:
+    mujoco, model, data, state_spec = _mujoco_parts(env)
+    mujoco.mj_setState(model, data, np.asarray(state, dtype=np.float64), state_spec)
+
+
+def _pack_gripper_current_action(action: np.ndarray) -> tuple[np.ndarray, int]:
+    value = np.asarray(action, dtype=np.float64).reshape(-1)
+    if len(value) > 2:
+        raise ValueError(f"unexpected PandaGripper current_action shape {value.shape}")
+    packed = np.zeros(2, dtype=np.float64)
+    packed[:len(value)] = value
+    return packed, len(value)
+
+
+def _unpack_gripper_current_action(packed: np.ndarray, size: int) -> np.ndarray:
+    return np.asarray(packed, dtype=np.float64)[:int(size)].copy()
+
+
 def _panda_gripper(env):
     robot = env.env.env.robots[0]
     if len(robot.arms) != 1:
@@ -349,30 +384,49 @@ def _panda_gripper(env):
     return robot.gripper[robot.arms[0]]
 
 
-def _state_gripper_current_action(*, source: str, frame: int,
-                                  demo: str | None = None, seed: int | None = None) -> np.ndarray:
-    if source == "demo":
-        if demo is None:
-            raise ValueError("demo name is required to reconstruct a demonstration gripper action")
-        with h5py.File(SOURCE, "r") as source_file:
-            actions = np.asarray(source_file[f"data/{demo}/actions"][:int(frame)])
-    elif source == "rollout":
-        if seed is None:
-            raise ValueError("reset seed is required to reconstruct a rollout gripper action")
-        with np.load(_episode_npz(int(seed)), allow_pickle=False) as episode:
-            actions = np.asarray(episode["actions"][:int(frame)])
-    else:
-        raise ValueError(f"unknown simulator-state source: {source}")
-    return _reconstruct_gripper_current_action(actions)
+def _demo_snapshot(env, demo: str, frame: int) -> dict:
+    with h5py.File(SOURCE, "r") as source:
+        group = source[f"data/{demo}"]
+        sim_state = np.asarray(group["states"][int(frame)])
+        actions = np.asarray(group["actions"][:int(frame)])
+    env.env.reset_to({"states": sim_state})
+    mujoco, model, data, _ = _mujoco_parts(env)
+    data.qacc_warmstart[:] = 0.0
+    gripper_action = _reconstruct_gripper_current_action(actions)
+    _panda_gripper(env).current_action = gripper_action.copy()
+    env.t = int(frame)
+    env.episode_return = 0
+    env.episode_length = 0
+    return {
+        "mujoco_state": _get_mujoco_integration_state(env),
+        "gripper_current_action": gripper_action,
+        "wrapper_state": np.asarray([int(frame), 0.0, 0.0], dtype=np.float64),
+    }
 
 
-def _restore_simulator_state(env, sim_state: np.ndarray, frame: int,
-                             gripper_current_action: np.ndarray) -> np.ndarray:
+def _restore_snapshot(env, mujoco_state: np.ndarray,
+                      gripper_current_action: np.ndarray,
+                      wrapper_state: np.ndarray) -> np.ndarray:
+    mujoco, model, data, state_spec = _mujoco_parts(env)
+    mujoco.mj_setState(model, data, np.asarray(mujoco_state, dtype=np.float64), state_spec)
+    _panda_gripper(env).current_action = np.asarray(gripper_current_action).copy()
+    wrapper = np.asarray(wrapper_state, dtype=np.float64)
+    env.t = int(wrapper[0])
+    env.episode_return = float(wrapper[1])
+    env.episode_length = int(wrapper[2])
+    mujoco.mj_forward(model, data)
+    return np.asarray(env.get_observation(), dtype=np.float32)
+
+
+def _restore_sim_state_only(env, sim_state: np.ndarray, frame: int,
+                            gripper_current_action: np.ndarray) -> np.ndarray:
     env.env.reset_to({"states": np.asarray(sim_state)})
     env.t = int(frame)
     env.episode_return = 0
     env.episode_length = 0
     _panda_gripper(env).current_action = np.asarray(gripper_current_action).copy()
+    mujoco, model, data, _ = _mujoco_parts(env)
+    mujoco.mj_forward(model, data)
     return np.asarray(env.get_observation(), dtype=np.float32)
 
 
@@ -396,6 +450,8 @@ def stage_r1() -> int:
             key_stream = jax.random.PRNGKey(int(seed))
             observation_rows, next_observation_rows, action_rows, success_rows = [], [], [], []
             decision_obs, decision_states, decision_frames, decision_starts = [], [], [], []
+            decision_mujoco_states, decision_gripper_actions = [], []
+            decision_gripper_action_sizes, decision_wrapper_states = [], []
             done = False
             info = {}
             while not done and len(action_rows) < 400:
@@ -403,6 +459,13 @@ def stage_r1() -> int:
                 decision_states.append(np.asarray(env.env.get_state()["states"]).copy())
                 decision_frames.append(int(env.t))
                 decision_starts.append(len(action_rows))
+                decision_mujoco_states.append(_get_mujoco_integration_state(env))
+                packed_gripper, gripper_size = _pack_gripper_current_action(
+                    _panda_gripper(env).current_action
+                )
+                decision_gripper_actions.append(packed_gripper)
+                decision_gripper_action_sizes.append(gripper_size)
+                decision_wrapper_states.append(np.asarray([int(env.t), 0.0, 0.0], dtype=np.float64))
                 key_stream, sample_key = jax.random.split(key_stream)
                 chunk = np.asarray(jax.device_get(actor.sample_actions(
                     observations=jnp.asarray(obs, dtype=jnp.float32), goals=None,
@@ -429,6 +492,13 @@ def stage_r1() -> int:
                 "decision_states": np.asarray(decision_states),
                 "decision_wrapper_frames": np.asarray(decision_frames, dtype=np.int32),
                 "decision_action_starts": np.asarray(decision_starts, dtype=np.int32),
+                "decision_mujoco_integration_states": np.asarray(decision_mujoco_states,
+                                                                  dtype=np.float64),
+                "decision_gripper_current_actions": np.asarray(decision_gripper_actions,
+                                                                dtype=np.float64),
+                "decision_gripper_current_action_sizes": np.asarray(decision_gripper_action_sizes,
+                                                                    dtype=np.int8),
+                "decision_wrapper_states": np.asarray(decision_wrapper_states, dtype=np.float64),
                 "reset_seed": np.asarray(seed, dtype=np.int32),
                 "checkpoint_step": np.asarray(50_000, dtype=np.int32),
                 "horizon": np.asarray(400, dtype=np.int32),
@@ -450,13 +520,18 @@ def stage_r1() -> int:
         "seeds": list(ROLLOUT_SEEDS), "episodes": summaries,
         "episode_count": len(summaries), "success_count": int(sum(row["success"] for row in summaries)),
         "success_rate": float(np.mean([row["success"] for row in summaries])) if summaries else None,
+        "mujoco_version": __import__("mujoco").__version__,
+        "mujoco_state_spec": "mjSTATE_INTEGRATION",
+        "saved_decision_state_fields": [
+            "mujoco_integration_state", "gripper_current_action", "wrapper_state",
+        ],
     }
     _write(OUT / "rollouts/r1.json", record)
     return 0 if len(summaries) == 50 else 4
 
 
 def _demo_nodes(graph: dict, *, outside_quality: set[str] | None = None,
-                max_frame: int | None = 375) -> list[dict]:
+                max_frame: int | None = 375, min_frame: int = 5) -> list[dict]:
     data = graph["data"]
     names = list(data.demo_names)
     offsets = np.asarray(data.demo_offsets, dtype=np.int64)
@@ -473,6 +548,8 @@ def _demo_nodes(graph: dict, *, outside_quality: set[str] | None = None,
             row, demo = int(row_raw), int(demo_raw)
             name = names[demo]
             frame = row - int(offsets[demo])
+            if frame < min_frame:
+                continue
             if max_frame is not None and frame > max_frame:
                 continue
             if outside_quality is not None and (name in subset_names or quality.get(name) not in outside_quality):
@@ -484,14 +561,6 @@ def _demo_nodes(graph: dict, *, outside_quality: set[str] | None = None,
     return rows
 
 
-def _demo_state(demo: str, frame: int) -> np.ndarray:
-    with h5py.File(SOURCE, "r") as source:
-        states = source[f"data/{demo}/states"]
-        if frame < 0 or frame >= len(states):
-            raise IndexError(f"{demo} state frame {frame} outside {len(states)} saved simulator states")
-        return np.asarray(states[frame])
-
-
 def _rollout_decisions(*, max_frame: int | None = 375):
     rows = []
     for seed in ROLLOUT_SEEDS:
@@ -501,6 +570,10 @@ def _rollout_decisions(*, max_frame: int | None = 375):
             states = np.asarray(episode["decision_states"])
             frames = np.asarray(episode["decision_wrapper_frames"], dtype=np.int32)
             starts = np.asarray(episode["decision_action_starts"], dtype=np.int32)
+            mujoco_states = np.asarray(episode["decision_mujoco_integration_states"], dtype=np.float64)
+            gripper_actions = np.asarray(episode["decision_gripper_current_actions"], dtype=np.float64)
+            gripper_sizes = np.asarray(episode["decision_gripper_current_action_sizes"], dtype=np.int8)
+            wrapper_states = np.asarray(episode["decision_wrapper_states"], dtype=np.float64)
             success = np.asarray(episode["success"], dtype=np.bool_)
             for idx in range(len(frames)):
                 if max_frame is not None and int(frames[idx]) > max_frame:
@@ -509,6 +582,11 @@ def _rollout_decisions(*, max_frame: int | None = 375):
                     "seed": int(seed), "unit": f"episode_{seed}", "decision_index": int(idx),
                     "frame": int(frames[idx]), "action_start": int(starts[idx]),
                     "observation": observations[idx].copy(), "sim_state": states[idx].copy(),
+                    "mujoco_state": mujoco_states[idx].copy(),
+                    "gripper_current_action": _unpack_gripper_current_action(
+                        gripper_actions[idx], gripper_sizes[idx]
+                    ),
+                    "wrapper_state": wrapper_states[idx].copy(),
                     "episode_success": bool(np.any(success)),
                 })
     return rows
@@ -530,8 +608,8 @@ G1_BLOCKS = {
     "object_position": ("raw", slice(16, 19)),
     "object_quaternion": ("quat", slice(19, 23)),
 }
-G1_RAW_LIMIT = 1e-4
-G1_QUATERNION_ANGLE_LIMIT = 1e-3
+G1_REPLAY_LIMIT = 1e-6
+G1_DEMO_LIMIT = 1e-4
 
 
 def _g1_selected_states() -> tuple[list[dict], list[dict]]:
@@ -546,7 +624,12 @@ def _g1_selected_states() -> tuple[list[dict], list[dict]]:
     selected_roll = [eligible[i] for i in np.random.default_rng(0).permutation(len(eligible))[:20]]
 
     graph = _load_graph_and_data()
-    all_demo = _demo_nodes(graph, max_frame=None)
+    all_demo = _demo_nodes(graph, max_frame=None, min_frame=5)
+    with h5py.File(SOURCE, "r") as source:
+        all_demo = [
+            row for row in all_demo
+            if int(row["frame"]) + 5 < len(source[f"data/{row['demo']}/actions"])
+        ]
     if len(all_demo) < 20:
         raise RuntimeError(f"G1b requires 20 demonstration nodes; found {len(all_demo)}")
     selected_demo = [all_demo[i] for i in np.random.default_rng(0).permutation(len(all_demo))[:20]]
@@ -558,8 +641,8 @@ def _new_g1_component_maxima() -> dict:
         name: {
             "raw_max_abs": 0.0, "raw_state_id": None, "raw_frame": None,
             "raw_compare": None,
-            "sign_invariant_angle_max_rad": 0.0 if kind == "quat" else None,
-            "angle_state_id": None, "angle_frame": None, "angle_compare": None,
+            "d_q_max": 0.0 if kind == "quat" else None,
+            "d_q_state_id": None, "d_q_frame": None, "d_q_compare": None,
         }
         for name, (kind, _) in G1_BLOCKS.items()
     }
@@ -578,25 +661,31 @@ def _g1_observe(maxima: dict, expected: np.ndarray, actual: np.ndarray,
                          raw_frame=int(frame), raw_compare=compare)
         if kind == "quat":
             left, right = expected[selected], actual[selected]
-            left_norm, right_norm = float(np.linalg.norm(left)), float(np.linalg.norm(right))
-            if (left_norm <= 1e-12 or right_norm <= 1e-12
-                    or not np.isfinite(left_norm + right_norm)):
-                angle = float("inf")
-            else:
-                dot = float(np.dot(left / left_norm, right / right_norm))
-                angle = float(2.0 * np.arccos(np.clip(abs(dot), 0.0, 1.0)))
-            if angle > entry["sign_invariant_angle_max_rad"]:
-                entry.update(sign_invariant_angle_max_rad=angle,
-                             angle_state_id=state_id, angle_frame=int(frame),
-                             angle_compare=compare)
+            delta_minus = float(np.max(np.abs(left - right)))
+            delta_plus = float(np.max(np.abs(left + right)))
+            d_q = min(delta_minus, delta_plus)
+            if d_q > entry["d_q_max"]:
+                entry.update(d_q_max=d_q, d_q_state_id=state_id,
+                             d_q_frame=int(frame), d_q_compare=compare)
 
 
-def _g1_components_pass(maxima: dict) -> bool:
+def _g1_block_errors(expected: np.ndarray, actual: np.ndarray) -> dict:
+    expected = np.asarray(expected, dtype=np.float64)
+    actual = np.asarray(actual, dtype=np.float64)
+    result = {}
+    for name, (kind, selected) in G1_BLOCKS.items():
+        delta = np.abs(expected[selected] - actual[selected])
+        result[name] = (min(float(np.max(np.abs(expected[selected] - actual[selected]))),
+                            float(np.max(np.abs(expected[selected] + actual[selected]))))
+                        if kind == "quat" else float(np.max(delta)))
+    return result
+
+
+def _g1_components_pass(maxima: dict, limit: float) -> bool:
     for name, (kind, _) in G1_BLOCKS.items():
         entry = maxima[name]
-        if kind == "raw" and entry["raw_max_abs"] > G1_RAW_LIMIT:
-            return False
-        if kind == "quat" and entry["sign_invariant_angle_max_rad"] > G1_QUATERNION_ANGLE_LIMIT:
+        value = entry["d_q_max"] if kind == "quat" else entry["raw_max_abs"]
+        if value > limit:
             return False
     return True
 
@@ -604,7 +693,9 @@ def _g1_components_pass(maxima: dict) -> bool:
 def stage_g1a() -> int:
     _require_gates("G0")
     selected_roll, _ = _g1_selected_states()
-    maxima = _new_g1_component_maxima()
+    snapshot_maxima = _new_g1_component_maxima()
+    legacy_errors = {name: [] for name in G1_BLOCKS}
+    legacy_max_states = {name: None for name in G1_BLOCKS}
     state_rows = []
     env = _make_env()
     try:
@@ -615,38 +706,67 @@ def stage_g1a() -> int:
                 expected_next = np.asarray(episode["next_observations"], dtype=np.float32)
                 frame, start = int(row["frame"]), int(row["action_start"])
                 state_id = f"seed={row['seed']}:decision={row['decision_index']}"
-                restored = _restore_simulator_state(
-                    env, row["sim_state"], frame,
-                    _reconstruct_gripper_current_action(actions[:frame]),
+                restored = _restore_snapshot(
+                    env, row["mujoco_state"], row["gripper_current_action"], row["wrapper_state"]
                 )
                 state_maxima = _new_g1_component_maxima()
-                _g1_observe(maxima, expected_obs[start], restored, state_id, frame, "restore")
+                _g1_observe(snapshot_maxima, expected_obs[start], restored, state_id, frame, "restore")
                 _g1_observe(state_maxima, expected_obs[start], restored, state_id, frame, "restore")
                 replay_complete = True
                 for offset in range(5):
                     actual, _, terminated, truncated, _ = env.step(actions[start + offset])
                     comparison_frame = frame + offset + 1
-                    _g1_observe(maxima, expected_next[start + offset], actual, state_id,
+                    _g1_observe(snapshot_maxima, expected_next[start + offset], actual, state_id,
                                 comparison_frame, f"replay_{offset + 1}")
                     _g1_observe(state_maxima, expected_next[start + offset], actual, state_id,
                                 comparison_frame, f"replay_{offset + 1}")
                     if (terminated or truncated) and offset < 4:
                         replay_complete = False
                         break
+
+                # Report-only comparison with the legacy (time, qpos, qvel) restore.
+                legacy_restored = _restore_sim_state_only(
+                    env, row["sim_state"], frame, row["gripper_current_action"]
+                )
+                per_state = {name: [] for name in G1_BLOCKS}
+                for name, value in _g1_block_errors(expected_obs[start], legacy_restored).items():
+                    per_state[name].append(value)
+                for offset in range(5):
+                    actual, _, terminated, truncated, _ = env.step(actions[start + offset])
+                    for name, value in _g1_block_errors(expected_next[start + offset], actual).items():
+                        per_state[name].append(value)
+                    if (terminated or truncated) and offset < 4:
+                        break
+                for name, values in per_state.items():
+                    state_error = float(max(values, default=0.0))
+                    legacy_errors[name].append(state_error)
+                    existing = legacy_max_states[name]
+                    if existing is None or state_error > existing["max_error"]:
+                        legacy_max_states[name] = {"max_error": state_error, "state_id": state_id}
                 state_rows.append({
                     "state_id": state_id, "frame": frame,
                     "replay_complete": replay_complete, "components": state_maxima,
                 })
     finally:
         env.close()
+    legacy_summary = {
+        name: {
+            "p50": float(np.percentile(values, 50)) if values else None,
+            "p90": float(np.percentile(values, 90)) if values else None,
+            "max": float(np.max(values)) if values else None,
+            "max_state_id": legacy_max_states[name]["state_id"] if legacy_max_states[name] else None,
+        }
+        for name, values in legacy_errors.items()
+    }
     result = {
-        "schema_version": "robomimic_v211b_g1a_v2",
+        "schema_version": "robomimic_v211b_g1a_v3",
         "rollout_decisions_tested": len(state_rows),
-        "raw_limit": G1_RAW_LIMIT,
-        "quaternion_sign_invariant_angle_limit_rad": G1_QUATERNION_ANGLE_LIMIT,
-        "component_maxima": maxima,
+        "snapshot_block_limit": G1_REPLAY_LIMIT,
+        "snapshot_component_maxima": snapshot_maxima,
+        "sim_state_only_replay_report_only": legacy_summary,
         "states": state_rows,
-        "passed": bool(len(state_rows) == 20 and _g1_components_pass(maxima)
+        "passed": bool(len(state_rows) == 20
+                       and _g1_components_pass(snapshot_maxima, G1_REPLAY_LIMIT)
                        and all(row["replay_complete"] for row in state_rows)),
     }
     _write(OUT / "gates/g1a.json", result)
@@ -655,7 +775,7 @@ def stage_g1a() -> int:
 
 
 def stage_g1b() -> int:
-    _require_gates("G0")
+    _require_gates("G0", "G1a")
     _, selected_demo = _g1_selected_states()
     restore_maxima = _new_g1_component_maxima()
     replay_maxima = _new_g1_component_maxima()
@@ -668,9 +788,10 @@ def stage_g1b() -> int:
                 frame = int(row["frame"])
                 actions = np.asarray(group["actions"])
                 state_id = f"{row['demo']}:frame={frame}"
-                restored = _restore_simulator_state(
-                    env, np.asarray(group["states"][frame]), frame,
-                    _reconstruct_gripper_current_action(actions[:frame]),
+                snapshot = _demo_snapshot(env, row["demo"], frame)
+                restored = _restore_snapshot(
+                    env, snapshot["mujoco_state"], snapshot["gripper_current_action"],
+                    snapshot["wrapper_state"],
                 )
                 expected = np.concatenate(
                     [np.asarray(group[f"obs/{key}"][frame], dtype=np.float32) for key in OBS_KEYS],
@@ -711,14 +832,14 @@ def stage_g1b() -> int:
     finally:
         env.close()
     result = {
-        "schema_version": "robomimic_v211b_g1b_v2",
+        "schema_version": "robomimic_v211b_g1b_v3",
         "demo_nodes_tested": len(state_rows),
-        "raw_limit": G1_RAW_LIMIT,
-        "quaternion_sign_invariant_angle_limit_rad": G1_QUATERNION_ANGLE_LIMIT,
+        "snapshot_block_limit": G1_DEMO_LIMIT,
         "restore_component_maxima": restore_maxima,
         "replay_component_maxima_report_only": replay_maxima,
         "states": state_rows,
-        "passed": bool(len(state_rows) == 20 and _g1_components_pass(restore_maxima)),
+        "passed": bool(len(state_rows) == 20
+                       and _g1_components_pass(restore_maxima, G1_DEMO_LIMIT)),
     }
     _write(OUT / "gates/g1b.json", result)
     print(json.dumps(result, indent=2), flush=True)
@@ -726,94 +847,184 @@ def stage_g1b() -> int:
 
 
 def stage_g1c() -> int:
-    _require_gates("G0")
-    for gate in ("g1a", "g1b"):
-        path = OUT / "gates" / f"{gate}.json"
-        if not path.is_file() or not json.loads(path.read_text(encoding="utf-8")).get("passed", False):
-            raise RuntimeError(f"{gate.upper()} must pass before G1c")
-    actor, _, _, _, _ = _load_agent()
-    env = _make_env()
-    seed_rows = []
+    _require_gates("G0", "G1a", "G1b")
+    episode_rows = []
     mismatch_count = 0
     max_abs_error = 0.0
+    max_error_state = None
+    for seed in ROLLOUT_SEEDS:
+        with np.load(_episode_npz(seed), allow_pickle=False) as episode:
+            actions = np.asarray(episode["actions"], dtype=np.float32)
+            packed = np.asarray(episode["decision_gripper_current_actions"], dtype=np.float64)
+            sizes = np.asarray(episode["decision_gripper_current_action_sizes"], dtype=np.int8)
+            starts = np.asarray(episode["decision_action_starts"], dtype=np.int32)
+            episode_mismatches = 0
+            first_mismatches = []
+            for decision_index, start in enumerate(starts):
+                expected = _reconstruct_gripper_current_action(actions[:int(start)])
+                actual = _unpack_gripper_current_action(packed[decision_index], sizes[decision_index])
+                equal = expected.shape == actual.shape and np.array_equal(expected, actual)
+                if expected.shape == actual.shape:
+                    error = float(np.max(np.abs(expected - actual)))
+                    if error > max_abs_error:
+                        max_abs_error = error
+                        max_error_state = f"seed={seed}:decision={decision_index}"
+                else:
+                    error = None
+                if not equal:
+                    mismatch_count += 1
+                    episode_mismatches += 1
+                    if len(first_mismatches) < 20:
+                        first_mismatches.append({
+                            "decision_index": decision_index, "action_start": int(start),
+                            "expected_shape": list(expected.shape), "actual_shape": list(actual.shape),
+                            "expected": expected.tolist(), "actual": actual.tolist(),
+                            "max_abs_error": error,
+                        })
+            episode_rows.append({
+                "seed": seed, "decision_count": len(starts),
+                "mismatch_count": episode_mismatches, "first_mismatches": first_mismatches,
+            })
+    result = {
+        "schema_version": "robomimic_v211b_g1c_v3", "seeds": list(ROLLOUT_SEEDS),
+        "reconstruction_speed": 0.2, "max_abs_error": max_abs_error,
+        "max_error_state_id": max_error_state,
+        "decision_count": int(sum(row["decision_count"] for row in episode_rows)),
+        "mismatch_count": mismatch_count, "episode_results": episode_rows,
+        "passed": bool(len(episode_rows) == 50 and mismatch_count == 0 and max_abs_error == 0.0),
+    }
+    _write(OUT / "gates/g1c.json", result)
+    print(json.dumps(result, indent=2), flush=True)
+    return 0 if result["passed"] else 4
+
+
+def _run_g1d_candidate(env, actor, graph: dict, snapshot: dict,
+                       candidate: np.ndarray, continuation_keys: list) -> dict:
+    obs = _restore_snapshot(env, snapshot["mujoco_state"],
+                            snapshot["gripper_current_action"], snapshot["wrapper_state"])
+    observations, mujoco_states = [], []
+    success = False
+    done = False
+    actions = list(np.asarray(candidate, dtype=np.float32).reshape(5, 7))
+    for action in actions:
+        if done:
+            break
+        obs, reward, terminated, truncated, info = env.step(np.clip(action, -1.0, 1.0))
+        success = success or bool(float(reward) > 0.0 or _success_info(info))
+        observations.append(np.asarray(obs, dtype=np.float32).copy())
+        mujoco_states.append(_get_mujoco_integration_state(env))
+        done = bool(terminated or truncated)
+    if not done and not success:
+        for key in continuation_keys:
+            chunk = _sample_one_chunk(actor, obs, key)
+            for action in chunk:
+                if len(observations) >= 25 or done:
+                    break
+                obs, reward, terminated, truncated, info = env.step(np.clip(action, -1.0, 1.0))
+                success = success or bool(float(reward) > 0.0 or _success_info(info))
+                observations.append(np.asarray(obs, dtype=np.float32).copy())
+                mujoco_states.append(_get_mujoco_integration_state(env))
+                done = bool(terminated or truncated)
+            if len(observations) >= 25 or done or success:
+                break
+    mapped = _map_observations(np.asarray(obs, dtype=np.float32)[None, :], graph, batch_size=1)
+    label = bool(success or float(mapped["min_rho"][0]) <= 1.0)
+    return {
+        "observations": observations,
+        "mujoco_states": mujoco_states,
+        "label": label,
+        "success": bool(success),
+        "min_rho": float(mapped["min_rho"][0]),
+        "executed_frames": len(observations),
+    }
+
+
+def stage_g1d() -> int:
+    _require_gates("G0", "G1a", "G1b", "G1c")
+    selected_roll, selected_demo = _g1_selected_states()
+    actor, _, _, _, _ = _load_agent()
+    graph = _load_graph_and_data()
+    env = _make_env()
+    rows = []
     try:
-        for seed in (3000, 3001):
-            obs, _ = env.reset(options={"seed": seed})
-            key_stream = jax.random.PRNGKey(seed)
-            expected_current_action = np.zeros(1, dtype=np.float64)
-            actual = np.asarray(_panda_gripper(env).current_action).copy()
-            initial_actual = actual.copy()
-            initial_match = np.array_equal(actual, expected_current_action)
-            seed_mismatch_count = 0
-            if not initial_match:
-                mismatch_count += 1
-                seed_mismatch_count += 1
-                max_abs_error = max(max_abs_error, float("inf") if actual.shape != expected_current_action.shape
-                                    else float(np.max(np.abs(actual - expected_current_action))))
-            frames = 0
-            done = False
-            step_rows = []
-            while not done and frames < 400:
-                key_stream, sample_key = jax.random.split(key_stream)
-                chunk = np.asarray(jax.device_get(actor.sample_actions(
-                    observations=jnp.asarray(obs, dtype=jnp.float32), goals=None,
-                    seed=sample_key, best_of_n_override=1,
-                )), dtype=np.float32).reshape(5, 7)
-                for action in chunk:
-                    if done or frames >= 400:
-                        break
-                    action = np.clip(action, -1.0, 1.0).astype(np.float32)
-                    expected_current_action = np.clip(
-                        expected_current_action
-                        + np.asarray([-1.0, 1.0], dtype=np.float64) * 0.2 * np.sign(float(action[6])),
-                        -1.0, 1.0,
-                    )
-                    obs, _, terminated, truncated, _ = env.step(action)
-                    frames += 1
-                    done = bool(terminated or truncated)
-                    actual = np.asarray(_panda_gripper(env).current_action).copy()
-                    equal = actual.shape == expected_current_action.shape and np.array_equal(
-                        actual, expected_current_action
-                    )
-                    if actual.shape != expected_current_action.shape:
-                        error = float("inf")
-                    else:
-                        error = float(np.max(np.abs(actual - expected_current_action)))
-                    max_abs_error = max(max_abs_error, error)
-                    if not equal:
-                        mismatch_count += 1
-                        seed_mismatch_count += 1
-                        if len(step_rows) < 20:
-                            step_rows.append({
-                                "frame": frames, "expected": expected_current_action.tolist(),
-                                "actual": actual.tolist(), "max_abs_error": error,
-                            })
-            seed_rows.append({
-                "seed": seed, "frames": frames, "initial_current_action_matches_zero": initial_match,
-                "initial_current_action": initial_actual.tolist(),
-                "mismatch_count": seed_mismatch_count,
-                "first_mismatches": step_rows,
+        for row in selected_roll[:10]:
+            rows.append({
+                "source": "rollout", "state_id": f"seed={row['seed']}:decision={row['decision_index']}",
+                "observation": row["observation"], "snapshot": {
+                    "mujoco_state": row["mujoco_state"],
+                    "gripper_current_action": row["gripper_current_action"],
+                    "wrapper_state": row["wrapper_state"],
+                },
+            })
+        with h5py.File(SOURCE, "r") as source:
+            for row in selected_demo[:10]:
+                rows.append({
+                    "source": "demo", "state_id": f"{row['demo']}:frame={row['frame']}",
+                    "observation": np.asarray(graph["data"].observations[row["row"]], dtype=np.float32),
+                    "snapshot": _demo_snapshot(env, row["demo"], row["frame"]),
+                })
+        state_results = []
+        for index, row in enumerate(rows):
+            root_key = jax.random.fold_in(jax.random.PRNGKey(0), index)
+            candidates = _actor_candidates(actor, row["observation"], root_key, count=8)
+            continuation_key = jax.random.fold_in(jax.random.PRNGKey(1), index)
+            continuation_keys = list(jax.random.split(continuation_key, 4))
+            candidate_a = _run_g1d_candidate(
+                env, actor, graph, row["snapshot"], candidates[0], continuation_keys
+            )
+            candidate_b = _run_g1d_candidate(
+                env, actor, graph, row["snapshot"], candidates[1], continuation_keys
+            )
+            candidate_a_again = _run_g1d_candidate(
+                env, actor, graph, row["snapshot"], candidates[0], continuation_keys
+            )
+            maxima = _new_g1_component_maxima()
+            same_length = len(candidate_a["observations"]) == len(candidate_a_again["observations"])
+            compared = min(len(candidate_a["observations"]), len(candidate_a_again["observations"]))
+            for frame_index in range(compared):
+                _g1_observe(maxima, candidate_a["observations"][frame_index],
+                            candidate_a_again["observations"][frame_index], row["state_id"],
+                            frame_index + 1, "A_vs_A")
+            sim_state_error = 0.0
+            sim_state_frame = None
+            for frame_index, (left, right) in enumerate(zip(
+                    candidate_a["mujoco_states"], candidate_a_again["mujoco_states"], strict=False)):
+                delta = float(np.max(np.abs(left - right)))
+                if delta > sim_state_error:
+                    sim_state_error, sim_state_frame = delta, frame_index + 1
+            state_passed = bool(
+                same_length and candidate_a["label"] == candidate_a_again["label"]
+                and _g1_components_pass(maxima, G1_REPLAY_LIMIT)
+                and sim_state_error <= G1_REPLAY_LIMIT
+            )
+            state_results.append({
+                "state_id": row["state_id"], "source": row["source"],
+                "A_frames": candidate_a["executed_frames"], "B_frames": candidate_b["executed_frames"],
+                "A_again_frames": candidate_a_again["executed_frames"],
+                "A_label": candidate_a["label"], "B_label": candidate_b["label"],
+                "A_again_label": candidate_a_again["label"],
+                "same_A_label": candidate_a["label"] == candidate_a_again["label"],
+                "observation_component_maxima": maxima,
+                "mujoco_integration_state_max_abs_error": sim_state_error,
+                "mujoco_integration_state_max_error_frame": sim_state_frame,
+                "passed": state_passed,
             })
     finally:
         env.close()
     result = {
-        "schema_version": "robomimic_v211b_g1c_v2", "seeds": [3000, 3001],
-        "reconstruction_speed": 0.2, "max_abs_error": max_abs_error,
-        "mismatch_count": mismatch_count, "seed_results": seed_rows,
-        "passed": bool(len(seed_rows) == 2 and mismatch_count == 0 and max_abs_error == 0.0),
+        "schema_version": "robomimic_v211b_g1d_v3",
+        "rollout_states_tested": sum(row["source"] == "rollout" for row in state_results),
+        "demo_states_tested": sum(row["source"] == "demo" for row in state_results),
+        "block_limit": G1_REPLAY_LIMIT, "states": state_results,
+        "passed": bool(len(state_results) == 20 and all(row["passed"] for row in state_results)),
     }
-    _write(OUT / "gates/g1c.json", result)
+    _write(OUT / "gates/g1d.json", result)
     if result["passed"]:
-        result_a = json.loads((OUT / "gates/g1a.json").read_text(encoding="utf-8"))
-        result_b = json.loads((OUT / "gates/g1b.json").read_text(encoding="utf-8"))
-        aggregate = {
-            "schema_version": "robomimic_v211b_g1_v2",
-            "g1a_passed": bool(result_a["passed"]),
-            "g1b_passed": bool(result_b["passed"]),
-            "g1c_passed": True,
-            "passed": bool(result_a["passed"] and result_b["passed"]),
-        }
-        _write(OUT / "gates/g1.json", aggregate)
+        _write(OUT / "gates/g1.json", {
+            "schema_version": "robomimic_v211b_g1_v3",
+            "g1a_passed": True, "g1b_passed": True, "g1c_passed": True,
+            "g1d_passed": True, "passed": True,
+        })
     print(json.dumps(result, indent=2), flush=True)
     return 0 if result["passed"] else 4
 
@@ -854,53 +1065,49 @@ def _sample_one_chunk(agent, observation: np.ndarray, key) -> np.ndarray:
     return chunk.reshape(5, 7)
 
 
-def _simulate_candidate(env, agent, sim_state: np.ndarray, frame: int, action35: np.ndarray,
-                        gripper_current_action: np.ndarray, continuation_keys: list,
+def _simulate_candidate(env, agent, mujoco_state: np.ndarray,
+                        gripper_current_action: np.ndarray, wrapper_state: np.ndarray,
+                        action35: np.ndarray, continuation_keys: list,
                         graph: dict) -> dict:
-    original_limit = int(env.max_episode_length)
-    env.max_episode_length = max(original_limit, int(frame) + 26)
-    try:
-        obs = _restore_simulator_state(env, sim_state, frame, gripper_current_action)
-        success = False
-        executed = 0
-        done = False
-        for action in np.asarray(action35, dtype=np.float32).reshape(5, 7):
-            obs, reward, terminated, truncated, info = env.step(action)
-            executed += 1
-            success = bool(float(reward) > 0.0 or _success_info(info))
-            done = bool(terminated or truncated)
-            if success:
-                break
-            if truncated:
-                raise RuntimeError("counterfactual branch truncated inside its 25-frame horizon")
-        if not success:
-            for key in continuation_keys:
-                chunk = _sample_one_chunk(agent, obs, key)
-                for action in chunk:
-                    obs, reward, terminated, truncated, info = env.step(action)
-                    executed += 1
-                    success = bool(float(reward) > 0.0 or _success_info(info))
-                    done = bool(terminated or truncated)
-                    if success:
-                        break
-                    if truncated:
-                        raise RuntimeError("counterfactual branch truncated inside its 25-frame horizon")
+    obs = _restore_snapshot(env, mujoco_state, gripper_current_action, wrapper_state)
+    success = False
+    executed = 0
+    done = False
+    for action in np.asarray(action35, dtype=np.float32).reshape(5, 7):
+        obs, reward, terminated, truncated, info = env.step(action)
+        executed += 1
+        success = bool(float(reward) > 0.0 or _success_info(info))
+        done = bool(terminated or truncated)
+        if success:
+            break
+        if truncated:
+            raise RuntimeError("counterfactual branch truncated inside its 25-frame horizon")
+    if not success:
+        for key in continuation_keys:
+            chunk = _sample_one_chunk(agent, obs, key)
+            for action in chunk:
+                obs, reward, terminated, truncated, info = env.step(action)
+                executed += 1
+                success = bool(float(reward) > 0.0 or _success_info(info))
+                done = bool(terminated or truncated)
                 if success:
                     break
-        final_sim_state = np.asarray(env.env.get_state()["states"]).copy()
-        mapped = _map_observations(np.asarray(obs, dtype=np.float32)[None, :], graph, batch_size=1)
-        final_rho = float(mapped["min_rho"][0])
-        label = bool(success or final_rho <= 1.0)
-        return {
-            "label": label, "success": success, "executed_frames": executed,
-            "observation": np.asarray(obs, dtype=np.float32).copy(),
-            "sim_state": final_sim_state, "min_rho": final_rho,
-            "nearest_node": int(mapped["nearest_node"][0]),
-            "final_cost": float(mapped["acceptable_cost"][0]),
-            "truncated": bool(done and not success and executed < 25),
-        }
-    finally:
-        env.max_episode_length = original_limit
+                if truncated:
+                    raise RuntimeError("counterfactual branch truncated inside its 25-frame horizon")
+            if success:
+                break
+    final_sim_state = np.asarray(env.env.get_state()["states"]).copy()
+    mapped = _map_observations(np.asarray(obs, dtype=np.float32)[None, :], graph, batch_size=1)
+    final_rho = float(mapped["min_rho"][0])
+    label = bool(success or final_rho <= 1.0)
+    return {
+        "label": label, "success": success, "executed_frames": executed,
+        "observation": np.asarray(obs, dtype=np.float32).copy(),
+        "sim_state": final_sim_state, "min_rho": final_rho,
+        "nearest_node": int(mapped["nearest_node"][0]),
+        "final_cost": float(mapped["acceptable_cost"][0]),
+        "truncated": bool(done and not success and executed < 25),
+    }
 
 
 def _split_units(demo_names: list[str], rollout_seeds: list[int]) -> dict:
@@ -934,59 +1141,35 @@ def stage_g2() -> int:
         for idx in ids:
             row = rows[int(idx)]
             if source == "demo":
-                sim_state = _demo_state(row["demo"], row["frame"])
                 obs = np.asarray(data.observations[row["row"]], dtype=np.float32)
-                frame = row["frame"]
                 identity = f"{row['demo']}:{row['frame']}"
             else:
-                sim_state = row["sim_state"]
                 obs = row["observation"]
-                frame = row["frame"]
                 identity = f"episode_{row['seed']}:{row['decision_index']}"
-            chosen.append({"source": source, "identity": identity, "sim_state": sim_state,
-                           "observation": obs, "frame": int(frame),
-                           "demo": row.get("demo"), "seed": row.get("seed")})
-    env = _make_env()
+            chosen.append({"source": source, "identity": identity, "observation": obs})
     max_action_error = 0.0
-    deterministic_state_error = 0.0
-    labels_equal = True
-    try:
-        for state_index, row in enumerate(chosen):
-            base_key = jax.random.fold_in(jax.random.PRNGKey(0), state_index)
-            candidates = _actor_candidates(actor, row["observation"], base_key, count=8)
-            scores = _critic_scores(actor, row["observation"], candidates)
-            selected = int(np.argmax(scores))
-            dqc_selected = np.asarray(jax.device_get(actor.sample_actions(
-                observations=jnp.asarray(row["observation"], dtype=jnp.float32), goals=None,
-                seed=base_key, best_of_n_override=8,
-            )), dtype=np.float32).reshape(-1)[:35]
-            max_action_error = max(max_action_error, float(np.max(np.abs(candidates[selected] - dqc_selected))))
-            cont_root = jax.random.fold_in(jax.random.PRNGKey(123), state_index)
-            cont_keys = list(jax.random.split(cont_root, 4))
-            gripper_action = _state_gripper_current_action(
-                source=row["source"], frame=row["frame"], demo=row.get("demo"), seed=row.get("seed")
-            )
-            first = _simulate_candidate(env, actor, row["sim_state"], row["frame"],
-                                        candidates[selected], gripper_action, cont_keys, graph)
-            second = _simulate_candidate(env, actor, row["sim_state"], row["frame"],
-                                         candidates[selected], gripper_action, cont_keys, graph)
-            delta = float(np.max(np.abs(first["sim_state"] - second["sim_state"])))
-            deterministic_state_error = max(deterministic_state_error, delta)
-            labels_equal = labels_equal and first["label"] == second["label"]
-    finally:
-        env.close()
+    chosen_actions = []
+    for state_index, row in enumerate(chosen):
+        base_key = jax.random.fold_in(jax.random.PRNGKey(0), state_index)
+        candidates = _actor_candidates(actor, row["observation"], base_key, count=8)
+        scores = _critic_scores(actor, row["observation"], candidates)
+        selected = int(np.argmax(scores))
+        dqc_selected = np.asarray(jax.device_get(actor.sample_actions(
+            observations=jnp.asarray(row["observation"], dtype=jnp.float32), goals=None,
+            seed=base_key, best_of_n_override=8,
+        )), dtype=np.float32).reshape(-1)[:35]
+        error = float(np.max(np.abs(candidates[selected] - dqc_selected)))
+        max_action_error = max(max_action_error, error)
+        chosen_actions.append({"identity": row["identity"], "candidate_index": selected,
+                               "max_abs_error": error})
     result = {
-        "schema_version": "robomimic_v211b_g2_v1", "states_tested": len(chosen),
+        "schema_version": "robomimic_v211b_g2_v2", "states_tested": len(chosen),
         "state_sources": [row["source"] for row in chosen],
         "candidate_selected_action_max_abs_error": max_action_error,
         "candidate_action_limit": 1e-6,
-        "repeat_final_sim_state_max_abs_error": deterministic_state_error,
-        "repeat_state_limit": 1e-6, "repeat_labels_equal": bool(labels_equal),
+        "states": chosen_actions,
     }
-    result["passed"] = bool(
-        len(chosen) == 8 and max_action_error <= 1e-6
-        and deterministic_state_error <= 1e-6 and labels_equal
-    )
+    result["passed"] = bool(len(chosen) == 8 and max_action_error <= 1e-6)
     _write(OUT / "gates/g2.json", result)
     print(json.dumps(result, indent=2), flush=True)
     return 0 if result["passed"] else 4
@@ -1150,6 +1333,9 @@ def stage_select() -> int:
                     "group": group_name, "source": "rollout", "unit": row["unit"],
                     "frame": row["frame"], "source_id": f"episode_{row['seed']}:{row['decision_index']}",
                     "observation": row["observation"].copy(), "sim_state": row["sim_state"].copy(),
+                    "mujoco_state": row["mujoco_state"].copy(),
+                    "gripper_current_action": row["gripper_current_action"].copy(),
+                    "wrapper_state": row["wrapper_state"].copy(),
                     "node_index": -1, "mapped_node": int(roll_map["nearest_node"][idx]),
                     "min_rho": float(roll_map["min_rho"][idx]),
                     "fine_candidate": bool(roll_map["fine_candidate"][idx]),
@@ -1165,34 +1351,68 @@ def stage_select() -> int:
             if row["source"] == "demo":
                 states = source[f"data/{row['demo']}/states"]
                 frame = int(row["frame"])
-                if frame < 0 or frame >= len(states):
+                if frame < 5 or frame >= len(states):
                     raise IndexError(f"{row['demo']} simulator state frame {frame} outside saved range")
                 row["sim_state"] = np.asarray(states[frame])
+    env = _make_env()
+    try:
+        for row in selected:
+            if row["source"] == "demo":
+                snapshot = _demo_snapshot(env, row["demo"], int(row["frame"]))
+                row["mujoco_state"] = snapshot["mujoco_state"]
+                row["gripper_current_action"] = snapshot["gripper_current_action"]
+                row["wrapper_state"] = snapshot["wrapper_state"]
+    finally:
+        env.close()
     state_shape = np.asarray(selected[0]["sim_state"]).shape
     if any(np.asarray(row["sim_state"]).shape != state_shape for row in selected):
         raise ValueError("selected simulator states have inconsistent shapes")
     OUT.joinpath("states").mkdir(parents=True, exist_ok=True)
     state_path = OUT / "states/simulator_states.npy"
+    integration_path = OUT / "states/mujoco_integration_states.npy"
     obs_path = OUT / "states/observations.npy"
+    gripper_path = OUT / "states/gripper_current_actions.npy"
+    wrapper_path = OUT / "states/wrapper_states.npy"
     state_mm = np.lib.format.open_memmap(state_path, mode="w+", dtype=np.asarray(selected[0]["sim_state"]).dtype,
                                          shape=(len(selected), *state_shape))
+    integration_shape = np.asarray(selected[0]["mujoco_state"]).shape
+    if any(np.asarray(row["mujoco_state"]).shape != integration_shape for row in selected):
+        raise ValueError("selected MuJoCo integration snapshots have inconsistent shapes")
+    integration_mm = np.lib.format.open_memmap(
+        integration_path, mode="w+", dtype=np.float64, shape=(len(selected), *integration_shape)
+    )
     obs_mm = np.lib.format.open_memmap(obs_path, mode="w+", dtype=np.float32, shape=(len(selected), 23))
+    gripper_mm = np.lib.format.open_memmap(gripper_path, mode="w+", dtype=np.float64,
+                                           shape=(len(selected), 2))
+    wrapper_mm = np.lib.format.open_memmap(wrapper_path, mode="w+", dtype=np.float64,
+                                           shape=(len(selected), 3))
     manifest_rows = []
     for index, row in enumerate(selected):
         state_mm[index] = row["sim_state"]
+        integration_mm[index] = row["mujoco_state"]
         obs_mm[index] = row["observation"]
+        gripper_mm[index], gripper_size = _pack_gripper_current_action(row["gripper_current_action"])
+        row["gripper_current_action_size"] = gripper_size
+        wrapper_mm[index] = row["wrapper_state"]
         manifest_rows.append({key: value for key, value in row.items()
-                              if key not in {"sim_state", "observation"}})
+                              if key not in {"sim_state", "observation", "mujoco_state",
+                                             "gripper_current_action", "wrapper_state"}})
     state_mm.flush()
+    integration_mm.flush()
     obs_mm.flush()
+    gripper_mm.flush()
+    wrapper_mm.flush()
     manifest = {
-        "schema_version": "robomimic_v211b_selected_states_v1",
+        "schema_version": "robomimic_v211b_selected_states_v2",
         "state_count": len(selected), "groups": pool_sizes,
         "group_counts_selected": {name: sum(row["group"] == name for row in selected)
                                   for name in GROUP_ORDER},
         "demo_split_counts": [90, 30, 30], "rollout_split_counts": [30, 10, 10],
         "split_seed": 0, "loss_threshold": graph["loss_threshold"],
         "state_arrays": {"simulator_states": str(state_path.relative_to(ROOT)),
+                         "mujoco_integration_states": str(integration_path.relative_to(ROOT)),
+                         "gripper_current_actions": str(gripper_path.relative_to(ROOT)),
+                         "wrapper_states": str(wrapper_path.relative_to(ROOT)),
                          "observations": str(obs_path.relative_to(ROOT))},
         "states": manifest_rows,
     }
@@ -1248,7 +1468,15 @@ def stage_counterfactual() -> int:
     if not manifest_path.is_file():
         raise RuntimeError("state selection must complete before counterfactual")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    states = np.load(OUT / manifest["state_arrays"]["simulator_states"], mmap_mode="r", allow_pickle=False)
+    integration_states = np.load(
+        OUT / manifest["state_arrays"]["mujoco_integration_states"], mmap_mode="r", allow_pickle=False
+    )
+    gripper_actions = np.load(
+        OUT / manifest["state_arrays"]["gripper_current_actions"], mmap_mode="r", allow_pickle=False
+    )
+    wrapper_states = np.load(
+        OUT / manifest["state_arrays"]["wrapper_states"], mmap_mode="r", allow_pickle=False
+    )
     observations = np.load(OUT / manifest["state_arrays"]["observations"], mmap_mode="r", allow_pickle=False)
     actor, _, _, _, _ = _load_agent()
     graph = _load_graph_and_data()
@@ -1274,14 +1502,13 @@ def stage_counterfactual() -> int:
             selected_out[index] = chosen
             continuation_root = jax.random.fold_in(jax.random.PRNGKey(91), index)
             continuation_keys = list(jax.random.split(continuation_root, 4))
-            gripper_action = _state_gripper_current_action(
-                source=row["source"], frame=int(row["frame"]),
-                demo=row.get("demo"), seed=row.get("seed"),
+            gripper_action = _unpack_gripper_current_action(
+                gripper_actions[index], row["gripper_current_action_size"]
             )
             for candidate_index in range(8):
                 result = _simulate_candidate(
-                    env, actor, states[index], int(row["frame"]), candidates[candidate_index],
-                    gripper_action, continuation_keys, graph,
+                    env, actor, integration_states[index], gripper_action, wrapper_states[index],
+                    candidates[candidate_index], continuation_keys, graph,
                 )
                 labels_out[index, candidate_index] = result["label"]
                 success_out[index, candidate_index] = result["success"]
@@ -1300,11 +1527,10 @@ def stage_counterfactual() -> int:
             alt_root = jax.random.fold_in(jax.random.PRNGKey(177), int(index))
             alt_keys = list(jax.random.split(alt_root, 4))
             repeated = _simulate_candidate(
-                env, actor, states[index], int(row["frame"]), candidates_out[index, 0],
-                _state_gripper_current_action(
-                    source=row["source"], frame=int(row["frame"]),
-                    demo=row.get("demo"), seed=row.get("seed"),
-                ), alt_keys, graph,
+                env, actor, integration_states[index],
+                _unpack_gripper_current_action(
+                    gripper_actions[index], row["gripper_current_action_size"]
+                ), wrapper_states[index], candidates_out[index, 0], alt_keys, graph,
             )
             noise_indices.append(int(index))
             noise_original.append(bool(labels_out[index, 0]))
@@ -1823,14 +2049,14 @@ def stage_report() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=(
-        "g0", "r1", "g1a", "g1b", "g1c", "g2", "g3", "e1", "select", "counterfactual",
+        "g0", "r1", "g1a", "g1b", "g1c", "g1d", "g2", "g3", "e1", "select", "counterfactual",
         "verifier", "metrics", "report",
     ))
     parser.add_argument("--model", choices=MODEL_NAMES)
     args = parser.parse_args()
     dispatch = {
         "g0": stage_g0, "r1": stage_r1, "g1a": stage_g1a,
-        "g1b": stage_g1b, "g1c": stage_g1c, "g2": stage_g2,
+        "g1b": stage_g1b, "g1c": stage_g1c, "g1d": stage_g1d, "g2": stage_g2,
         "g3": stage_g3, "e1": stage_e1, "select": stage_select,
         "counterfactual": stage_counterfactual, "metrics": stage_metrics, "report": stage_report,
     }

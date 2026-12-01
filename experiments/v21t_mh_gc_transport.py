@@ -215,6 +215,10 @@ def _sample_self_memory() -> tuple[int, int]:
         return 0, 0
 
 
+def _temporal_adjacent(i, j, demos, frames):
+    return (demos[i] == demos[j]) & (np.abs(frames[i] - frames[j]) == impl.WINDOW)
+
+
 def _scan_one_block(block_start: int) -> dict:
     shared = SCAN_SHARED
     graph = shared["graph"]
@@ -251,7 +255,7 @@ def _scan_one_block(block_start: int) -> dict:
             for col0 in range(i + 1, nn, 2048):
                 js = np.arange(col0, min(nn, col0 + 2048), dtype=np.int32)
                 ai = np.full(len(js), i, dtype=np.int32)
-                adjacent = impl_mod._is_temporal_adjacent(ai, js, demos, frames)
+                adjacent = _temporal_adjacent(ai, js, demos, frames)
                 keep = ~adjacent
                 if not np.any(keep):
                     sample()
@@ -438,11 +442,51 @@ def _configure_impl(data_path: Path = SOURCE):
     impl._scan_edges = _parallel_scan
 
 
+def _load_cached_node_graph(task, data, geom, world_order, eef_order, graph_dir, watch,
+                            component_spec=None):
+    del task, geom, world_order, eef_order, watch, component_spec
+    node_rows = np.load(graph_dir / "node_rows.npy", mmap_mode="r", allow_pickle=False)
+    node_demo = np.load(graph_dir / "node_demos.npy", mmap_mode="r", allow_pickle=False)
+    node_frames = np.asarray([int(row) - int(data.demo_offsets[int(di)])
+                              for row, di in zip(node_rows, node_demo)], dtype=np.int32)
+    node_lo = np.asarray(data.demo_offsets[node_demo], dtype=np.int64)
+    node_hi = np.asarray(data.demo_offsets[node_demo + 1], dtype=np.int64)
+    demo_nodes = [np.flatnonzero(node_demo == di) for di in range(len(data.demo_names))]
+    f = np.load(graph_dir / "features_standardized.npy", mmap_mode="r", allow_pickle=False)
+    components = np.load(graph_dir / "components.npy", mmap_mode="r", allow_pickle=False)
+    delta = np.load(graph_dir / "delta_components.npy", mmap_mode="r", allow_pickle=False)
+    radii = np.load(graph_dir / "local_radii.npy", mmap_mode="r", allow_pickle=False)
+    nearest = np.load(graph_dir / "nearest.npy", mmap_mode="r", allow_pickle=False)
+    delta_f = np.load(graph_dir / "delta_feature.npy", mmap_mode="r", allow_pickle=False)
+    tau_f = np.asarray(delta_f[nearest].mean(axis=1), dtype=np.float64)
+    radius_stats = {
+        impl.COMPONENT_NAMES[k]: {"p10_p50_p90": impl._quantile(radii[:, k]),
+                                  "epsilon": float(impl.EPS[k]),
+                                  "floor_fraction": float(np.mean(radii[:, k] <= impl.EPS[k] + 1e-12))}
+        for k in range(len(impl.COMPONENT_NAMES))
+    }
+    return {
+        "node_rows": node_rows, "node_demo": node_demo, "node_frames": node_frames,
+        "node_lo": node_lo, "node_hi": node_hi, "demo_nodes": demo_nodes,
+        "node_skill": np.asarray(data.demo_skill[node_demo], dtype=np.int8),
+        "f": f, "components": components, "delta": delta, "radii": radii,
+        "tree": None, "nearest": nearest, "delta_f": delta_f, "tau_f": tau_f,
+        "radius_stats": radius_stats,
+        "radius_floor_hit_fraction": {impl.COMPONENT_NAMES[k]: radius_stats[impl.COMPONENT_NAMES[k]]["floor_fraction"]
+                                       for k in range(len(impl.COMPONENT_NAMES))},
+        "component_names": impl.COMPONENT_NAMES, "component_eps": impl.EPS,
+    }
+
+
 def _stage_graph() -> dict:
     _configure_impl()
     pre = json.loads((OUT / "g0_g1_pregraph.json").read_text(encoding="utf-8"))
     if not pre.get("passed"):
         raise RuntimeError("G0/G1 failed; graph stage stopped")
+    required = ("node_rows.npy", "node_demos.npy", "features_standardized.npy", "components.npy",
+                "delta_components.npy", "local_radii.npy", "nearest.npy", "delta_feature.npy")
+    if all((GRAPH_DIR / name).is_file() for name in required):
+        impl._node_graph = _load_cached_node_graph
     result = impl.stage_graph(StageWatch())
     result["parallel_scan"] = json.loads((GRAPH_DIR / "parallel_scan.json").read_text(encoding="utf-8"))
     _dump(GRAPH_DIR / "graph_gates.json", result)

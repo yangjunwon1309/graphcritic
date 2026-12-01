@@ -456,7 +456,24 @@ def _load_cached_node_graph(task, data, geom, world_order, eef_order, graph_dir,
     components = np.load(graph_dir / "components.npy", mmap_mode="r", allow_pickle=False)
     delta = np.load(graph_dir / "delta_components.npy", mmap_mode="r", allow_pickle=False)
     radii = np.load(graph_dir / "local_radii.npy", mmap_mode="r", allow_pickle=False)
-    nearest = np.array(np.load(graph_dir / "nearest.npy", mmap_mode="r", allow_pickle=False), copy=True)
+    nearest_path = graph_dir / "nearest.npy"
+    neighbor_count = int(impl.COMPONENT_SPEC["M"])
+    try:
+        nearest = np.array(np.load(nearest_path, mmap_mode="r", allow_pickle=False), copy=True)
+        if nearest.shape != (len(node_rows), neighbor_count):
+            raise ValueError(f"nearest map shape {nearest.shape} is not {(len(node_rows), neighbor_count)}")
+    except (OSError, ValueError):
+        from scipy.spatial import cKDTree
+        tree = cKDTree(f)
+        _, all_nearest = tree.query(f, k=min(len(node_rows), neighbor_count + 1), workers=1)
+        all_nearest = np.asarray(all_nearest, dtype=np.int64).reshape(len(node_rows), -1)
+        nearest = np.empty((len(node_rows), min(neighbor_count, len(node_rows) - 1)), dtype=np.int64)
+        for i in range(len(node_rows)):
+            ids = all_nearest[i][all_nearest[i] != i][:nearest.shape[1]]
+            if len(ids) != nearest.shape[1]:
+                raise RuntimeError("KD-tree returned too few non-self nearest neighbors")
+            nearest[i] = ids
+        np.save(nearest_path, nearest, allow_pickle=False)
     delta_f = np.load(graph_dir / "delta_feature.npy", mmap_mode="r", allow_pickle=False)
     tau_f = np.asarray(delta_f[nearest].mean(axis=1), dtype=np.float64)
     radius_stats = {

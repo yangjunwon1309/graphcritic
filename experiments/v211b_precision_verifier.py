@@ -2446,6 +2446,7 @@ def stage_report() -> int:
             f"최대 오차: `{previous_g2.get('candidate_selected_action_max_abs_error', '—')}`; "
             f"한계: `{previous_g2.get('candidate_action_limit', '—')}`; "
             f"상태: `{worst_previous_g2.get('identity', '—')}`; 후보 인덱스: `{worst_previous_g2.get('candidate_index', '—')}`.",
+            "개정 5 후보 생성 경로와 DQC `sample_actions` 선택 행동 간 최대 절대 오차 초과.",
         ])
     lines.extend(["", "### G1 개정 5.1", "", "| 게이트 | 통과 | 상태 수 | 기준 |", "|---|---:|---:|---|"])
     for name, criterion in (
@@ -2494,6 +2495,8 @@ def stage_report() -> int:
                       f"변경 파일: `{dqc_diff.get('changed_files', [])}`; "
                       f"`sample_actions` 본문 동일: `{dqc_diff.get('sample_actions_body_unchanged', '—')}`; "
                       f"`apply_bfn` 본문 동일: `{dqc_diff.get('apply_bfn_body_unchanged', '—')}`.",
+                      "후보·점수·critic 선택: `agent.sample_actions_with_scores(obs, seed=key, best_of_n_override=8)` 반환값; "
+                      "후보 수 `8`; 후보 입력 크기 `35`.",
                       f"개정 5 대비 동일 obs 최대 차이: 후보 `{diagnostic.get('same_observation_candidate_max_abs_difference', '—')}`; "
                       f"점수 `{diagnostic.get('same_observation_score_max_abs_difference', '—')}`; "
                       f"선택 행동 `{diagnostic.get('same_observation_selected_action_max_abs_difference', '—')}`.",
@@ -2543,7 +2546,8 @@ def stage_report() -> int:
                          f"reported mixed test states demo/rollout `"
                          f"{diagnosis.get('verifier_reported_demo_confirmed_test_state_count', '—')}/"
                          f"{diagnosis.get('verifier_reported_rollout_confirmed_test_state_count', '—')}`; "
-                         f"counterfactual mixed states `{diagnosis.get('counterfactual_mixed_label_state_count', '—')}` |")
+                         f"counterfactual mixed states `{diagnosis.get('counterfactual_mixed_label_state_count', '—')}`; "
+                         f"{diagnosis.get('cause', '—')} |")
     final_v_mlp_path = OUT / "verifier/v_mlp.json"
     if final_v_mlp_path.is_file():
         final_v_mlp = json.loads(final_v_mlp_path.read_text(encoding="utf-8"))
@@ -2638,7 +2642,10 @@ def stage_report() -> int:
         lines.extend(["| 모델 | step | train loss | val loss | test AUC | 상태 내 AUC | 과신 비율 |",
                       "|---|---:|---:|---:|---:|---:|---:|"])
         for name, row in found_verifiers.items():
-            lines.append(f"| {name} | `{row['best_step']}` | `{row['train_loss']}` | `{row['validation_loss']}` | `{row['test_auc']}` | `{row.get('test_confirmed_state_auc_mean', '—')} | `{row.get('test_overconfidence_fraction', '—')}` |")
+            lines.append(f"| {name} | `{row['best_step']}` | `{_fmt(row['train_loss'])}` | "
+                         f"`{_fmt(row['validation_loss'])}` | `{_fmt(row['test_auc'])}` | "
+                         f"`{_fmt(row.get('test_confirmed_state_auc_mean'))}` | "
+                         f"`{_fmt(row.get('test_overconfidence_fraction'))}` |")
             for source, metrics in (row.get("selection_success") or {}).items():
                 lines.append(f"| {name} {source} 선택 성공률 | random `{metrics['random_success_rate']}`; critic `{metrics['critic_success_rate']}`; verifier argmax `{metrics['verifier_argmax_success_rate']}`; verifier-pass critic `{metrics['verifier_pass_critic_success_rate']}` | — | — | — | — | — |")
 

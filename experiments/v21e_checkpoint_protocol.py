@@ -24,7 +24,7 @@ import v21d_gates as prior_gates  # Reuses the v2.1d A1–A6 checks at width 512
 OUT = ROOT / "outputs/robomimic/v21e"
 TASKS = {
     "can": {
-        "subset_sha256": "8881aa3eb474f2ad9cf6d67d5c187925a216ba143cb1688fe2d57e49246a4ab",
+        "subset_sha256": "8881aa3eb474f2ad9cf7976182eb5d9c8573a3ac23c10910c5874ba65a3f42b8",
         "rows": 34402,
         "gsr_sha256": "f8337975b81fe892df9c6d67d5c187925a216ba143cb1688fe2d57e49246a4ab",
     },

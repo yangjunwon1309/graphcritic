@@ -621,42 +621,46 @@ def _compare_g2(count: int, actual: dict, source_spec: dict) -> dict:
         new_selected = np.asarray(data["selected_index"], dtype=np.int64)
         new_success = np.asarray(data["episode_success"], dtype=np.bool_)
         new_length = np.asarray(data["episode_length"], dtype=np.int64)
-    old_order = np.lexsort((src_step[old_rows], src_ep[old_rows]))
-    new_order = np.lexsort((new_step, new_ep))
-    old_rows = old_rows[old_order]
-    new_order = new_order
-    same_keys = np.array_equal(src_ep[old_rows], new_ep[new_order]) and np.array_equal(src_step[old_rows], new_step[new_order])
-    action_error = float(np.max(np.abs(src_actions[old_rows] - new_actions[new_order]))) if same_keys else math.inf
-    score_error = float(np.max(np.abs(src_scores[old_rows] - new_scores[new_order]))) if same_keys else math.inf
-    selected_same = bool(same_keys and np.array_equal(src_selected[old_rows], new_selected[new_order]))
-    obs_error = float(np.max(np.abs(replay_obs[old_rows] - new_obs[new_order]))) if same_keys else math.inf
-    u_error = float(np.max(np.abs(source_u[old_order] - new_u[new_order]))) if same_keys else math.inf
-    pass_rows = bool(same_keys and selected_same and action_error <= 1e-6 and score_error <= 1e-6
-                     and obs_error <= 1e-6 and u_error <= 1e-6
-                     and np.array_equal(src_success, new_success)
-                     and np.array_equal(src_length, new_length))
+    source_lookup = {(int(src_ep[row]), int(src_step[row])): int(row) for row in old_rows}
+    replay_lookup = {(int(new_ep[row]), int(new_step[row])): int(row) for row in range(len(new_ep))}
+    source_u_lookup = {key: float(source_u[pos]) for pos, key in enumerate(
+        ( (int(src_ep[row]), int(src_step[row])) for row in old_rows)
+    )}
+    common_keys = sorted(set(source_lookup).intersection(replay_lookup))
+    source_only = sorted(set(source_lookup).difference(replay_lookup))
+    replay_only = sorted(set(replay_lookup).difference(source_lookup))
+    src_common = np.asarray([source_lookup[key] for key in common_keys], dtype=np.int64)
+    new_common = np.asarray([replay_lookup[key] for key in common_keys], dtype=np.int64)
+    source_u_common = np.asarray([source_u_lookup[key] for key in common_keys], dtype=np.float64)
+    same_keys = not source_only and not replay_only
+    action_error = float(np.max(np.abs(src_actions[src_common] - new_actions[new_common]))) if common_keys else None
+    score_error = float(np.max(np.abs(src_scores[src_common] - new_scores[new_common]))) if common_keys else None
+    selected_same = bool(common_keys and np.array_equal(src_selected[src_common], new_selected[new_common]))
+    obs_error = float(np.max(np.abs(replay_obs[src_common] - new_obs[new_common]))) if common_keys else None
+    u_error = float(np.max(np.abs(source_u_common - new_u[new_common]))) if common_keys else None
+    outcomes_match = bool(np.array_equal(src_success, new_success) and np.array_equal(src_length, new_length))
+    pass_rows = bool(same_keys and selected_same and action_error is not None and action_error <= 1e-6
+                     and score_error is not None and score_error <= 1e-6
+                     and obs_error is not None and obs_error <= 1e-6
+                     and u_error is not None and u_error <= 1e-6 and outcomes_match)
     return {
         "gate": "G2", "n": int(count), "checkpoint_step": 150_000,
         "critic_sha256": EXPECTED_CRITIC, "source_json": str(source_json),
         "actual_json": str(Path(actual["episode_log_path"]).with_suffix(".json")),
         "episodes": 3, "decisions_source": int(len(old_rows)), "decisions_replay": int(len(new_ep)),
+        "common_decisions": int(len(common_keys)), "source_only_decisions": int(len(source_only)),
+        "replay_only_decisions": int(len(replay_only)),
         "decision_keys_match": bool(same_keys), "selected_indices_match": selected_same,
         "max_candidate_action_abs_error": action_error,
         "max_candidate_score_abs_error": score_error,
         "max_observation_abs_error": obs_error,
         "max_u_abs_error": u_error,
-        "success_and_length_match": bool(np.array_equal(src_success, new_success)
-                                         and np.array_equal(src_length, new_length)),
+        "success_and_length_match": outcomes_match,
         "passed": pass_rows,
     }
 
 
-def run_gate_lambda0(count: int) -> dict:
-    calib = _require_g1()
-    if count not in NS:
-        raise ValueError(count)
-    result = _do_eval(150_000, count, lam=0.0, tau=float(calib["tau"]), episodes=3,
-                      seed_start=1000, suffix=f"_gate_lambda0")
+def _record_g2_result(count: int, result: dict) -> dict:
     source_spec = next(row for row in _all_square_records()
                        if row["source"] == "gc_select" and row["phase"] == "final"
                        and row["step"] == 150_000 and row["n"] == count)
@@ -670,6 +674,23 @@ def run_gate_lambda0(count: int) -> dict:
                            and all(row.get("passed", False) for row in g2.values()))
     _write(OUT / "gates.json", gates, replace=True)
     return compared
+
+
+def run_gate_lambda0(count: int) -> dict:
+    calib = _require_g1()
+    if count not in NS:
+        raise ValueError(count)
+    result = _do_eval(150_000, count, lam=0.0, tau=float(calib["tau"]), episodes=3,
+                      seed_start=1000, suffix=f"_gate_lambda0")
+    return _record_g2_result(count, result)
+
+
+def run_record_g2(count: int) -> dict:
+    _require_g1()
+    path = OUT / f"evaluations/square/actor_150000_n{count}_gate_lambda0.json"
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    return _record_g2_result(count, json.loads(path.read_text()))
 
 
 def _require_g2() -> dict:
@@ -863,6 +884,8 @@ def main() -> int:
         result = run_gate_lambda0(4)
     elif stage == "gate-lambda0-n32":
         result = run_gate_lambda0(32)
+    elif stage == "gate-lambda0-compare-n4":
+        result = run_record_g2(4)
     elif stage == "summary":
         result = run_summary()
     elif stage.startswith("eval-n"):
@@ -872,7 +895,8 @@ def main() -> int:
     else:
         parser.error(f"unknown stage {stage}")
     print(json.dumps({"stage": stage, "passed": result.get("passed", True)}, sort_keys=True))
-    if stage in {"gate", "calibrate", "gate-u", "gate-lambda0-n4", "gate-lambda0-n32"} and not result.get("passed"):
+    if stage in {"gate", "calibrate", "gate-u", "gate-lambda0-n4", "gate-lambda0-n32",
+                 "gate-lambda0-compare-n4"} and not result.get("passed"):
         raise SystemExit(4)
     return 0
 

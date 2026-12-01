@@ -9,7 +9,7 @@ OUT=$ROOT/outputs/robomimic/v21e/support_penalty
 PY=$ROOT/.pixi/envs/bench/bin/python
 
 if [[ $# != 1 ]]; then
-  echo "usage: $0 {gate|calibrate|gate-u|gate-lambda0-n4|gate-lambda0-n32|eval-n{4,32}-{50000,100000,150000,200000,250000,300000}|summary}" >&2
+  echo "usage: $0 {gate|calibrate|gate-u|gate-lambda0-n4|gate-lambda0-n32|gate-lambda0-compare-n4|eval-n{4,32}-{50000,100000,150000,200000,250000,300000}|summary}" >&2
   exit 2
 fi
 STAGE=$1
@@ -43,6 +43,10 @@ case "$STAGE" in
     "$DRIVER" "$STAGE" "$OUT" -- "$PY" "$PROGRAM" "$STAGE"
     ;;
   gate-lambda0-n4|gate-lambda0-n32)
+    require_g1
+    "$DRIVER" "$STAGE" "$OUT" -- "$PY" "$PROGRAM" "$STAGE"
+    ;;
+  gate-lambda0-compare-n4)
     require_g1
     "$DRIVER" "$STAGE" "$OUT" -- "$PY" "$PROGRAM" "$STAGE"
     ;;

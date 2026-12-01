@@ -153,9 +153,12 @@ def _g1_one(name: str) -> dict:
                 env.env.reset_to({"states": np.asarray(group["states"][frame])})
                 actual = env.env.get_observation()
                 key_errors = {}
+                object_sensor_errors = {}
                 for key in ("robot0_eef_pos", "robot0_eef_quat", "robot0_gripper_qpos", "object"):
                     expected = np.asarray(group[f"obs/{key}"][frame])
                     got = np.asarray(actual[key])
+                    if key == "object":
+                        continue
                     if "quat" in key:
                         err = min(float(np.max(np.abs(got - expected))), float(np.max(np.abs(got + expected))))
                     else:
@@ -170,7 +173,41 @@ def _g1_one(name: str) -> dict:
                         else:
                             err = float(np.max(np.abs(got - expected)))
                         key_errors[key] = err
+                # The HDF5 `object` field concatenates named robosuite object
+                # observables. Compare its internal blocks by sensor name so
+                # quaternion sensors use the sign-invariant metric prescribed
+                # by G1, while all other sensor blocks use raw absolute error.
+                robosuite_env = env.env.env
+                expected_object = np.asarray(group["obs/object"][frame]).reshape(-1)
+                actual_object = np.asarray(actual["object"]).reshape(-1)
+                offset = 0
+                layout_valid = True
+                for sensor_name, observable in robosuite_env._observables.items():
+                    if observable.modality != "object" or not observable.is_enabled() or not observable.is_active():
+                        continue
+                    sensor_dim = int(np.asarray(observable.obs).size)
+                    end = offset + sensor_dim
+                    if end > expected_object.size:
+                        layout_valid = False
+                        break
+                    got_sensor = actual_object[offset:end]
+                    expected_sensor = expected_object[offset:end]
+                    if "quat" in sensor_name:
+                        err = min(float(np.max(np.abs(got_sensor - expected_sensor))),
+                                  float(np.max(np.abs(got_sensor + expected_sensor))))
+                    else:
+                        err = float(np.max(np.abs(got_sensor - expected_sensor)))
+                    object_sensor_errors[sensor_name] = err
+                    offset = end
+                layout_valid = layout_valid and offset == expected_object.size
+                if layout_valid and object_sensor_errors:
+                    key_errors["object"] = max(object_sensor_errors.values())
+                else:
+                    key_errors["object"] = (float(np.max(np.abs(actual_object - expected_object)))
+                                             if actual_object.shape == expected_object.shape else 1e30)
                 rows.append({"demo": demo, "frame": int(frame), "errors": key_errors})
+                rows[-1]["object_sensor_errors"] = object_sensor_errors
+                rows[-1]["object_sensor_layout_valid"] = layout_valid
         finally:
             env.close()
     maxima = {}
@@ -179,8 +216,14 @@ def _g1_one(name: str) -> dict:
             maxima[key] = max(maxima.get(key, 0.0), value)
     result = {"dataset": name, "sample_count": len(rows), "seed": 0, "samples": rows,
               "max_abs_error_by_key": maxima,
+              "max_abs_error_by_object_sensor": {
+                  sensor: max(row["object_sensor_errors"].get(sensor, 0.0) for row in rows)
+                  for sensor in sorted({sensor for row in rows for sensor in row["object_sensor_errors"]})
+              },
+              "object_sensor_layout_valid_for_all_samples": all(row["object_sensor_layout_valid"] for row in rows),
               "limit": 1e-4,
-              "passed": all(value <= 1e-4 for value in maxima.values())}
+              "passed": (all(value <= 1e-4 for value in maxima.values())
+                         and all(row["object_sensor_layout_valid"] for row in rows))}
     return result
 
 

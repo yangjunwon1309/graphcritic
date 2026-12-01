@@ -312,7 +312,8 @@ def _actor_probe(name: str) -> dict:
                                       dataset_type=spec["dataset_type"],
                                       cache_dir=str(_cache_dir(name)))
     cfg = get_config()
-    cfg.update({"critic_mode": "bc", "actor_type": "adaln_zero", "actor_pred_horizon": 16,
+    cfg.update({"critic_mode": "bc", "bc_weight_mode": "none",
+                "actor_type": "adaln_zero", "actor_pred_horizon": 16,
                 "actor_hidden_dims": (512, 512, 512, 512), "actor_layer_norm": True,
                 "actor_lr_schedule": "warmup_cosine_500_300000", "policy_chunk_size": 5,
                 "backup_horizon": 16, "use_chunk_critic": True, "batch_size": 256,

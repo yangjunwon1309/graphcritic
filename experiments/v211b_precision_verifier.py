@@ -2523,12 +2523,7 @@ def stage_report() -> int:
         resource = json.loads(resource_path.read_text(encoding="utf-8"))
         detail = "—"
         if stage == "counterfactual_rev6":
-            time_log = OUT / f"logs/{stage}.time.log"
-            if time_log.is_file():
-                error_line = next((line.strip() for line in time_log.read_text(
-                    encoding="utf-8", errors="replace").splitlines()
-                    if "TypeError: mj_setState()" in line), None)
-                detail = error_line or "mj_setState writable state buffer"
+            detail = "TypeError: mj_setState requires writable float64 ndarray; input was read-only memmap"
         else:
             cf_path = OUT / "counterfactual_rev5.json"
             if cf_path.is_file():
@@ -2622,7 +2617,7 @@ def stage_report() -> int:
         lines.extend(["| 그룹 | 상태 수 | 후보 평균 y | 확정 비율 | 전부 성공 비율 | 전부 실패 비율 | critic 실패율 | 무작위 실패율 | y=1 비용 증가 후보 수 | 노이즈 라벨 변경 비율 |",
                       "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"])
         for row in cf["groups"]:
-            lines.append("| " + " | ".join(str(row.get(key, "—")) for key in (
+            lines.append("| " + " | ".join("—" if row.get(key) is None else str(row.get(key)) for key in (
                 "group", "state_count", "candidate_mean_y", "confirmed_fraction",
                 "all_success_fraction", "all_failure_fraction",
                 "critic_selected_failure_rate_confirmed", "random_failure_rate_confirmed",
@@ -2647,7 +2642,11 @@ def stage_report() -> int:
                          f"`{_fmt(row.get('test_confirmed_state_auc_mean'))}` | "
                          f"`{_fmt(row.get('test_overconfidence_fraction'))}` |")
             for source, metrics in (row.get("selection_success") or {}).items():
-                lines.append(f"| {name} {source} 선택 성공률 | random `{metrics['random_success_rate']}`; critic `{metrics['critic_success_rate']}`; verifier argmax `{metrics['verifier_argmax_success_rate']}`; verifier-pass critic `{metrics['verifier_pass_critic_success_rate']}` | — | — | — | — | — |")
+                lines.append(f"| {name} {source} 선택 성공률 | random `{_fmt(metrics['random_success_rate'])}`; "
+                             f"critic `{_fmt(metrics['critic_success_rate'])}`; "
+                             f"verifier argmax `{_fmt(metrics['verifier_argmax_success_rate'])}`; "
+                             f"verifier-pass critic `{_fmt(metrics['verifier_pass_critic_success_rate'])}` | "
+                             "— | — | — | — | — |")
 
     lines.extend(["", "## 5. 수치", "", "1절의 과거 G1 결과, 개정 3 저장 시점 정렬, 개정 5.1 G1, 안정화 수치.",
                   "", "## 6. 단계별 자원", "",

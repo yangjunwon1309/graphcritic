@@ -84,7 +84,7 @@ case "$STAGE" in
     ;;
   b0)
     "$PY" -c 'import json,sys; raise SystemExit(0 if json.load(open(sys.argv[1])).get("passed_any_dataset") else 4)' "$OUT/g1.json"
-    run_task_stage b0-task-probe b0
+    run_task_stage b0-dimension-results b0
     ;;
   eda-transport-mh|eda-transport-ph|eda-tool-hang-ph)
     case "$STAGE" in

@@ -360,7 +360,7 @@ def _b0() -> dict:
         name: {"expected": list(expected[name]),
                "observed": [probes[name]["observation_dim"], probes[name]["action_dim"]],
                "passed": (probes[name]["observation_dim"], probes[name]["action_dim"]) == expected[name]}
-        for name in eligible
+        for name in probe_names
     }
     dims_pass = all(row["passed"] for row in dimension_results.values())
     lr_points = {str(step): float(actor_warmup_cosine_lr(step, peak_lr=3e-4))

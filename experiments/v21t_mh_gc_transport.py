@@ -650,12 +650,16 @@ def _stage_g3() -> dict:
 
 
 def _load_dqc_fields(path: Path):
-    dqc = ROOT / "third_party/dqc"
-    if str(dqc) not in sys.path:
-        sys.path.insert(0, str(dqc))
+    _dqc_first()
     from utils.robomimic import load_robomimic_fields
     return load_robomimic_fields("transport", str(path), protocol="absorbing_goal",
                                  dataset_type="mh", cache_dir=str(OUT / "data/cache"))
+
+
+def _dqc_first():
+    dqc = str(ROOT / "third_party/dqc")
+    sys.path[:] = [path for path in sys.path if path != dqc]
+    sys.path.insert(0, dqc)
 
 
 def _actor_config(weight_mode: str):
@@ -675,6 +679,7 @@ def _actor_config(weight_mode: str):
 
 
 def _stage_b0() -> dict:
+    _dqc_first()
     import jax
     import jax.numpy as jnp
     from utils.datasets import CSingleDataset, Dataset
@@ -841,6 +846,7 @@ def main() -> int:
     parser.add_argument("stage", choices=("g0", "graph", "g2", "targets", "g3", "b0",
                                           "checkpoint-audit", "summary"))
     args = parser.parse_args()
+    _dqc_first()
     OUT.mkdir(parents=True, exist_ok=True)
     GRAPH_DIR.mkdir(parents=True, exist_ok=True)
     stages = {"g0": _g0_and_g1, "graph": _stage_graph, "g2": _stage_g2,

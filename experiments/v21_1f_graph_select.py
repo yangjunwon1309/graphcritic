@@ -445,6 +445,7 @@ class _GraphPolicy:
         self.context = support_context
         self.records = []
         self.previous_proposal: np.ndarray | None = None
+        self.previous_episode_index: int | None = None
 
     def sample_actions(self, observations, goals=None, seed=None, best_of_n_override=None):
         import jax
@@ -458,6 +459,9 @@ class _GraphPolicy:
         prefixes = np.asarray(jax.device_get(prefixes), dtype=np.float32).reshape(count, 35)
         scores = np.asarray(jax.device_get(scores), dtype=np.float32).reshape(count)
         proposals = np.asarray(jax.device_get(proposals), dtype=np.float32).reshape(count, 112)
+        if self.previous_episode_index != self.tracker.episode_index:
+            self.previous_proposal = None
+            self.previous_episode_index = int(self.tracker.episode_index)
         observation = _flatten_obs(observations)
         support, nearest = _candidate_support(
             observation, proposals, metadata=self.context["metadata"],

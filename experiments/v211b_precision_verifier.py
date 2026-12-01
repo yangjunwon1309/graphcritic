@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -384,7 +385,68 @@ def _panda_gripper(env):
     return robot.gripper[robot.arms[0]]
 
 
-def _demo_snapshot(env, demo: str, frame: int) -> dict:
+def _observation_pipeline(env) -> dict:
+    native = env.env.env
+    observables = {}
+    for name, observable in native._observables.items():
+        value = observable._current_observed_value
+        observables[name] = {
+            "time_since_last_sample": float(observable._time_since_last_sample),
+            "sampled": bool(observable._sampled),
+            "current_delay": float(observable._current_delay),
+            "current_observed_value": copy.deepcopy(value),
+        }
+    return {
+        "observable_names": list(native._observables.keys()),
+        "observables": observables,
+        "obs_cache": copy.deepcopy(native._obs_cache),
+    }
+
+
+def _restore_observation_pipeline(env, snapshot: dict) -> None:
+    native = env.env.env
+    expected_names = snapshot["observable_names"]
+    if list(native._observables.keys()) != expected_names:
+        raise ValueError("snapshot Observable names do not match the active robosuite environment")
+    for name, state in snapshot["observables"].items():
+        observable = native._observables[name]
+        observable._time_since_last_sample = float(state["time_since_last_sample"])
+        observable._sampled = bool(state["sampled"])
+        observable._current_delay = float(state["current_delay"])
+        observable._current_observed_value = copy.deepcopy(state["current_observed_value"])
+    native._obs_cache = copy.deepcopy(snapshot["obs_cache"])
+
+
+def _force_wrapper_observation(env) -> np.ndarray:
+    observation = env.env.get_observation()
+    return np.concatenate(
+        [np.asarray(observation[key], dtype=np.float32) for key in OBS_KEYS], axis=-1
+    )
+
+
+def _finish_snapshot_preparation(env) -> dict:
+    first_forced_observation = _force_wrapper_observation(env)
+    forced_observation = _force_wrapper_observation(env)
+    repeat_error = float(np.max(np.abs(first_forced_observation - forced_observation)))
+    native = env.env.env
+    for observable in native._observables.values():
+        observable._time_since_last_sample = 0.0
+        observable._sampled = False
+    gripper_action = np.asarray(_panda_gripper(env).current_action).copy()
+    wrapper_state = np.asarray(
+        [int(env.t), float(env.episode_return), int(env.episode_length)], dtype=np.float64
+    )
+    return {
+        "mujoco_state": _get_mujoco_integration_state(env),
+        "gripper_current_action": gripper_action,
+        "wrapper_state": wrapper_state,
+        "observation_pipeline": _observation_pipeline(env),
+        "forced_observation": forced_observation,
+        "forced_observation_repeat_max_abs_error": repeat_error,
+    }
+
+
+def _prepare_demo_snapshot(env, demo: str, frame: int) -> dict:
     with h5py.File(SOURCE, "r") as source:
         group = source[f"data/{demo}"]
         sim_state = np.asarray(group["states"][int(frame)])
@@ -397,25 +459,32 @@ def _demo_snapshot(env, demo: str, frame: int) -> dict:
     env.t = int(frame)
     env.episode_return = 0
     env.episode_length = 0
-    return {
-        "mujoco_state": _get_mujoco_integration_state(env),
-        "gripper_current_action": gripper_action,
-        "wrapper_state": np.asarray([int(frame), 0.0, 0.0], dtype=np.float64),
-    }
+    mujoco.mj_forward(model, data)
+    return _finish_snapshot_preparation(env)
 
 
-def _restore_snapshot(env, mujoco_state: np.ndarray,
-                      gripper_current_action: np.ndarray,
-                      wrapper_state: np.ndarray) -> np.ndarray:
+def _prepare_rollout_snapshot(env, row: dict) -> dict:
+    _set_mujoco_integration_state(env, row["mujoco_state"])
+    _panda_gripper(env).current_action = np.asarray(row["gripper_current_action"]).copy()
+    wrapper = np.asarray(row["wrapper_state"], dtype=np.float64)
+    env.t = int(wrapper[0])
+    env.episode_return = float(wrapper[1])
+    env.episode_length = int(wrapper[2])
+    mujoco, model, data, _ = _mujoco_parts(env)
+    mujoco.mj_forward(model, data)
+    return _finish_snapshot_preparation(env)
+
+
+def _restore_snapshot(env, snapshot: dict) -> None:
     mujoco, model, data, state_spec = _mujoco_parts(env)
-    mujoco.mj_setState(model, data, np.asarray(mujoco_state, dtype=np.float64), state_spec)
-    _panda_gripper(env).current_action = np.asarray(gripper_current_action).copy()
-    wrapper = np.asarray(wrapper_state, dtype=np.float64)
+    mujoco.mj_setState(model, data, np.asarray(snapshot["mujoco_state"], dtype=np.float64), state_spec)
+    _panda_gripper(env).current_action = np.asarray(snapshot["gripper_current_action"]).copy()
+    wrapper = np.asarray(snapshot["wrapper_state"], dtype=np.float64)
     env.t = int(wrapper[0])
     env.episode_return = float(wrapper[1])
     env.episode_length = int(wrapper[2])
     mujoco.mj_forward(model, data)
-    return np.asarray(env.get_observation(), dtype=np.float32)
+    _restore_observation_pipeline(env, snapshot["observation_pipeline"])
 
 
 def _restore_sim_state_only(env, sim_state: np.ndarray, frame: int,
@@ -427,7 +496,124 @@ def _restore_sim_state_only(env, sim_state: np.ndarray, frame: int,
     _panda_gripper(env).current_action = np.asarray(gripper_current_action).copy()
     mujoco, model, data, _ = _mujoco_parts(env)
     mujoco.mj_forward(model, data)
-    return np.asarray(env.get_observation(), dtype=np.float32)
+    return _force_wrapper_observation(env)
+
+
+def _write_pipeline_snapshots(snapshots: list[dict], directory: Path) -> dict:
+    if not snapshots:
+        raise ValueError("cannot write an empty observation-pipeline snapshot set")
+    directory.mkdir(parents=True, exist_ok=True)
+    first = snapshots[0]["observation_pipeline"]
+    observable_names = list(first["observable_names"])
+    if any(row["observation_pipeline"]["observable_names"] != observable_names for row in snapshots):
+        raise ValueError("Observable names differ across selected snapshots")
+    cache_names = sorted(set().union(*(row["observation_pipeline"]["obs_cache"].keys()
+                                       for row in snapshots)))
+    observable_times = np.empty((len(snapshots), len(observable_names)), dtype=np.float64)
+    observable_sampled = np.empty((len(snapshots), len(observable_names)), dtype=np.bool_)
+    observable_delays = np.empty((len(snapshots), len(observable_names)), dtype=np.float64)
+    observable_values = []
+    for obs_index, name in enumerate(observable_names):
+        values = [np.asarray(row["observation_pipeline"]["observables"][name]
+                             ["current_observed_value"]) for row in snapshots]
+        shape, dtype = values[0].shape, values[0].dtype
+        if any(value.shape != shape or value.dtype != dtype for value in values):
+            raise ValueError(f"Observable value shape or dtype changed for {name}")
+        value_path = directory / f"observable_value_{obs_index:03d}.npy"
+        value_mm = np.lib.format.open_memmap(
+            value_path, mode="w+", dtype=dtype, shape=(len(snapshots), *shape)
+        )
+        for state_index, row in enumerate(snapshots):
+            observable = row["observation_pipeline"]["observables"][name]
+            observable_times[state_index, obs_index] = observable["time_since_last_sample"]
+            observable_sampled[state_index, obs_index] = observable["sampled"]
+            observable_delays[state_index, obs_index] = observable["current_delay"]
+            value_mm[state_index] = values[state_index]
+        value_mm.flush()
+        observable_values.append({"path": value_path.name, "shape": list(shape), "dtype": dtype.str})
+    times_path = directory / "observable_times.npy"
+    sampled_path = directory / "observable_sampled.npy"
+    delays_path = directory / "observable_delays.npy"
+    np.save(times_path, observable_times, allow_pickle=False)
+    np.save(sampled_path, observable_sampled, allow_pickle=False)
+    np.save(delays_path, observable_delays, allow_pickle=False)
+    cache_presence = np.zeros((len(snapshots), len(cache_names)), dtype=np.bool_)
+    cache_values = []
+    for cache_index, name in enumerate(cache_names):
+        present = [name in row["observation_pipeline"]["obs_cache"] for row in snapshots]
+        exemplar = next(np.asarray(row["observation_pipeline"]["obs_cache"][name])
+                        for row, exists in zip(snapshots, present, strict=True) if exists)
+        shape, dtype = exemplar.shape, exemplar.dtype
+        values = []
+        for row, exists in zip(snapshots, present, strict=True):
+            if exists:
+                value = np.asarray(row["observation_pipeline"]["obs_cache"][name])
+                if value.shape != shape or value.dtype != dtype:
+                    raise ValueError(f"observation cache shape or dtype changed for {name}")
+                values.append(value)
+            else:
+                values.append(np.zeros(shape, dtype=dtype))
+        value_path = directory / f"cache_value_{cache_index:03d}.npy"
+        value_mm = np.lib.format.open_memmap(
+            value_path, mode="w+", dtype=dtype, shape=(len(snapshots), *shape)
+        )
+        for state_index, value in enumerate(values):
+            cache_presence[state_index, cache_index] = present[state_index]
+            value_mm[state_index] = value
+        value_mm.flush()
+        cache_values.append({"path": value_path.name, "shape": list(shape), "dtype": dtype.str})
+    presence_path = directory / "cache_presence.npy"
+    np.save(presence_path, cache_presence, allow_pickle=False)
+    schema = {
+        "observable_names": observable_names,
+        "observable_times_path": times_path.name,
+        "observable_sampled_path": sampled_path.name,
+        "observable_delays_path": delays_path.name,
+        "observable_values": observable_values,
+        "cache_names": cache_names,
+        "cache_presence_path": presence_path.name,
+        "cache_values": cache_values,
+    }
+    schema_path = directory / "schema.json"
+    _write(schema_path, schema)
+    return {"directory": str(directory.relative_to(ROOT)), "schema": str(schema_path.relative_to(ROOT))}
+
+
+def _open_pipeline_arrays(schema_path: Path) -> tuple[dict, dict]:
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    directory = schema_path.parent
+    arrays = {
+        "observable_times": np.load(directory / schema["observable_times_path"], mmap_mode="r",
+                                     allow_pickle=False),
+        "observable_sampled": np.load(directory / schema["observable_sampled_path"], mmap_mode="r",
+                                       allow_pickle=False),
+        "observable_delays": np.load(directory / schema["observable_delays_path"], mmap_mode="r",
+                                      allow_pickle=False),
+        "observable_values": [np.load(directory / row["path"], mmap_mode="r", allow_pickle=False)
+                               for row in schema["observable_values"]],
+        "cache_presence": np.load(directory / schema["cache_presence_path"], mmap_mode="r",
+                                   allow_pickle=False),
+        "cache_values": [np.load(directory / row["path"], mmap_mode="r", allow_pickle=False)
+                         for row in schema["cache_values"]],
+    }
+    return schema, arrays
+
+
+def _pipeline_snapshot_at(index: int, schema: dict, arrays: dict) -> dict:
+    observables = {}
+    for obs_index, name in enumerate(schema["observable_names"]):
+        observables[name] = {
+            "time_since_last_sample": float(arrays["observable_times"][index, obs_index]),
+            "sampled": bool(arrays["observable_sampled"][index, obs_index]),
+            "current_delay": float(arrays["observable_delays"][index, obs_index]),
+            "current_observed_value": np.array(arrays["observable_values"][obs_index][index], copy=True),
+        }
+    obs_cache = {}
+    for cache_index, name in enumerate(schema["cache_names"]):
+        if arrays["cache_presence"][index, cache_index]:
+            obs_cache[name] = np.array(arrays["cache_values"][cache_index][index], copy=True)
+    return {"observable_names": schema["observable_names"],
+            "observables": observables, "obs_cache": obs_cache}
 
 
 def _episode_npz(seed: int) -> Path:
@@ -608,23 +794,29 @@ G1_BLOCKS = {
     "object_position": ("raw", slice(16, 19)),
     "object_quaternion": ("quat", slice(19, 23)),
 }
-G1_REPLAY_LIMIT = 1e-6
+G1_REPLAY_LIMIT = 1e-9
 G1_DEMO_LIMIT = 1e-4
 
 
 def _g1_selected_states() -> tuple[list[dict], list[dict]]:
     rollout_rows = _rollout_decisions()
-    eligible = []
-    for row in rollout_rows:
-        with np.load(_episode_npz(row["seed"]), allow_pickle=False) as episode:
-            if row["action_start"] + 5 <= len(episode["actions"]):
-                eligible.append(row)
+    decision_counts = {}
+    action_counts = {}
+    for seed in ROLLOUT_SEEDS:
+        with np.load(_episode_npz(seed), allow_pickle=False) as episode:
+            decision_counts[seed] = len(episode["decision_action_starts"])
+            action_counts[seed] = len(episode["actions"])
+    eligible = [
+        row for row in rollout_rows
+        if (int(row["decision_index"]) + 1 < decision_counts[row["seed"]]
+            and row["action_start"] + 5 <= action_counts[row["seed"]])
+    ]
     if len(eligible) < 20:
         raise RuntimeError(f"G1a requires 20 rollout decisions with five recorded actions; found {len(eligible)}")
     selected_roll = [eligible[i] for i in np.random.default_rng(0).permutation(len(eligible))[:20]]
 
     graph = _load_graph_and_data()
-    all_demo = _demo_nodes(graph, max_frame=None, min_frame=5)
+    all_demo = _demo_nodes(graph, max_frame=375, min_frame=5)
     with h5py.File(SOURCE, "r") as source:
         all_demo = [
             row for row in all_demo
@@ -690,84 +882,122 @@ def _g1_components_pass(maxima: dict, limit: float) -> bool:
     return True
 
 
+def _mujoco_qpos_qvel(env, state: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    mujoco, model, data, state_spec = _mujoco_parts(env)
+    if state is None:
+        return data.qpos.copy(), data.qvel.copy()
+    scratch = mujoco.MjData(model)
+    mujoco.mj_setState(model, scratch, np.asarray(state, dtype=np.float64), state_spec)
+    return scratch.qpos.copy(), scratch.qvel.copy()
+
+
+def _qpos_qvel_errors(actual: tuple[np.ndarray, np.ndarray],
+                      expected: tuple[np.ndarray, np.ndarray]) -> dict:
+    return {
+        "qpos": float(np.max(np.abs(actual[0] - expected[0]))),
+        "qvel": float(np.max(np.abs(actual[1] - expected[1]))),
+    }
+
+
 def stage_g1a() -> int:
     _require_gates("G0")
     selected_roll, _ = _g1_selected_states()
-    snapshot_maxima = _new_g1_component_maxima()
-    legacy_errors = {name: [] for name in G1_BLOCKS}
-    legacy_max_states = {name: None for name in G1_BLOCKS}
+    physical_maxima = {name: {"max_abs_error": 0.0, "state_id": None}
+                       for name in ("qpos", "qvel")}
+    latency_errors = {name: [] for name in G1_BLOCKS}
     state_rows = []
+    legacy_rows = []
     env = _make_env()
     try:
         for row in selected_roll:
             with np.load(_episode_npz(row["seed"]), allow_pickle=False) as episode:
                 actions = np.asarray(episode["actions"], dtype=np.float32)
-                expected_obs = np.asarray(episode["observations"], dtype=np.float32)
-                expected_next = np.asarray(episode["next_observations"], dtype=np.float32)
+                decision_index = int(row["decision_index"])
+                next_index = decision_index + 1
                 frame, start = int(row["frame"]), int(row["action_start"])
+                next_start = int(episode["decision_action_starts"][next_index])
                 state_id = f"seed={row['seed']}:decision={row['decision_index']}"
-                restored = _restore_snapshot(
-                    env, row["mujoco_state"], row["gripper_current_action"], row["wrapper_state"]
-                )
-                state_maxima = _new_g1_component_maxima()
-                _g1_observe(snapshot_maxima, expected_obs[start], restored, state_id, frame, "restore")
-                _g1_observe(state_maxima, expected_obs[start], restored, state_id, frame, "restore")
+                if next_start - start != 5 or start + 5 > len(actions):
+                    raise RuntimeError(f"R1 decision pair is not five frames apart: {state_id}")
+                snapshot = _prepare_rollout_snapshot(env, row)
+                latency = _g1_block_errors(row["observation"], snapshot["forced_observation"])
+                for name, value in latency.items():
+                    latency_errors[name].append(value)
                 replay_complete = True
                 for offset in range(5):
-                    actual, _, terminated, truncated, _ = env.step(actions[start + offset])
-                    comparison_frame = frame + offset + 1
-                    _g1_observe(snapshot_maxima, expected_next[start + offset], actual, state_id,
-                                comparison_frame, f"replay_{offset + 1}")
-                    _g1_observe(state_maxima, expected_next[start + offset], actual, state_id,
-                                comparison_frame, f"replay_{offset + 1}")
+                    _, _, terminated, truncated, _ = env.step(actions[start + offset])
                     if (terminated or truncated) and offset < 4:
                         replay_complete = False
                         break
-
-                # Report-only comparison with the legacy (time, qpos, qvel) restore.
-                legacy_restored = _restore_sim_state_only(
-                    env, row["sim_state"], frame, row["gripper_current_action"]
+                expected_state = np.asarray(
+                    episode["decision_mujoco_integration_states"][next_index], dtype=np.float64
                 )
-                per_state = {name: [] for name in G1_BLOCKS}
-                for name, value in _g1_block_errors(expected_obs[start], legacy_restored).items():
-                    per_state[name].append(value)
-                for offset in range(5):
-                    actual, _, terminated, truncated, _ = env.step(actions[start + offset])
-                    for name, value in _g1_block_errors(expected_next[start + offset], actual).items():
-                        per_state[name].append(value)
-                    if (terminated or truncated) and offset < 4:
-                        break
-                for name, values in per_state.items():
-                    state_error = float(max(values, default=0.0))
-                    legacy_errors[name].append(state_error)
-                    existing = legacy_max_states[name]
-                    if existing is None or state_error > existing["max_error"]:
-                        legacy_max_states[name] = {"max_error": state_error, "state_id": state_id}
+                actual_state = _mujoco_qpos_qvel(env)
+                expected_qpos_qvel = _mujoco_qpos_qvel(env, expected_state)
+                state_errors = _qpos_qvel_errors(actual_state, expected_qpos_qvel)
+                for name, value in state_errors.items():
+                    if value > physical_maxima[name]["max_abs_error"]:
+                        physical_maxima[name] = {"max_abs_error": value, "state_id": state_id}
+                expected_gripper = _unpack_gripper_current_action(
+                    episode["decision_gripper_current_actions"][next_index],
+                    episode["decision_gripper_current_action_sizes"][next_index],
+                )
+                actual_gripper = np.asarray(_panda_gripper(env).current_action)
                 state_rows.append({
                     "state_id": state_id, "frame": frame,
-                    "replay_complete": replay_complete, "components": state_maxima,
+                    "next_decision_index": next_index,
+                    "next_frame": int(episode["decision_wrapper_frames"][next_index]),
+                    "replay_complete": replay_complete,
+                    "qpos_max_abs_error": state_errors["qpos"],
+                    "qvel_max_abs_error": state_errors["qvel"],
+                    "current_action_exact": bool(np.array_equal(actual_gripper, expected_gripper)),
+                    "current_action_expected": expected_gripper.tolist(),
+                    "current_action_actual": actual_gripper.tolist(),
+                    "forced_observation_repeat_max_abs_error": snapshot[
+                        "forced_observation_repeat_max_abs_error"
+                    ],
+                    "forced_observation": snapshot["forced_observation"].tolist(),
                 })
+        for target_seed, target_decision in ((3009, 24), (3035, 54)):
+            with np.load(_episode_npz(target_seed), allow_pickle=False) as episode:
+                sim_state = np.asarray(episode["decision_states"][target_decision])
+                frame = int(episode["decision_wrapper_frames"][target_decision])
+                packed = episode["decision_gripper_current_actions"][target_decision]
+                size = int(episode["decision_gripper_current_action_sizes"][target_decision])
+                gripper = _unpack_gripper_current_action(packed, size)
+            restored = _restore_sim_state_only(env, sim_state, frame, gripper)
+            relative = np.asarray(restored[9:16], dtype=np.float64)
+            legacy_rows.append({
+                "state_id": f"seed={target_seed}:decision={target_decision}",
+                "relative_observation_block": relative.tolist(),
+                "all_zero": bool(np.all(relative == 0.0)),
+            })
     finally:
         env.close()
-    legacy_summary = {
+    latency_summary = {
         name: {
+            "metric": "d_q" if G1_BLOCKS[name][0] == "quat" else "raw_max_abs",
             "p50": float(np.percentile(values, 50)) if values else None,
             "p90": float(np.percentile(values, 90)) if values else None,
             "max": float(np.max(values)) if values else None,
-            "max_state_id": legacy_max_states[name]["state_id"] if legacy_max_states[name] else None,
         }
-        for name, values in legacy_errors.items()
+        for name, values in latency_errors.items()
     }
     result = {
-        "schema_version": "robomimic_v211b_g1a_v3",
+        "schema_version": "robomimic_v211b_g1a_v4",
         "rollout_decisions_tested": len(state_rows),
-        "snapshot_block_limit": G1_REPLAY_LIMIT,
-        "snapshot_component_maxima": snapshot_maxima,
-        "sim_state_only_replay_report_only": legacy_summary,
+        "qpos_qvel_limit": G1_REPLAY_LIMIT,
+        "physical_maxima": physical_maxima,
+        "observation_latency_report_only": latency_summary,
+        "revision2_worst_state_report_only": legacy_rows,
         "states": state_rows,
         "passed": bool(len(state_rows) == 20
-                       and _g1_components_pass(snapshot_maxima, G1_REPLAY_LIMIT)
-                       and all(row["replay_complete"] for row in state_rows)),
+                       and all(row["replay_complete"] and row["current_action_exact"]
+                               and row["forced_observation_repeat_max_abs_error"] == 0.0
+                               and row["qpos_max_abs_error"] <= G1_REPLAY_LIMIT
+                               and row["qvel_max_abs_error"] <= G1_REPLAY_LIMIT
+                               for row in state_rows)
+                       and len(legacy_rows) == 2),
     }
     _write(OUT / "gates/g1a.json", result)
     print(json.dumps(result, indent=2), flush=True)
@@ -778,7 +1008,6 @@ def stage_g1b() -> int:
     _require_gates("G0", "G1a")
     _, selected_demo = _g1_selected_states()
     restore_maxima = _new_g1_component_maxima()
-    replay_maxima = _new_g1_component_maxima()
     state_rows = []
     env = _make_env()
     try:
@@ -786,60 +1015,37 @@ def stage_g1b() -> int:
             for row in selected_demo:
                 group = source[f"data/{row['demo']}"]
                 frame = int(row["frame"])
-                actions = np.asarray(group["actions"])
                 state_id = f"{row['demo']}:frame={frame}"
-                snapshot = _demo_snapshot(env, row["demo"], frame)
-                restored = _restore_snapshot(
-                    env, snapshot["mujoco_state"], snapshot["gripper_current_action"],
-                    snapshot["wrapper_state"],
-                )
+                snapshot = _prepare_demo_snapshot(env, row["demo"], frame)
                 expected = np.concatenate(
                     [np.asarray(group[f"obs/{key}"][frame], dtype=np.float32) for key in OBS_KEYS],
                     axis=-1,
                 )
                 restore_state_maxima = _new_g1_component_maxima()
-                replay_state_maxima = _new_g1_component_maxima()
-                _g1_observe(restore_maxima, expected, restored, state_id, frame, "restore")
-                _g1_observe(restore_state_maxima, expected, restored, state_id, frame, "restore")
-                replay_complete = frame + 5 < len(actions)
-                for offset in range(5):
-                    action_frame = frame + offset
-                    if action_frame >= len(actions):
-                        replay_complete = False
-                        break
-                    actual, _, terminated, truncated, _ = env.step(actions[action_frame])
-                    next_frame = action_frame + 1
-                    if next_frame < len(group["actions"]):
-                        next_expected = np.concatenate(
-                            [np.asarray(group[f"obs/{key}"][next_frame], dtype=np.float32)
-                             for key in OBS_KEYS], axis=-1,
-                        )
-                        _g1_observe(replay_maxima, next_expected, actual, state_id,
-                                    next_frame, f"replay_{offset + 1}")
-                        _g1_observe(replay_state_maxima, next_expected, actual, state_id,
-                                    next_frame, f"replay_{offset + 1}")
-                    else:
-                        replay_complete = False
-                    if (terminated or truncated) and offset < 4:
-                        replay_complete = False
-                        break
+                forced = np.asarray(snapshot["forced_observation"], dtype=np.float32)
+                _g1_observe(restore_maxima, expected, forced, state_id, frame, "prepared_snapshot")
+                _g1_observe(restore_state_maxima, expected, forced, state_id, frame, "prepared_snapshot")
                 state_rows.append({
                     "state_id": state_id, "frame": frame,
-                    "replay_complete": replay_complete,
                     "restore_components": restore_state_maxima,
-                    "replay_components_report_only": replay_state_maxima,
+                    "forced_observation_repeat_max_abs_error": snapshot[
+                        "forced_observation_repeat_max_abs_error"
+                    ],
+                    "forced_observation": forced.tolist(),
                 })
     finally:
         env.close()
     result = {
-        "schema_version": "robomimic_v211b_g1b_v3",
+        "schema_version": "robomimic_v211b_g1b_v4",
         "demo_nodes_tested": len(state_rows),
-        "snapshot_block_limit": G1_DEMO_LIMIT,
+        "snapshot_position_gripper_limit": G1_DEMO_LIMIT,
+        "snapshot_quaternion_dq_limit": G1_DEMO_LIMIT,
         "restore_component_maxima": restore_maxima,
-        "replay_component_maxima_report_only": replay_maxima,
         "states": state_rows,
         "passed": bool(len(state_rows) == 20
-                       and _g1_components_pass(restore_maxima, G1_DEMO_LIMIT)),
+                       and _g1_components_pass(restore_maxima, G1_DEMO_LIMIT)
+                       and all(row["forced_observation_repeat_max_abs_error"] == 0.0
+                               for row in state_rows)),
     }
     _write(OUT / "gates/g1b.json", result)
     print(json.dumps(result, indent=2), flush=True)
@@ -900,42 +1106,43 @@ def stage_g1c() -> int:
 
 def _run_g1d_candidate(env, actor, graph: dict, snapshot: dict,
                        candidate: np.ndarray, continuation_keys: list) -> dict:
-    obs = _restore_snapshot(env, snapshot["mujoco_state"],
-                            snapshot["gripper_current_action"], snapshot["wrapper_state"])
-    observations, mujoco_states = [], []
+    _restore_snapshot(env, snapshot)
+    observations, qpos_rows, qvel_rows = [], [], []
     success = False
     done = False
-    actions = list(np.asarray(candidate, dtype=np.float32).reshape(5, 7))
-    for action in actions:
-        if done:
-            break
-        obs, reward, terminated, truncated, info = env.step(np.clip(action, -1.0, 1.0))
+    final_obs = None
+    all_actions = list(np.asarray(candidate, dtype=np.float32).reshape(5, 7))
+    continuation_index = 0
+    while len(observations) < 25 and not done:
+        if len(observations) < 5:
+            action = all_actions[len(observations)]
+        else:
+            if len(observations) % 5 == 0:
+                if continuation_index >= len(continuation_keys):
+                    raise RuntimeError("G1d continuation key sequence ended before frame 25")
+                continuation_actions = _sample_one_chunk(actor, final_obs, continuation_keys[continuation_index])
+                continuation_index += 1
+            action = continuation_actions[(len(observations) - 5) % 5]
+        final_obs, reward, terminated, truncated, info = env.step(np.clip(action, -1.0, 1.0))
         success = success or bool(float(reward) > 0.0 or _success_info(info))
-        observations.append(np.asarray(obs, dtype=np.float32).copy())
-        mujoco_states.append(_get_mujoco_integration_state(env))
+        observations.append(np.asarray(final_obs, dtype=np.float32).copy())
+        qpos, qvel = _mujoco_qpos_qvel(env)
+        qpos_rows.append(qpos)
+        qvel_rows.append(qvel)
         done = bool(terminated or truncated)
-    if not done and not success:
-        for key in continuation_keys:
-            chunk = _sample_one_chunk(actor, obs, key)
-            for action in chunk:
-                if len(observations) >= 25 or done:
-                    break
-                obs, reward, terminated, truncated, info = env.step(np.clip(action, -1.0, 1.0))
-                success = success or bool(float(reward) > 0.0 or _success_info(info))
-                observations.append(np.asarray(obs, dtype=np.float32).copy())
-                mujoco_states.append(_get_mujoco_integration_state(env))
-                done = bool(terminated or truncated)
-            if len(observations) >= 25 or done or success:
-                break
-    mapped = _map_observations(np.asarray(obs, dtype=np.float32)[None, :], graph, batch_size=1)
-    label = bool(success or float(mapped["min_rho"][0]) <= 1.0)
+    final_obs = _force_wrapper_observation(env)
+    mapped = _map_observations(final_obs[None, :], graph, batch_size=1)
+    min_rho = float(mapped["min_rho"][0])
+    label = bool(success or min_rho <= 1.0)
     return {
         "observations": observations,
-        "mujoco_states": mujoco_states,
+        "qpos_rows": qpos_rows,
+        "qvel_rows": qvel_rows,
         "label": label,
         "success": bool(success),
-        "min_rho": float(mapped["min_rho"][0]),
+        "min_rho": min_rho,
         "executed_frames": len(observations),
+        "horizon_complete": bool(success or len(observations) == 25),
     }
 
 
@@ -948,22 +1155,22 @@ def stage_g1d() -> int:
     rows = []
     try:
         for row in selected_roll[:10]:
+            snapshot = _prepare_rollout_snapshot(env, row)
             rows.append({
                 "source": "rollout", "state_id": f"seed={row['seed']}:decision={row['decision_index']}",
-                "observation": row["observation"], "snapshot": {
-                    "mujoco_state": row["mujoco_state"],
-                    "gripper_current_action": row["gripper_current_action"],
-                    "wrapper_state": row["wrapper_state"],
-                },
+                "observation": row["observation"], "snapshot": snapshot,
             })
-        with h5py.File(SOURCE, "r") as source:
-            for row in selected_demo[:10]:
-                rows.append({
-                    "source": "demo", "state_id": f"{row['demo']}:frame={row['frame']}",
-                    "observation": np.asarray(graph["data"].observations[row["row"]], dtype=np.float32),
-                    "snapshot": _demo_snapshot(env, row["demo"], row["frame"]),
-                })
+        for row in selected_demo[:10]:
+            rows.append({
+                "source": "demo", "state_id": f"{row['demo']}:frame={row['frame']}",
+                "observation": np.asarray(graph["data"].observations[row["row"]], dtype=np.float32),
+                "snapshot": _prepare_demo_snapshot(env, row["demo"], row["frame"]),
+            })
         state_results = []
+        maxima = {
+            name: {"max_abs_error": 0.0, "state_id": None, "frame": None}
+            for name in ("env_step_observation", "qpos", "qvel")
+        }
         for index, row in enumerate(rows):
             root_key = jax.random.fold_in(jax.random.PRNGKey(0), index)
             candidates = _actor_candidates(actor, row["observation"], root_key, count=8)
@@ -978,24 +1185,36 @@ def stage_g1d() -> int:
             candidate_a_again = _run_g1d_candidate(
                 env, actor, graph, row["snapshot"], candidates[0], continuation_keys
             )
-            maxima = _new_g1_component_maxima()
             same_length = len(candidate_a["observations"]) == len(candidate_a_again["observations"])
             compared = min(len(candidate_a["observations"]), len(candidate_a_again["observations"]))
+            qpos_error, qvel_error = 0.0, 0.0
+            obs_error, max_error_frame = 0.0, None
             for frame_index in range(compared):
-                _g1_observe(maxima, candidate_a["observations"][frame_index],
-                            candidate_a_again["observations"][frame_index], row["state_id"],
-                            frame_index + 1, "A_vs_A")
-            sim_state_error = 0.0
-            sim_state_frame = None
-            for frame_index, (left, right) in enumerate(zip(
-                    candidate_a["mujoco_states"], candidate_a_again["mujoco_states"], strict=False)):
-                delta = float(np.max(np.abs(left - right)))
-                if delta > sim_state_error:
-                    sim_state_error, sim_state_frame = delta, frame_index + 1
+                obs_delta = float(np.max(np.abs(
+                    candidate_a["observations"][frame_index]
+                    - candidate_a_again["observations"][frame_index]
+                )))
+                if obs_delta > obs_error:
+                    obs_error, max_error_frame = obs_delta, frame_index + 1
+                qpos_error = max(qpos_error, float(np.max(np.abs(
+                    candidate_a["qpos_rows"][frame_index] - candidate_a_again["qpos_rows"][frame_index]
+                ))))
+                qvel_error = max(qvel_error, float(np.max(np.abs(
+                    candidate_a["qvel_rows"][frame_index] - candidate_a_again["qvel_rows"][frame_index]
+                ))))
+            for name, value in (("env_step_observation", obs_error),
+                                ("qpos", qpos_error), ("qvel", qvel_error)):
+                if value > maxima[name]["max_abs_error"]:
+                    maxima[name] = {
+                        "max_abs_error": value, "state_id": row["state_id"],
+                        "frame": max_error_frame if name == "env_step_observation" else None,
+                    }
             state_passed = bool(
-                same_length and candidate_a["label"] == candidate_a_again["label"]
-                and _g1_components_pass(maxima, G1_REPLAY_LIMIT)
-                and sim_state_error <= G1_REPLAY_LIMIT
+                same_length and candidate_a["horizon_complete"] and candidate_b["horizon_complete"]
+                and candidate_a_again["horizon_complete"]
+                and candidate_a["label"] == candidate_a_again["label"]
+                and obs_error <= G1_REPLAY_LIMIT
+                and qpos_error <= G1_REPLAY_LIMIT and qvel_error <= G1_REPLAY_LIMIT
             )
             state_results.append({
                 "state_id": row["state_id"], "source": row["source"],
@@ -1004,26 +1223,74 @@ def stage_g1d() -> int:
                 "A_label": candidate_a["label"], "B_label": candidate_b["label"],
                 "A_again_label": candidate_a_again["label"],
                 "same_A_label": candidate_a["label"] == candidate_a_again["label"],
-                "observation_component_maxima": maxima,
-                "mujoco_integration_state_max_abs_error": sim_state_error,
-                "mujoco_integration_state_max_error_frame": sim_state_frame,
+                "observation_max_abs_error": obs_error,
+                "observation_max_error_frame": max_error_frame,
+                "qpos_max_abs_error": qpos_error, "qvel_max_abs_error": qvel_error,
                 "passed": state_passed,
             })
     finally:
         env.close()
     result = {
-        "schema_version": "robomimic_v211b_g1d_v3",
+        "schema_version": "robomimic_v211b_g1d_v4",
         "rollout_states_tested": sum(row["source"] == "rollout" for row in state_results),
         "demo_states_tested": sum(row["source"] == "demo" for row in state_results),
-        "block_limit": G1_REPLAY_LIMIT, "states": state_results,
+        "qpos_qvel_observation_limit": G1_REPLAY_LIMIT,
+        "maxima": maxima, "states": state_results,
         "passed": bool(len(state_results) == 20 and all(row["passed"] for row in state_results)),
     }
     _write(OUT / "gates/g1d.json", result)
+    print(json.dumps(result, indent=2), flush=True)
+    return 0 if result["passed"] else 4
+
+
+def stage_g1e() -> int:
+    _require_gates("G0", "G1a", "G1b", "G1c", "G1d")
+    g1a = json.loads((OUT / "gates/g1a.json").read_text(encoding="utf-8"))
+    g1b = json.loads((OUT / "gates/g1b.json").read_text(encoding="utf-8"))
+    from scipy.spatial.transform import Rotation
+
+    position_max = {"max_abs_error": 0.0, "state_id": None}
+    quaternion_max = {"d_q_max": 0.0, "state_id": None}
+    zero_states = []
+    state_rows = []
+    rows = [("rollout", row) for row in g1a["states"]]
+    rows += [("demo", row) for row in g1b["states"]]
+    for source, row in rows:
+        state_id = row["state_id"]
+        obs = np.asarray(row["forced_observation"], dtype=np.float64)
+        eef_pos, eef_quat = obs[0:3], obs[3:7]
+        relative_pos = Rotation.from_quat(eef_quat).inv().apply(obs[16:19] - eef_pos)
+        relative_quat = (Rotation.from_quat(eef_quat).inv()
+                         * Rotation.from_quat(obs[19:23])).as_quat()
+        pos_error = float(np.max(np.abs(obs[9:12] - relative_pos)))
+        quat_error = min(float(np.max(np.abs(obs[12:16] - relative_quat))),
+                         float(np.max(np.abs(obs[12:16] + relative_quat))))
+        all_zero = bool(np.all(obs[9:16] == 0.0))
+        if all_zero:
+            zero_states.append(state_id)
+        if pos_error > position_max["max_abs_error"]:
+            position_max = {"max_abs_error": pos_error, "state_id": state_id}
+        if quat_error > quaternion_max["d_q_max"]:
+            quaternion_max = {"d_q_max": quat_error, "state_id": state_id}
+        state_rows.append({"state_id": state_id, "source": source,
+                           "relative_position_max_abs_error": pos_error,
+                           "relative_quaternion_d_q": quat_error,
+                           "relative_block_all_zero": all_zero})
+    result = {
+        "schema_version": "robomimic_v211b_g1e_v1", "states_tested": len(state_rows),
+        "relative_position_limit": 1e-5, "relative_quaternion_d_q_limit": 1e-4,
+        "relative_position_max": position_max, "relative_quaternion_max": quaternion_max,
+        "all_zero_relative_block_states": zero_states, "states": state_rows,
+        "passed": bool(len(state_rows) == 40 and not zero_states
+                       and position_max["max_abs_error"] <= 1e-5
+                       and quaternion_max["d_q_max"] <= 1e-4),
+    }
+    _write(OUT / "gates/g1e.json", result)
     if result["passed"]:
         _write(OUT / "gates/g1.json", {
-            "schema_version": "robomimic_v211b_g1_v3",
+            "schema_version": "robomimic_v211b_g1_v4",
             "g1a_passed": True, "g1b_passed": True, "g1c_passed": True,
-            "g1d_passed": True, "passed": True,
+            "g1d_passed": True, "g1e_passed": True, "passed": True,
         })
     print(json.dumps(result, indent=2), flush=True)
     return 0 if result["passed"] else 4
@@ -1065,44 +1332,47 @@ def _sample_one_chunk(agent, observation: np.ndarray, key) -> np.ndarray:
     return chunk.reshape(5, 7)
 
 
-def _simulate_candidate(env, agent, mujoco_state: np.ndarray,
-                        gripper_current_action: np.ndarray, wrapper_state: np.ndarray,
-                        action35: np.ndarray, continuation_keys: list,
-                        graph: dict) -> dict:
-    obs = _restore_snapshot(env, mujoco_state, gripper_current_action, wrapper_state)
+def _simulate_candidate(env, agent, snapshot: dict, action35: np.ndarray,
+                        continuation_keys: list, graph: dict) -> dict:
+    _restore_snapshot(env, snapshot)
     success = False
     executed = 0
     done = False
     for action in np.asarray(action35, dtype=np.float32).reshape(5, 7):
         obs, reward, terminated, truncated, info = env.step(action)
         executed += 1
-        success = bool(float(reward) > 0.0 or _success_info(info))
+        success = success or bool(float(reward) > 0.0 or _success_info(info))
         done = bool(terminated or truncated)
-        if success:
-            break
-        if truncated:
+        if truncated and executed < 25:
             raise RuntimeError("counterfactual branch truncated inside its 25-frame horizon")
-    if not success:
+        if done:
+            break
+    if executed < 25 and not done:
         for key in continuation_keys:
             chunk = _sample_one_chunk(agent, obs, key)
             for action in chunk:
+                if executed >= 25 or done:
+                    break
                 obs, reward, terminated, truncated, info = env.step(action)
                 executed += 1
-                success = bool(float(reward) > 0.0 or _success_info(info))
+                success = success or bool(float(reward) > 0.0 or _success_info(info))
                 done = bool(terminated or truncated)
-                if success:
-                    break
-                if truncated:
+                if truncated and executed < 25:
                     raise RuntimeError("counterfactual branch truncated inside its 25-frame horizon")
-            if success:
+                if done:
+                    break
+            if executed >= 25 or done:
                 break
+    if executed < 25 and not done:
+        raise RuntimeError(f"counterfactual branch stopped before frame 25: {executed}")
     final_sim_state = np.asarray(env.env.get_state()["states"]).copy()
-    mapped = _map_observations(np.asarray(obs, dtype=np.float32)[None, :], graph, batch_size=1)
+    final_observation = _force_wrapper_observation(env)
+    mapped = _map_observations(final_observation[None, :], graph, batch_size=1)
     final_rho = float(mapped["min_rho"][0])
     label = bool(success or final_rho <= 1.0)
     return {
         "label": label, "success": success, "executed_frames": executed,
-        "observation": np.asarray(obs, dtype=np.float32).copy(),
+        "observation": final_observation,
         "sim_state": final_sim_state, "min_rho": final_rho,
         "nearest_node": int(mapped["nearest_node"][0]),
         "final_cost": float(mapped["acceptable_cost"][0]),
@@ -1355,13 +1625,17 @@ def stage_select() -> int:
                     raise IndexError(f"{row['demo']} simulator state frame {frame} outside saved range")
                 row["sim_state"] = np.asarray(states[frame])
     env = _make_env()
+    pipeline_snapshots = []
     try:
         for row in selected:
             if row["source"] == "demo":
-                snapshot = _demo_snapshot(env, row["demo"], int(row["frame"]))
-                row["mujoco_state"] = snapshot["mujoco_state"]
-                row["gripper_current_action"] = snapshot["gripper_current_action"]
-                row["wrapper_state"] = snapshot["wrapper_state"]
+                snapshot = _prepare_demo_snapshot(env, row["demo"], int(row["frame"]))
+            else:
+                snapshot = _prepare_rollout_snapshot(env, row)
+            row["mujoco_state"] = snapshot["mujoco_state"]
+            row["gripper_current_action"] = snapshot["gripper_current_action"]
+            row["wrapper_state"] = snapshot["wrapper_state"]
+            pipeline_snapshots.append(snapshot)
     finally:
         env.close()
     state_shape = np.asarray(selected[0]["sim_state"]).shape
@@ -1402,8 +1676,11 @@ def stage_select() -> int:
     obs_mm.flush()
     gripper_mm.flush()
     wrapper_mm.flush()
+    pipeline_manifest = _write_pipeline_snapshots(
+        pipeline_snapshots, OUT / "states/observation_pipeline"
+    )
     manifest = {
-        "schema_version": "robomimic_v211b_selected_states_v2",
+        "schema_version": "robomimic_v211b_selected_states_v3",
         "state_count": len(selected), "groups": pool_sizes,
         "group_counts_selected": {name: sum(row["group"] == name for row in selected)
                                   for name in GROUP_ORDER},
@@ -1413,7 +1690,8 @@ def stage_select() -> int:
                          "mujoco_integration_states": str(integration_path.relative_to(ROOT)),
                          "gripper_current_actions": str(gripper_path.relative_to(ROOT)),
                          "wrapper_states": str(wrapper_path.relative_to(ROOT)),
-                         "observations": str(obs_path.relative_to(ROOT))},
+                         "observations": str(obs_path.relative_to(ROOT)),
+                         "observation_pipeline": pipeline_manifest["schema"]},
         "states": manifest_rows,
     }
     _write(OUT / "states/manifest.json", manifest)
@@ -1478,6 +1756,9 @@ def stage_counterfactual() -> int:
         OUT / manifest["state_arrays"]["wrapper_states"], mmap_mode="r", allow_pickle=False
     )
     observations = np.load(OUT / manifest["state_arrays"]["observations"], mmap_mode="r", allow_pickle=False)
+    pipeline_schema, pipeline_arrays = _open_pipeline_arrays(
+        OUT / manifest["state_arrays"]["observation_pipeline"]
+    )
     actor, _, _, _, _ = _load_agent()
     graph = _load_graph_and_data()
     env = _make_env()
@@ -1505,10 +1786,15 @@ def stage_counterfactual() -> int:
             gripper_action = _unpack_gripper_current_action(
                 gripper_actions[index], row["gripper_current_action_size"]
             )
+            snapshot = {
+                "mujoco_state": np.asarray(integration_states[index], dtype=np.float64),
+                "gripper_current_action": gripper_action,
+                "wrapper_state": np.asarray(wrapper_states[index], dtype=np.float64),
+                "observation_pipeline": _pipeline_snapshot_at(index, pipeline_schema, pipeline_arrays),
+            }
             for candidate_index in range(8):
                 result = _simulate_candidate(
-                    env, actor, integration_states[index], gripper_action, wrapper_states[index],
-                    candidates[candidate_index], continuation_keys, graph,
+                    env, actor, snapshot, candidates[candidate_index], continuation_keys, graph,
                 )
                 labels_out[index, candidate_index] = result["label"]
                 success_out[index, candidate_index] = result["success"]
@@ -1524,13 +1810,18 @@ def stage_counterfactual() -> int:
         confirmed_ids = np.flatnonzero(confirmed)[:50]
         for index in confirmed_ids:
             row = manifest["states"][int(index)]
+            snapshot = {
+                "mujoco_state": np.asarray(integration_states[index], dtype=np.float64),
+                "gripper_current_action": _unpack_gripper_current_action(
+                    gripper_actions[index], row["gripper_current_action_size"]
+                ),
+                "wrapper_state": np.asarray(wrapper_states[index], dtype=np.float64),
+                "observation_pipeline": _pipeline_snapshot_at(index, pipeline_schema, pipeline_arrays),
+            }
             alt_root = jax.random.fold_in(jax.random.PRNGKey(177), int(index))
             alt_keys = list(jax.random.split(alt_root, 4))
             repeated = _simulate_candidate(
-                env, actor, integration_states[index],
-                _unpack_gripper_current_action(
-                    gripper_actions[index], row["gripper_current_action_size"]
-                ), wrapper_states[index], candidates_out[index, 0], alt_keys, graph,
+                env, actor, snapshot, candidates_out[index, 0], alt_keys, graph,
             )
             noise_indices.append(int(index))
             noise_original.append(bool(labels_out[index, 0]))
@@ -1819,6 +2110,8 @@ def stage_metrics() -> int:
         "schema_version": "robomimic_v211b_metrics_v1",
         "gates": {name: json.loads((OUT / f"gates/{name.lower()}.json").read_text(encoding="utf-8"))
                   for name in ("G0", "G1", "G2", "G3")},
+        "g1_details": {name: json.loads((OUT / f"gates/{name}.json").read_text(encoding="utf-8"))
+                       for name in ("g1a", "g1b", "g1c", "g1d", "g1e")},
         "e1": json.loads((OUT / "e1.json").read_text(encoding="utf-8")),
         "state_manifest": json.loads((OUT / "states/manifest.json").read_text(encoding="utf-8")),
         "counterfactual": json.loads((OUT / "counterfactual.json").read_text(encoding="utf-8")),
@@ -1919,17 +2212,82 @@ def stage_report() -> int:
         "",
         "| 게이트 | 통과 | 최대 오차 / 겹침 수 |",
         "|---|---:|---:|",
-        f"| G1 rollout 복원 | {int(bool(metrics['gates']['g1']['passed']))} | {_fmt(metrics['gates']['g1']['rollout_max_abs_observation_error'])} |",
-        f"| G1 demo 복원 | {int(bool(metrics['gates']['g1']['passed']))} | {_fmt(metrics['gates']['g1']['demo_max_abs_observation_error'])} |",
-        f"| G2 후보 일치 | {int(bool(metrics['gates']['g2']['passed']))} | {_fmt(metrics['gates']['g2']['candidate_selected_action_max_abs_error'])} |",
-        f"| G2 반복 결정성 | {int(bool(metrics['gates']['g2']['passed']))} | {_fmt(metrics['gates']['g2']['repeat_final_sim_state_max_abs_error'])} |",
-        f"| G3 분할 | {int(bool(metrics['gates']['g3']['passed']))} | {len(metrics['gates']['g3']['prior_seed_overlap'])} |",
-        "",
-        "## 2. E1",
-        "",
-        "| 그룹 | 상태 수 | graph-on 수 | graph-on 비율 |",
-        "|---|---:|---:|---:|",
+        f"| G1a qpos | {int(bool(metrics['g1_details']['g1a']['passed']))} | {_fmt(metrics['g1_details']['g1a']['physical_maxima']['qpos']['max_abs_error'])} |",
+        f"| G1a qvel | {int(bool(metrics['g1_details']['g1a']['passed']))} | {_fmt(metrics['g1_details']['g1a']['physical_maxima']['qvel']['max_abs_error'])} |",
+        f"| G1b observation | {int(bool(metrics['g1_details']['g1b']['passed']))} | {_fmt(max((metrics['g1_details']['g1b']['restore_component_maxima'][name]['d_q_max'] if G1_BLOCKS[name][0] == 'quat' else metrics['g1_details']['g1b']['restore_component_maxima'][name]['raw_max_abs']) for name in G1_BLOCKS))} |",
+        f"| G1c current_action mismatch | {int(bool(metrics['g1_details']['g1c']['passed']))} | {metrics['g1_details']['g1c']['mismatch_count']} |",
+        f"| G1d snapshot replay | {int(bool(metrics['g1_details']['g1d']['passed']))} | {_fmt(max(row['max_abs_error'] for row in metrics['g1_details']['g1d']['maxima'].values()))} |",
+        f"| G1e observation consistency | {int(bool(metrics['g1_details']['g1e']['passed']))} | {_fmt(max(metrics['g1_details']['g1e']['relative_position_max']['max_abs_error'], metrics['g1_details']['g1e']['relative_quaternion_max']['d_q_max']))} |",
+        f"| G2 candidate match | {int(bool(metrics['gates']['g2']['passed']))} | {_fmt(metrics['gates']['g2']['candidate_selected_action_max_abs_error'])} |",
+        f"| G3 split | {int(bool(metrics['gates']['g3']['passed']))} | {len(metrics['gates']['g3']['prior_seed_overlap'])} |",
     ])
+    lines.extend([
+        "", "### 이전 G1 실패와 수정", "",
+        "| 시도 | 실패 수치 | 다음 구현 변경 |",
+        "|---|---|---|",
+        "| 1 | rollout 상대 quat 원시 오차 `1.9961783289909363`, demo 상대 quat 원시 오차 `1.9898642301559448`, demo 상대 위치 `0.897356703877449` | 부호 무관 회전각 비교, demo frame `0–4` 제외, wrapper reset 1회 및 wrapper 필드 직접 복원 |",
+        "| 2 | eef 위치 `0.03158452322883651`, eef quat 원시 `0.035924866307192715` / 각도 `0.09071024385679058 rad`, gripper `0.0037739619123945203`, 상대 위치 `0.015113707325171033`, 상대 quat 원시 `0.0725753903388977` / 각도 `0.14634116331857258 rad`, object 위치 `0.03301624611037901`, object quat 원시 `0.07782600201438555` / 각도 `0.15963116253142018 rad` | R1 seed `3000–3049` 재수집, `mjSTATE_INTEGRATION`과 실제 current_action 저장, demo `qacc_warmstart=0` |",
+        "| 3 | eef 위치 `0.03167241584781519`, eef quat d_q `0.0359584855927384`, gripper `0.0019512866724759395`, 상대 위치 `0.3776705195195973`, 상대 quat d_q `0.9727320168167353`, object 위치 `0.03310481684264102`, object quat d_q `0.10596677430433951` | Observable timer·delay·current value와 `_obs_cache` snapshot, 자연 위상 복원, 후보 restore 시 force update 없음, R1/HDF5 actor 관측 입력, 25 frame 뒤 forced label 관측 |",
+        "", "### robosuite 관측 경로", "",
+        "| 파일 | 줄 | 항목 |", "|---|---:|---|",
+        "| `.pixi/envs/bench/lib/python3.11/site-packages/robosuite/utils/observables.py` | 214–260 | Observable.update timer, sample condition, current value, cache 갱신 |",
+        "| `.pixi/envs/bench/lib/python3.11/site-packages/robosuite/utils/observables.py` | 261–268 | Observable.reset 내부 값 |",
+        "| `.pixi/envs/bench/lib/python3.11/site-packages/robosuite/environments/base.py` | 371–380 | `_update_observables` timestep 호출 |",
+        "| `.pixi/envs/bench/lib/python3.11/site-packages/robosuite/environments/base.py` | 382–418 | `_get_observations`; forced update 및 cache 반환 |",
+        "| `.pixi/envs/bench/lib/python3.11/site-packages/robosuite/environments/base.py` | 420–474, 457 | step substep의 `_update_observables()` |",
+        "| `.pixi/envs/bench/lib/python3.11/site-packages/robomimic/envs/env_robosuite.py` | 230–276, 238–239 | wrapper get_observation forced update |",
+        "",
+        "Observable sample 조건: `not _sampled and _sampling_timestep - _current_delay >= _time_since_last_sample` 또는 `force=True` (observables.py 230–232). env.step은 각 제어 substep에서 update하고, 타이머 자연 위상에서는 처음 조건을 만족한 substep에서 값을 갱신한다 (base.py 445–458, 457). 반환 관측은 모든 substep 뒤 `_get_observations()`에서 current value/cache를 읽는다 (base.py 473–474, 399–418). wrapper get_observation은 `_get_observations(force_update=True)`를 부른다 (env_robosuite.py 238–239).",
+        "", "### 관측 지연 (G1a, 보고만)", "",
+        "| 블록 | 비교 | p50 | p90 | 최대 |", "|---|---|---:|---:|---:|",
+    ])
+    for name, values in metrics["g1_details"]["g1a"]["observation_latency_report_only"].items():
+        lines.append(f"| {name} | {values['metric']} | {_fmt(values['p50'])} | {_fmt(values['p90'])} | {_fmt(values['max'])} |")
+    lines.extend(["", "### 이전 G1 성분 최대값과 상태", "",
+                  "| 시도 | 블록 | 최대 오차 | 상태 | frame / 비교 |", "|---|---|---:|---|---|"])
+    old_g1_rows = [
+        ("1", "relative_quaternion raw", "1.9961783289909363", "seed=3035:decision=54", "270 / replay 5"),
+        ("1", "relative_quaternion angle_rad", "0.5189833375142318", "seed=3018:decision=56", "replay 5"),
+        ("1", "demo relative_quaternion raw", "1.9898642301559448", "demo_203:frame=255", "255 / restore"),
+        ("1", "demo relative_quaternion angle_rad", "1.1760025431245185", "demo_142:frame=0", "restore"),
+        ("1", "demo relative_position", "0.897356703877449", "demo_142:frame=0", "0 / restore"),
+        ("2", "eef_position", "0.03158452322883651", "seed=3035:decision=58", "295 / replay 5"),
+        ("2", "eef_quaternion angle_rad", "0.09071024385679058", "seed=3035:decision=58", "295 / replay 5"),
+        ("2", "gripper_qpos", "0.0037739619123945203", "seed=3035:decision=54", "275 / replay 5"),
+        ("2", "relative_position", "0.015113707325171033", "seed=3035:decision=58", "292 / replay 2"),
+        ("2", "relative_quaternion angle_rad", "0.14634116331857258", "seed=3018:decision=56", "285 / replay 5"),
+        ("2", "object_position", "0.03301624611037901", "seed=3035:decision=58", "295 / replay 5"),
+        ("2", "object_quaternion angle_rad", "0.15963116253142018", "seed=3018:decision=56", "285 / replay 5"),
+        ("3", "eef_position", "0.03167241584781519", "seed=3035:decision=58", "295 / replay 5"),
+        ("3", "eef_quaternion d_q", "0.0359584855927384", "seed=3035:decision=58", "293 / replay 3"),
+        ("3", "gripper_qpos", "0.0019512866724759395", "seed=3035:decision=54", "275 / replay 5"),
+        ("3", "relative_position", "0.3776705195195973", "seed=3009:decision=24", "120 / restore"),
+        ("3", "relative_quaternion d_q", "0.9727320168167353", "seed=3035:decision=54", "270 / restore"),
+        ("3", "object_position", "0.03310481684264102", "seed=3035:decision=58", "295 / replay 5"),
+        ("3", "object_quaternion d_q", "0.10596677430433951", "seed=3018:decision=56", "285 / replay 5"),
+    ]
+    for row in old_g1_rows:
+        lines.append(f"| {row[0]} | {row[1]} | {row[2]} | {row[3]} | {row[4]} |")
+    lines.extend(["", "### 개정 2 방식 상대 블록 (보고만)", "",
+                  "| 상태 | 상대 블록 | 전부 0 |", "|---|---|---:|"])
+    for row in metrics["g1_details"]["g1a"]["revision2_worst_state_report_only"]:
+        lines.append(f"| {row['state_id']} | `{row['relative_observation_block']}` | {int(row['all_zero'])} |")
+    lines.extend(["", "### G1 성분별 최대 오차", "",
+                  "| 게이트 | 블록 | 최대 오차 | 상태 |", "|---|---|---:|---|"])
+    for name, row in metrics["g1_details"]["g1b"]["restore_component_maxima"].items():
+        is_quat = G1_BLOCKS[name][0] == "quat"
+        value = row["d_q_max"] if is_quat else row["raw_max_abs"]
+        state = row["d_q_state_id"] if is_quat else row["raw_state_id"]
+        lines.append(f"| G1b | {name} | {_fmt(value)} | {state or '—'} |")
+    for name, row in metrics["g1_details"]["g1a"]["physical_maxima"].items():
+        lines.append(f"| G1a | {name} | {_fmt(row['max_abs_error'])} | {row['state_id'] or '—'} |")
+    lines.append(f"| G1c | current_action exact mismatch | {metrics['g1_details']['g1c']['mismatch_count']} | {metrics['g1_details']['g1c']['max_error_state_id'] or '—'} |")
+    for name, row in metrics["g1_details"]["g1d"]["maxima"].items():
+        lines.append(f"| G1d | {name} | {_fmt(row['max_abs_error'])} | {row['state_id'] or '—'} |")
+    lines.append(f"| G1e | relative_position | {_fmt(metrics['g1_details']['g1e']['relative_position_max']['max_abs_error'])} | {metrics['g1_details']['g1e']['relative_position_max']['state_id'] or '—'} |")
+    lines.append(f"| G1e | relative_quaternion | {_fmt(metrics['g1_details']['g1e']['relative_quaternion_max']['d_q_max'])} | {metrics['g1_details']['g1e']['relative_quaternion_max']['state_id'] or '—'} |")
+    lines.extend(["", "## 2. E1", "",
+                  "| 그룹 | 상태 수 | graph-on 수 | graph-on 비율 |", "|---|---:|---:|---:|"])
     for group, values in e1["groups"].items():
         lines.append(f"| {group} | {values['state_count']} | {values['graph_on_count']} | {_fmt(values['graph_on_fraction'])} |")
     lines.extend([
@@ -2000,7 +2358,9 @@ def stage_report() -> int:
         "|---|---:|---:|---:|---:|",
     ])
     resource_stages = [
-        ("G0", "g0"), ("R1 rollout", "r1"), ("G1", "g1"), ("G2", "g2"),
+        ("G0", "g0"), ("R1 rollout", "r1"),
+        ("G1a", "g1a"), ("G1b", "g1b"), ("G1c", "g1c"),
+        ("G1d", "g1d"), ("G1e", "g1e"), ("G2", "g2"),
         ("G3", "g3"), ("E1", "e1"), ("상태 선택", "select"),
         ("Counterfactual", "counterfactual"), ("V-MLP", "verifier_v_mlp"),
         ("V-LR", "verifier_v_lr"), ("S-LR", "verifier_s_lr"), ("지표 집계", "metrics"),
@@ -2049,14 +2409,14 @@ def stage_report() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=(
-        "g0", "r1", "g1a", "g1b", "g1c", "g1d", "g2", "g3", "e1", "select", "counterfactual",
+        "g0", "r1", "g1a", "g1b", "g1c", "g1d", "g1e", "g2", "g3", "e1", "select", "counterfactual",
         "verifier", "metrics", "report",
     ))
     parser.add_argument("--model", choices=MODEL_NAMES)
     args = parser.parse_args()
     dispatch = {
         "g0": stage_g0, "r1": stage_r1, "g1a": stage_g1a,
-        "g1b": stage_g1b, "g1c": stage_g1c, "g1d": stage_g1d, "g2": stage_g2,
+        "g1b": stage_g1b, "g1c": stage_g1c, "g1d": stage_g1d, "g1e": stage_g1e, "g2": stage_g2,
         "g3": stage_g3, "e1": stage_e1, "select": stage_select,
         "counterfactual": stage_counterfactual, "metrics": stage_metrics, "report": stage_report,
     }

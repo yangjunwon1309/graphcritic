@@ -310,6 +310,8 @@ def _worker_main(worker_id, task_queue, messages, reply_queue, dataset_path: str
                 frames = decisions = 0
                 info = {}
                 action_trace = []
+                capture_action_trace = bool(task.get("capture_action_trace", False))
+                capture_integration_state = bool(task.get("capture_integration_state", False))
                 max_frames = int(task.get("max_frames", 800))
                 while not done and frames < max_frames:
                     request_id = (worker_id, request_counter)
@@ -327,7 +329,8 @@ def _worker_main(worker_id, task_queue, messages, reply_queue, dataset_path: str
                     if actions.size != 70:
                         raise RuntimeError(f"actor returned {actions.size} values, expected 70")
                     actions = np.clip(actions, -1.0, 1.0).reshape(5, 14)
-                    action_trace.append(actions.copy())
+                    if capture_action_trace:
+                        action_trace.append(actions.copy())
                     decisions += 1
                     for action in actions:
                         if done or frames >= max_frames:
@@ -336,11 +339,12 @@ def _worker_main(worker_id, task_queue, messages, reply_queue, dataset_path: str
                         frames += 1
                         success = bool(success or float(reward) > 0.0 or float(info.get("success", 0)) > 0.0)
                         done = bool(terminated or truncated)
-                last_state = _integration_state(env)
+                last_state = _integration_state(env) if capture_integration_state else None
                 result = {**task, "success": bool(success), "length": int(frames),
                           "decision_count": int(decisions), "executed_action_frames": int(frames),
-                          "final_integration_state": last_state.tolist(),
-                          "action_trace": np.concatenate(action_trace, axis=0).reshape(-1).tolist(),
+                          "final_integration_state": last_state.tolist() if last_state is not None else None,
+                          "action_trace": (np.concatenate(action_trace, axis=0).reshape(-1).tolist()
+                                           if capture_action_trace else None),
                           "last_info_success": float(info.get("success", 0.0)),
                           "worker_id": worker_id}
                 messages.put(("task_done", worker_id, result))
@@ -377,7 +381,8 @@ def _actor_action(actor_info: dict, observation, seed: int, decision: int):
     return np.clip(actions, -1.0, 1.0).reshape(-1), elapsed
 
 
-def _run_tasks(agents_by_id: dict, tasks: list[dict], workers: int) -> tuple[list[dict], list[dict], float]:
+def _run_tasks(agents_by_id: dict, tasks: list[dict], workers: int,
+               result_callback=None) -> tuple[list[dict], list[dict], float]:
     if workers < 1:
         raise ValueError(f"worker count must be positive: {workers}")
     import multiprocessing as multiprocessing
@@ -434,6 +439,8 @@ def _run_tasks(agents_by_id: dict, tasks: list[dict], workers: int) -> tuple[lis
                 except BaseException as exc:
                     reply_queues[worker_id].put((request_id, "error", f"{type(exc).__name__}: {exc}"))
             elif kind == "task_done":
+                if result_callback is not None:
+                    result_callback(payload)
                 results.append(payload)
                 completed += 1
             elif kind in ("worker_error", "task_error"):
@@ -510,7 +517,8 @@ def _p0() -> int:
                              "physical_cores": physical, "W": w,
                              "memory_cap_bytes": cap, "formula": "min(physical_cores-2, floor((0.7*cap-P_main)/P_w))",
                              "passed": bool(physical and physical > 2 and w >= 1),
-                             "probe_results": [{k: v for k, v in row.items() if k != "action_trace"}
+                             "probe_results": [{k: v for k, v in row.items()
+                                                if k not in ("action_trace", "final_integration_state")}
                                                for row in results]})
     _write(EVAL / "p0.json", record)
     print(json.dumps(record, indent=2), flush=True)
@@ -527,7 +535,8 @@ def _p1(workers: int, attempt: int) -> int:
     p1_runs = []
     for run in ("BC", "GRAPH"):
         tasks = [{"eval_id": f"{run}-50000", "run": run, "step": 50_000,
-                  "checkpoint_sha256": CHECKPOINT_HASHES[run][50_000], "seed": seed}
+                  "checkpoint_sha256": CHECKPOINT_HASHES[run][50_000], "seed": seed,
+                  "capture_action_trace": True, "capture_integration_state": True}
                  for seed in range(4)]
         seq_started = time.perf_counter()
         sequential, mem1, inf1 = _run_tasks(agents, tasks, 1)
@@ -612,11 +621,14 @@ def _run_eval_stage(stage: str, workers: int, specs: list[dict], seeds: tuple[in
             tasks.append({"eval_id": spec["eval_id"], "run": spec["run"], "step": int(spec["step"]),
                           "n": 1, "seed": int(seed), "W": workers,
                           "checkpoint_sha256": spec["checkpoint_sha256"]})
-    results, worker_memory, inference = _run_tasks(agents, tasks, workers)
-    for result in results:
+    def persist_result(result: dict) -> None:
         result.pop("action_trace", None)
         result.pop("final_integration_state", None)
         _record_jsonl(jsonl_path, result)
+
+    results, worker_memory, inference = _run_tasks(
+        agents, tasks, workers, result_callback=persist_result
+    )
     expected = len(specs) * len(seeds)
     final_rows = [json.loads(line) for line in jsonl_path.read_text().splitlines() if line.strip()]
     got = {(row["eval_id"], int(row["seed"])) for row in final_rows}

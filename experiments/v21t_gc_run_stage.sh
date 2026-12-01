@@ -63,6 +63,22 @@ run_scope() {
   set -e
   printf '%s\n' "$status" > "$OUT/logs/${scope_name}.exit-code"
   if [[ $status -ne 0 ]]; then cat "$time_log" >&2; return "$status"; fi
+  local resource_target=""
+  case "$eval_stage" in
+    p0) resource_target="$OUT/p0.json" ;;
+    screen|final) resource_target="$OUT/$eval_stage/resources.json" ;;
+  esac
+  if [[ -n $resource_target && -f $resource_target ]]; then
+    $PY - "$metrics" "$resource_target" <<'PY'
+import json,os,sys
+watch=json.load(open(sys.argv[1])); row=json.load(open(sys.argv[2]))
+row["max_total_pss_bytes"]=int(watch["max_process_tree_pss_bytes"])
+row["max_total_rss_bytes_record_only"]=int(watch["max_process_tree_rss_bytes_record_only"])
+row["watch_exit_code"]=int(watch["exit_code"])
+row["memory_cap_bytes"]=int(watch["memory_cap_bytes"])
+tmp=sys.argv[2]+".tmp"; open(tmp,"w").write(json.dumps(row,indent=2,sort_keys=True)+"\n"); os.replace(tmp,sys.argv[2])
+PY
+  fi
   printf '%s\n' "$metrics"
 }
 

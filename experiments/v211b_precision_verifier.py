@@ -55,6 +55,11 @@ def _write(path: Path, value) -> None:
     temp.replace(path)
 
 
+def _state_array_path(manifest: dict, name: str) -> Path:
+    path = Path(manifest["state_arrays"][name])
+    return path if path.is_absolute() else ROOT / path
+
+
 def _sha_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -1823,16 +1828,16 @@ def stage_counterfactual() -> int:
         raise FileExistsError("refusing to overwrite existing revision 5 counterfactual output")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     integration_states = np.load(
-        OUT / manifest["state_arrays"]["mujoco_integration_states"], mmap_mode="r", allow_pickle=False
+        _state_array_path(manifest, "mujoco_integration_states"), mmap_mode="r", allow_pickle=False
     )
     gripper_actions = np.load(
-        OUT / manifest["state_arrays"]["gripper_current_actions"], mmap_mode="r", allow_pickle=False
+        _state_array_path(manifest, "gripper_current_actions"), mmap_mode="r", allow_pickle=False
     )
     wrapper_states = np.load(
-        OUT / manifest["state_arrays"]["wrapper_states"], mmap_mode="r", allow_pickle=False
+        _state_array_path(manifest, "wrapper_states"), mmap_mode="r", allow_pickle=False
     )
     observations = np.load(
-        OUT / manifest["state_arrays"]["observations"], mmap_mode="r", allow_pickle=False
+        _state_array_path(manifest, "observations"), mmap_mode="r", allow_pickle=False
     )
     actor, _, _, _, _ = _load_agent()
     graph = _load_graph_and_data()
@@ -2094,7 +2099,7 @@ def stage_verifier(model_name: str) -> int:
         raise ValueError(f"model must be one of {MODEL_NAMES}")
     _require_gates("G0", "G1", "G2", "G3")
     manifest = json.loads((OUT / "states/manifest_rev5.json").read_text(encoding="utf-8"))
-    observations = np.load(OUT / manifest["state_arrays"]["observations"],
+    observations = np.load(_state_array_path(manifest, "observations"),
                            mmap_mode="r", allow_pickle=False)
     with np.load(OUT / "counterfactual_rev5.npz", allow_pickle=False) as counterfactual:
         labels = np.asarray(counterfactual["labels"], dtype=np.int8)

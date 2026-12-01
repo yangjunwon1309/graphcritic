@@ -47,7 +47,8 @@ case "$STAGE" in
     "$DRIVER" "$STAGE" "$OUT" -- "$PY" "$PROGRAM" "$STAGE"
     ;;
   gate-lambda0-compare-n4)
-    require_g1
+    [[ -f $OUT/calib.json ]] || { echo "calibration is missing" >&2; exit 4; }
+    "$PY" -c 'import json,sys; g=json.load(open(sys.argv[1])); raise SystemExit(0 if g.get("G1",{}).get("passed") else 4)' "$OUT/gates.json"
     "$DRIVER" "$STAGE" "$OUT" -- "$PY" "$PROGRAM" "$STAGE"
     ;;
   eval-n4-*|eval-n32-*)

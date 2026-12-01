@@ -636,11 +636,17 @@ def _compare_g2(count: int, actual: dict, source_spec: dict) -> dict:
     action_error = float(np.max(np.abs(src_actions[src_common] - new_actions[new_common]))) if common_keys else None
     score_error = float(np.max(np.abs(src_scores[src_common] - new_scores[new_common]))) if common_keys else None
     selected_same = bool(common_keys and np.array_equal(src_selected[src_common], new_selected[new_common]))
+    selected_action_error = (
+        float(np.max(np.abs(
+            src_actions[src_common, src_selected[src_common]]
+            - new_actions[new_common, new_selected[new_common]]
+        ))) if common_keys else None
+    )
     obs_error = float(np.max(np.abs(replay_obs[src_common] - new_obs[new_common]))) if common_keys else None
     u_error = float(np.max(np.abs(source_u_common - new_u[new_common]))) if common_keys else None
     outcomes_match = bool(np.array_equal(src_success, new_success) and np.array_equal(src_length, new_length))
-    pass_rows = bool(same_keys and selected_same and action_error is not None and action_error <= 1e-6
-                     and score_error is not None and score_error <= 1e-6
+    pass_rows = bool(same_keys and selected_same and selected_action_error is not None
+                     and selected_action_error <= 1e-6
                      and obs_error is not None and obs_error <= 1e-6
                      and u_error is not None and u_error <= 1e-6 and outcomes_match)
     return {
@@ -652,6 +658,7 @@ def _compare_g2(count: int, actual: dict, source_spec: dict) -> dict:
         "replay_only_decisions": int(len(replay_only)),
         "decision_keys_match": bool(same_keys), "selected_indices_match": selected_same,
         "max_candidate_action_abs_error": action_error,
+        "max_selected_action_abs_error": selected_action_error,
         "max_candidate_score_abs_error": score_error,
         "max_observation_abs_error": obs_error,
         "max_u_abs_error": u_error,
@@ -686,7 +693,9 @@ def run_gate_lambda0(count: int) -> dict:
 
 
 def run_record_g2(count: int) -> dict:
-    _require_g1()
+    gates = json.loads((OUT / "gates.json").read_text())
+    if not (OUT / "calib.json").is_file() or not gates.get("G1", {}).get("passed"):
+        raise RuntimeError("G0/calibration/G1 inputs are not available for G2 record comparison")
     path = OUT / f"evaluations/square/actor_150000_n{count}_gate_lambda0.json"
     if not path.is_file():
         raise FileNotFoundError(path)

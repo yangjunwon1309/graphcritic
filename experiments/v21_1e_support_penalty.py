@@ -623,7 +623,7 @@ def _compare_g2(count: int, actual: dict, source_spec: dict) -> dict:
         new_length = np.asarray(data["episode_length"], dtype=np.int64)
     source_lookup = {(int(src_ep[row]), int(src_step[row])): int(row) for row in old_rows}
     replay_lookup = {(int(new_ep[row]), int(new_step[row])): int(row) for row in range(len(new_ep))}
-    source_u_lookup = {key: float(source_u[pos]) for pos, key in enumerate(
+    source_u_lookup = {key: source_u[pos] for pos, key in enumerate(
         ( (int(src_ep[row]), int(src_step[row])) for row in old_rows)
     )}
     common_keys = sorted(set(source_lookup).intersection(replay_lookup))
@@ -631,7 +631,7 @@ def _compare_g2(count: int, actual: dict, source_spec: dict) -> dict:
     replay_only = sorted(set(replay_lookup).difference(source_lookup))
     src_common = np.asarray([source_lookup[key] for key in common_keys], dtype=np.int64)
     new_common = np.asarray([replay_lookup[key] for key in common_keys], dtype=np.int64)
-    source_u_common = np.asarray([source_u_lookup[key] for key in common_keys], dtype=np.float64)
+    source_u_common = np.stack([source_u_lookup[key] for key in common_keys]).astype(np.float64)
     same_keys = not source_only and not replay_only
     action_error = float(np.max(np.abs(src_actions[src_common] - new_actions[new_common]))) if common_keys else None
     score_error = float(np.max(np.abs(src_scores[src_common] - new_scores[new_common]))) if common_keys else None

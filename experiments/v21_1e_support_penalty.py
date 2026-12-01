@@ -19,10 +19,13 @@ REV1_GATES = OUT / "gates_rev1.json"
 REV1_CALIB = OUT / "calib_rev1.json"
 REV1_REPORT = OUT / "revision1_report.json"
 REV1_SUMMARY = OUT / "summary_rev1.json"
+REV2_GATES = OUT / "gates_rev2.json"
+REV2_SUMMARY = OUT / "summary_rev2.json"
 DIAG = ROOT / "outputs/robomimic/v21e/selection_ood_diag"
 META_PATH = DIAG / "subset_memmap/square/metadata.json"
 STEPS = (50_000, 100_000, 150_000, 200_000, 250_000, 300_000)
 NS = (4, 32)
+REV2_NS = (4, 8, 32)
 EXPECTED_SUBSET = "52be627d2294b28e8137a4d2996db83b0b51164a690b0971bc4647b26bffd515"
 EXPECTED_CRITIC = "4af38cf4102c758d3743c42192b1dc36903ef09acaecc3ae79a3c579439efea3"
 ROOT_ANCESTOR = "ea60e30"
@@ -242,6 +245,74 @@ def run_gate(output_path: Path | None = None) -> dict:
 
 def run_gate_rev1() -> dict:
     return run_gate(REV1_GATES)
+
+
+def run_gate_rev2() -> dict:
+    result = run_gate(REV2_GATES)
+    calib_checks = {"exists": REV1_CALIB.is_file()}
+    if calib_checks["exists"]:
+        calib = json.loads(REV1_CALIB.read_text())
+        calib_checks.update({
+            "revision": calib.get("revision") == 1,
+            "tau": calib.get("tau") == 6.207466411590575,
+            "used_lambda": calib.get("used_lambda") == 1.0,
+            "q90": calib.get("q90") == 9.299023246765135,
+        })
+    existing_n8 = []
+    sources = {
+        50_000: (ROOT / "outputs/robomimic/v21e/small_n/eval_square.json", "small_n"),
+        100_000: (ROOT / "outputs/robomimic/v21e/small_n/eval_square.json", "small_n"),
+        150_000: (ROOT / "outputs/robomimic/v21e/gc_select/final_square.json", "gc_select"),
+        200_000: (ROOT / "outputs/robomimic/v21e/small_n/eval_square.json", "small_n"),
+    }
+    for step, (path, source) in sources.items():
+        if not path.is_file():
+            existing_n8.append({"step": step, "source": str(path), "passed": False,
+                                "reason": "source JSON missing"})
+            continue
+        payload = json.loads(path.read_text())
+        rows = payload.get("evaluations", [])
+        matches = [row for row in rows if int(row.get("checkpoint_step", -1)) == step
+                   and int(row.get("n", -1)) == 8]
+        row = matches[0] if len(matches) == 1 else {}
+        checks = {
+            "unique_row": len(matches) == 1,
+            "task": row.get("task") == "square",
+            "episodes": int(row.get("episodes", -1)) == 50,
+            "reset_seeds": row.get("reset_seeds") == [1000, 1049],
+            "critic_step": int(row.get("critic_checkpoint_step", -1)) == 300_000,
+            "critic_hash": row.get("critic_sha256") == EXPECTED_CRITIC,
+        }
+        expected_rate = {50_000: 0.20, 100_000: 0.38, 150_000: 0.26, 200_000: 0.20}[step]
+        checks["expected_success_rate"] = row.get("success_rate") == expected_rate
+        existing_n8.append({"step": step, "source": str(path), "source_kind": source,
+                            "checks": checks, "passed": all(checks.values()),
+                            "success_rate": row.get("success_rate"),
+                            "success_episode_length_p50": row.get("success_episode_length_p50")})
+    penalty_n8 = []
+    for step in STEPS:
+        jp = OUT / f"evaluations/square/actor_{step:06d}_n8.json"
+        npz = jp.with_suffix(".npz")
+        present = jp.exists() or npz.exists()
+        valid = False
+        if jp.is_file() and npz.is_file() and calib_checks.get("exists"):
+            meta = json.loads(jp.read_text())
+            valid = (meta.get("task") == "square" and meta.get("checkpoint_step") == step
+                     and meta.get("n") == 8 and meta.get("episodes") == 50
+                     and meta.get("reset_seeds") == [1000, 1049]
+                     and meta.get("critic_checkpoint_step") == 300_000
+                     and meta.get("critic_sha256") == EXPECTED_CRITIC
+                     and meta.get("lambda") == 1.0 and meta.get("tau") == calib["tau"])
+        penalty_n8.append({"step": step, "json": str(jp), "npz": str(npz),
+                           "present": present, "valid": valid,
+                           "passed": (not present) or valid})
+    result["rev2"] = {"calib_rev1": calib_checks, "existing_n8": existing_n8,
+                      "penalty_n8_outputs": penalty_n8}
+    result["passed"] = bool(result.get("passed") and all(calib_checks.values())
+                            and all(row["passed"] for row in existing_n8)
+                            and all(row["passed"] for row in penalty_n8))
+    _write(REV2_GATES, result, replace=True)
+    return result
 
 
 def _require_gate() -> dict:
@@ -840,6 +911,35 @@ def run_penalty_eval(step: int, count: int) -> dict:
                     episodes=50, seed_start=1000, suffix="")
 
 
+def run_penalty_eval_n8(step: int) -> dict:
+    if not REV2_GATES.is_file() or not json.loads(REV2_GATES.read_text()).get("passed"):
+        raise RuntimeError("revision 2 G0 gate is missing or failed")
+    if not REV1_CALIB.is_file():
+        raise RuntimeError("revision 1 calibration record is missing")
+    calib = json.loads(REV1_CALIB.read_text())
+    if calib.get("used_lambda") != 1.0 or calib.get("tau") != 6.207466411590575:
+        raise RuntimeError("revision 2 requires fixed revision 1 tau and lambda")
+    if step not in STEPS:
+        raise ValueError(step)
+    stem = OUT / f"evaluations/square/actor_{step:06d}_n8.json"
+    npz_stem = stem.with_suffix(".npz")
+    if stem.exists() and npz_stem.exists():
+        existing = json.loads(stem.read_text())
+        expected = (existing.get("task") == "square" and existing.get("checkpoint_step") == step
+                    and existing.get("n") == 8 and existing.get("episodes") == 50
+                    and existing.get("lambda") == 1.0 and existing.get("tau") == calib["tau"]
+                    and existing.get("reset_seeds") == [1000, 1049]
+                    and existing.get("critic_checkpoint_step") == 300_000
+                    and existing.get("critic_sha256") == EXPECTED_CRITIC)
+        if expected:
+            return {**existing, "skipped_existing": True}
+        raise RuntimeError(f"existing output does not match revision 2 evaluation: {stem}")
+    if stem.exists() or npz_stem.exists():
+        raise RuntimeError(f"partial output exists; refusing to overwrite: {stem}")
+    return _do_eval(step, 8, lam=1.0, tau=float(calib["tau"]),
+                    episodes=50, seed_start=1000, suffix="")
+
+
 def _source_eval(task_path: Path, run_key: str, count: int, step: int) -> dict | None:
     payload = json.loads(task_path.read_text())
     rows = payload["runs"][run_key]["evaluations"][str(count)]
@@ -850,12 +950,12 @@ def _source_eval(task_path: Path, run_key: str, count: int, step: int) -> dict |
 
 
 def _reuse_small_or_gc(step: int, count: int) -> dict | None:
-    if count == 4 and step in (50_000, 100_000, 200_000):
+    if count in (4, 8) and step in (50_000, 100_000, 200_000):
         path = ROOT / "outputs/robomimic/v21e/small_n/eval_square.json"
         matches = [row for row in json.loads(path.read_text())["evaluations"]
                    if int(row.get("checkpoint_step", -1)) == step and int(row.get("n", -1)) == count]
         source = "v21e/small_n/eval_square.json"
-    elif count == 4 and step == 150_000:
+    elif count in (4, 8) and step == 150_000:
         path = ROOT / "outputs/robomimic/v21e/gc_select/final_square.json"
         matches = [row for row in json.loads(path.read_text())["evaluations"]
                    if int(row.get("checkpoint_step", -1)) == step and int(row.get("n", -1)) == count]
@@ -984,6 +1084,98 @@ def run_summary() -> dict:
     return result
 
 
+def run_summary_rev2() -> dict:
+    gates = json.loads(REV2_GATES.read_text())
+    if not gates.get("passed"):
+        raise RuntimeError("revision 2 G0 gate failed")
+    calib = json.loads(REV1_CALIB.read_text())
+    final_path = ROOT / "outputs/robomimic/v21e/final/square.json"
+    names = ("N=1 existing", "N=4 existing", "N=4 λ=1", "N=8 existing",
+             "N=8 λ=1", "N=32 existing", "N=32 λ=1")
+    columns = {name: [] for name in names}
+    checkpoint_rows = []
+    eval_metrics = []
+    for step in STEPS:
+        n1 = _source_eval(final_path, "GRAPH", 1, step)
+        n1row = None if n1 is None else {
+            "checkpoint_step": step, "n": 1, "success_rate": float(n1["success_rate"]),
+            "success_episode_length_p50": n1.get("success_episode_length_p50"),
+            "source": "v21e/final/square.json", "reused": True}
+        old = {count: _reuse_small_or_gc(step, count) for count in (4, 8, 32)}
+        new = {}
+        for count in REV2_NS:
+            path = OUT / f"evaluations/square/actor_{step:06d}_n{count}.json"
+            if count == 8 and not path.is_file():
+                raise FileNotFoundError(path)
+            if count in NS and not path.is_file():
+                # Revision 1 N=4 and N=32 values are already committed artifacts.
+                raise FileNotFoundError(path)
+            row = json.loads(path.read_text())
+            if (row.get("checkpoint_step") != step or row.get("n") != count
+                    or row.get("episodes") != 50 or row.get("reset_seeds") != [1000, 1049]
+                    or row.get("critic_sha256") != EXPECTED_CRITIC
+                    or row.get("lambda") != 1.0 or row.get("tau") != calib["tau"]):
+                raise RuntimeError(f"penalty evaluation metadata failed validation: {path}")
+            new[count] = row
+        row = {
+            "checkpoint_step": step,
+            "N=1 existing": n1row,
+            "N=4 existing": old[4],
+            "N=4 λ=1": {"success_rate": new[4]["success_rate"],
+                        "success_episode_length_p50": new[4]["success_episode_length_p50"],
+                        "source": str(OUT / f"evaluations/square/actor_{step:06d}_n4.json"),
+                        "reused": False},
+            "N=8 existing": old[8],
+            "N=8 λ=1": {"success_rate": new[8]["success_rate"],
+                        "success_episode_length_p50": new[8]["success_episode_length_p50"],
+                        "source": str(OUT / f"evaluations/square/actor_{step:06d}_n8.json"),
+                        "reused": False},
+            "N=32 existing": old[32],
+            "N=32 λ=1": {"success_rate": new[32]["success_rate"],
+                         "success_episode_length_p50": new[32]["success_episode_length_p50"],
+                         "source": str(OUT / f"evaluations/square/actor_{step:06d}_n32.json"),
+                         "reused": False},
+        }
+        checkpoint_rows.append(row)
+        for name in names:
+            columns[name].append(row[name])
+        json_path = OUT / f"evaluations/square/actor_{step:06d}_n8.json"
+        metric_row = json.loads(json_path.read_text())
+        metric_row["groups"] = _penalty_metrics(json_path.with_suffix(".npz"), float(calib["tau"]))
+        eval_metrics.append(metric_row)
+    means = {}
+    for name, rows in columns.items():
+        values = [row for row in rows if row is not None]
+        rates = [float(row["success_rate"]) for row in values]
+        lengths = [float(row["success_episode_length_p50"]) for row in values
+                   if row.get("success_episode_length_p50") is not None]
+        best_rate = max(rates) if rates else None
+        best_steps = [int(row["checkpoint_step"]) for row in values
+                      if best_rate is not None and float(row["success_rate"]) == best_rate]
+        means[name] = {
+            "mean_success_rate": float(np.mean(rates)) if rates else None,
+            "mean_success_episode_length_p50": float(np.mean(lengths)) if lengths else None,
+            "count": len(values), "best_success_rate": best_rate,
+            "best_steps": best_steps,
+        }
+    result = {
+        "revision": 2, "task": "square", "steps": list(STEPS),
+        "final_seed_interval": [1000, 1049],
+        "calibration": {"tau": calib["tau"], "q90": calib["q90"],
+                        "rule_lambda": calib["rule_lambda"], "used_lambda": 1.0},
+        "checkpoint_rows": checkpoint_rows, "column_means": means,
+        "n8_penalty_evaluations": eval_metrics,
+        "existing_sources": {
+            "N=1": "outputs/robomimic/v21e/final/square.json GRAPH N=1",
+            "N=4": "outputs/robomimic/v21e/small_n/eval_square.json and outputs/robomimic/v21e/gc_select/final_square.json",
+            "N=8": "outputs/robomimic/v21e/small_n/eval_square.json and outputs/robomimic/v21e/gc_select/final_square.json",
+            "N=32": "outputs/robomimic/v21e/final/square.json and outputs/robomimic/v21e/gc_select/final_square.json",
+        },
+    }
+    _write(REV2_SUMMARY, result)
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage")
@@ -993,6 +1185,8 @@ def main() -> int:
         result = run_gate()
     elif stage == "gate-rev1":
         result = run_gate_rev1()
+    elif stage == "gate-rev2":
+        result = run_gate_rev2()
     elif stage == "calib-rev1":
         result = run_calib_rev1()
     elif stage == "report-rev1":
@@ -1009,6 +1203,10 @@ def main() -> int:
         result = run_record_g2(4)
     elif stage in {"summary", "summary-rev1"}:
         result = run_summary()
+    elif stage == "summary-rev2":
+        result = run_summary_rev2()
+    elif stage.startswith("eval-n8-"):
+        result = run_penalty_eval_n8(int(stage.split("-")[-1]))
     elif stage.startswith("eval-n"):
         _, nstep = stage.split("-", 1)
         n_text, step_text = nstep.split("-", 1)
@@ -1016,7 +1214,7 @@ def main() -> int:
     else:
         parser.error(f"unknown stage {stage}")
     print(json.dumps({"stage": stage, "passed": result.get("passed", True)}, sort_keys=True))
-    if stage in {"gate", "gate-rev1", "calibrate", "gate-u", "gate-lambda0-n4", "gate-lambda0-n32",
+    if stage in {"gate", "gate-rev1", "gate-rev2", "calibrate", "gate-u", "gate-lambda0-n4", "gate-lambda0-n32",
                  "gate-lambda0-compare-n4"} and not result.get("passed"):
         raise SystemExit(4)
     return 0

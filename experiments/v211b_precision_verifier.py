@@ -2186,7 +2186,7 @@ def stage_verifier(model_name: str) -> int:
             if manifest["states"][state_index]["split"] != "test":
                 continue
             ys = features["labels_by_state"][state_index]
-            if np.any(ys) and np.any(~ys):
+            if np.any(ys == 1) and np.any(ys == 0):
                 ids = np.arange(state_index * 8, state_index * 8 + 8, dtype=np.int64)
                 value = _auc(ys, test_prob_by_row[ids])
                 if value is not None:
@@ -2200,8 +2200,8 @@ def stage_verifier(model_name: str) -> int:
             state_ids = [
                 idx for idx, row in enumerate(manifest["states"])
                 if row["split"] == "test" and row["source"] == source
-                and np.any(features["labels_by_state"][idx])
-                and np.any(~features["labels_by_state"][idx])
+                and np.any(features["labels_by_state"][idx] == 1)
+                and np.any(features["labels_by_state"][idx] == 0)
             ]
             source_metrics = {
                 "confirmed_test_state_count": int(len(state_ids)),

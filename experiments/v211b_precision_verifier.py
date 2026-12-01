@@ -16,7 +16,7 @@ ROOT = Path(os.environ.get("GRAPHCRITIC_ROOT", Path(__file__).resolve().parents[
 for _path in (ROOT, ROOT / "third_party/qc", ROOT / "third_party/fql", ROOT / "third_party/dqc"):
     if str(_path) in sys.path:
         sys.path.remove(str(_path))
-for _path in (ROOT / "third_party/dqc", ROOT / "third_party/fql", ROOT / "third_party/qc", ROOT):
+for _path in (ROOT, ROOT / "third_party/qc", ROOT / "third_party/fql", ROOT / "third_party/dqc"):
     sys.path.insert(0, str(_path))
 
 import h5py

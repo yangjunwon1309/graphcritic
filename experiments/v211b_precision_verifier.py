@@ -1,0 +1,1557 @@
+#!/usr/bin/env python3
+"""v2.1.1b Square fine-manipulation candidate and verifier experiment."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import pickle
+import sys
+import time
+
+ROOT = Path(os.environ.get("GRAPHCRITIC_ROOT", Path(__file__).resolve().parents[1])).resolve()
+for _path in (ROOT, ROOT / "third_party/qc", ROOT / "third_party/fql", ROOT / "third_party/dqc"):
+    if str(_path) in sys.path:
+        sys.path.remove(str(_path))
+for _path in (ROOT / "third_party/dqc", ROOT / "third_party/fql", ROOT / "third_party/qc", ROOT):
+    sys.path.insert(0, str(_path))
+
+import h5py
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from v21b_local_rate_graph import _component_distances, _component_state
+from graphcritic.envs.robomimic import make_dqc_absorbing_goal_arrays
+
+OUT = ROOT / "outputs/robomimic/square_mh/v2.1.1b"
+SOURCE = Path.home() / ".robomimic/square/mh/low_dim_v15.hdf5"
+SUBSET = ROOT / "outputs/robomimic/square_mh/v21/data/gsr_subset.hdf5"
+GRAPH = ROOT / "outputs/robomimic/square_mh/v21b/graph"
+RUN_ROOT = ROOT / "outputs/robomimic/square_mh/v21e/runs/GRAPH/seed0"
+EXPECTED_SOURCE = "da7dee0b6da49feae81dbde8fc6508660788e2131098f72ca44f60528405172d"
+EXPECTED_SUBSET = "52be627d2294b28e8137a4d2996db83b0b51164a690b0971bc4647b26bffd515"
+EXPECTED_GSR = "fb486e523cb15823bdd6a27b2939fe0c47bdb6893a6d70b92e85b274be2c446c"
+EXPECTED_ACTOR_PARAMS = 3_966_064
+EXPECTED_CRITIC_SHA = "4af38cf4102c758d3743c42192b1dc36903ef09acaecc3ae79a3c579439efea3"
+ROLLOUT_SEEDS = tuple(range(3000, 3050))
+OBS_KEYS = ("robot0_eef_pos", "robot0_eef_quat", "robot0_gripper_qpos", "object")
+COMPONENTS = ("eef_position", "eef_rotation", "gripper", "object_position",
+              "object_rotation", "eef_relative_object_position")
+GROUP_ORDER = ("D-P", "D-C", "R-P", "R-C")
+GROUP_COUNTS = {"D-P": 400, "D-C": 100, "R-P": 400, "R-C": 100}
+MODEL_NAMES = ("V-MLP", "V-LR", "S-LR")
+
+
+def _write(path: Path, value) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    temp.replace(path)
+
+
+def _sha_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _array_sha(array) -> str:
+    value = np.asarray(array)
+    digest = hashlib.sha256()
+    digest.update(value.dtype.str.encode() + b"\0")
+    digest.update(json.dumps(list(value.shape), separators=(",", ":")).encode() + b"\0")
+    digest.update(memoryview(np.ascontiguousarray(value)).cast("B"))
+    return digest.hexdigest()
+
+
+def _tree_sha256(tree) -> str:
+    digest = hashlib.sha256()
+    for leaf in jax.tree_util.tree_leaves(tree):
+        value = np.ascontiguousarray(np.asarray(leaf))
+        digest.update(value.dtype.str.encode() + b"\0")
+        digest.update(json.dumps(list(value.shape), separators=(",", ":")).encode() + b"\0")
+        digest.update(memoryview(value).cast("B"))
+    return digest.hexdigest()
+
+
+def _run_dir() -> Path:
+    candidates = sorted(
+        path.parent for path in RUN_ROOT.rglob("flags.json")
+        if all((path.parent / f"params_{step}.pkl").is_file() for step in (50_000, 300_000))
+    )
+    if len(candidates) != 1:
+        raise RuntimeError(f"expected one Square GRAPH run with 50k and 300k checkpoints; found {candidates}")
+    return candidates[0]
+
+
+def _load_agent():
+    import flax
+    from ml_collections import ConfigDict
+    from agents import agents
+    from utils.datasets import CSingleDataset, Dataset
+    from utils.flax_utils import restore_agent
+    from utils.robomimic import (
+        attach_bc_weights, attach_graph_targets, default_graph_bc_weights_path,
+        load_robomimic_fields,
+    )
+
+    run_dir = _run_dir()
+    flags = json.loads((run_dir / "flags.json").read_text(encoding="utf-8"))
+    config = ConfigDict(flags["agent"])
+    config.critic_mode = flags["critic_mode"]
+    config["bc_weight_mode"] = config.get("bc_weight_mode", "none")
+    fields, data = load_robomimic_fields("square", str(SUBSET),
+                                         protocol=flags.get("robomimic_protocol", "absorbing_goal"),
+                                         dataset_type="mh")
+    if flags["critic_mode"] == "graph":
+        attach_graph_targets(fields, GRAPH / "graph_targets.npz", data.dataset_id,
+                             horizon=5, gamma=0.995)
+        attach_bc_weights(fields, default_graph_bc_weights_path("square"), data.dataset_id)
+    dataset = Dataset.create(**fields)
+    sampler = CSingleDataset(dataset, config, robomimic_absorbing_goals=True)
+    sample = sampler.sample(1, idxs=np.asarray([int(dataset.valid_idxs[0])], dtype=np.int64))
+    agent = agents[config["agent_name"]].create(0, sample, config)
+    actor_agent = restore_agent(agent, str(run_dir), 50_000)
+    critic_agent = restore_agent(agent, str(run_dir), 300_000)
+
+    actor_params = flax.core.unfreeze(actor_agent.network.params)
+    critic_params = flax.core.unfreeze(critic_agent.network.params)
+    for key in ("modules_action_critic", "modules_target_action_critic"):
+        if key in critic_params:
+            actor_params[key] = critic_params[key]
+    if isinstance(actor_agent.network.params, flax.core.FrozenDict):
+        actor_params = flax.core.freeze(actor_params)
+    actor_agent = actor_agent.replace(network=actor_agent.network.replace(params=actor_params))
+    critic_hash = _tree_sha256(critic_params["modules_action_critic"])
+    installed_hash = _tree_sha256(actor_params["modules_action_critic"])
+    if critic_hash != installed_hash:
+        raise ValueError("replaced action critic does not match the 300k checkpoint")
+    if critic_hash != EXPECTED_CRITIC_SHA:
+        raise ValueError(f"300k action critic hash mismatch: {critic_hash}")
+    return actor_agent, flags, run_dir, data, critic_hash
+
+
+def _repo_state_gate() -> dict:
+    import subprocess
+
+    repositories = {
+        "root": (ROOT, "v2.1.1b"),
+        "qc": (ROOT / "third_party/qc", "graph-critic"),
+        "fql": (ROOT / "third_party/fql", ""),
+        "dqc": (ROOT / "third_party/dqc", "graph-critic"),
+    }
+    rows = {}
+    for name, (repo, branch) in repositories.items():
+        current = subprocess.check_output(["git", "-C", str(repo), "branch", "--show-current"], text=True).strip()
+        head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        dirty = bool(subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"], text=True).strip())
+        branch_ok = current == branch
+        rows[name] = {"path": str(repo), "branch": current, "head": head, "dirty": dirty,
+                      "passed": bool(branch_ok and not dirty)}
+    root_head = repositories["root"][0]
+    for path in ("third_party/qc", "third_party/fql", "third_party/dqc"):
+        pointer = subprocess.check_output(["git", "-C", str(root_head), "rev-parse", f"HEAD:{path}"],
+                                           text=True).strip()
+        actual = subprocess.check_output(["git", "-C", str(root_head / path), "rev-parse", "HEAD"],
+                                          text=True).strip()
+        rows[path] = {"root_pointer": pointer, "head": actual, "passed": pointer == actual}
+    rows["root_has_040e636"] = subprocess.run(
+        ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "040e636", "HEAD"],
+        check=False,
+    ).returncode == 0
+    rows["dqc_has_be94481"] = subprocess.run(
+        ["git", "-C", str(ROOT / "third_party/dqc"), "merge-base", "--is-ancestor", "be94481", "HEAD"],
+        check=False,
+    ).returncode == 0
+    rows["fql_is_e8cd16e"] = subprocess.check_output(
+        ["git", "-C", str(ROOT / "third_party/fql"), "rev-parse", "HEAD"], text=True
+    ).strip().startswith("e8cd16e")
+    rows["passed"] = bool(
+        all(rows[name]["passed"] for name in ("root", "qc", "fql", "dqc",
+                                              "third_party/qc", "third_party/fql", "third_party/dqc"))
+        and rows["root_has_040e636"] and rows["dqc_has_be94481"] and rows["fql_is_e8cd16e"]
+    )
+    return rows
+
+
+def stage_g0() -> int:
+    result = {"schema_version": "robomimic_v211b_g0_v1", "repositories": _repo_state_gate(),
+              "paths": {"source": str(SOURCE.resolve()), "subset": str(SUBSET.resolve()),
+                        "graph": str(GRAPH.resolve()), "run_root": str(RUN_ROOT.resolve())}}
+    if not result["repositories"]["passed"]:
+        _write(OUT / "gates/g0.json", result)
+        print(json.dumps(result, indent=2), flush=True)
+        return 4
+    required_graph = ("components.npy", "local_radii.npy", "node_rows.npy", "node_demos.npy",
+                      "cost_steps.npy", "graph_targets.npz", "graph_targets.json",
+                      "gsr_retrieval_weights.npy", "gsr_retrieval_weights.json")
+    missing = [name for name in required_graph if not (GRAPH / name).is_file()]
+    subset_hash = _sha_file(SUBSET) if SUBSET.is_file() else None
+    source_hash = _sha_file(SOURCE) if SOURCE.is_file() else None
+    weights_meta = json.loads((GRAPH / "gsr_retrieval_weights.json").read_text(encoding="utf-8")) \
+        if (GRAPH / "gsr_retrieval_weights.json").is_file() else {}
+    gsr = np.load(GRAPH / "gsr_retrieval_weights.npy", mmap_mode="r", allow_pickle=False) \
+        if (GRAPH / "gsr_retrieval_weights.npy").is_file() else None
+    gsr_hash = _array_sha(gsr) if gsr is not None else None
+    result.update({
+        "source_sha256": source_hash, "source_expected_sha256": EXPECTED_SOURCE,
+        "subset_sha256": subset_hash, "subset_expected_sha256": EXPECTED_SUBSET,
+        "graph_missing_files": missing, "gsr_weights_content_sha256": gsr_hash,
+        "gsr_weights_expected_sha256": EXPECTED_GSR,
+        "run_dir": None, "checkpoints": {},
+    })
+    if not missing and source_hash == EXPECTED_SOURCE and subset_hash == EXPECTED_SUBSET \
+            and gsr_hash == EXPECTED_GSR and weights_meta.get("weights_content_sha256") == EXPECTED_GSR:
+        actor, flags, run_dir, data, critic_hash = _load_agent()
+        actor_params = actor.ema_actor_params
+        actor_count = int(sum(np.prod(np.shape(leaf), dtype=np.int64)
+                              for leaf in jax.tree_util.tree_leaves(actor_params)))
+        result["run_dir"] = str(run_dir.resolve())
+        result["flags_actor_type"] = flags.get("agent", {}).get("actor_type")
+        result["actor_parameter_count"] = actor_count
+        result["actor_parameter_count_expected"] = EXPECTED_ACTOR_PARAMS
+        result["critic_300k_modules_action_critic_sha256"] = critic_hash
+        for step in (50_000, 300_000):
+            checkpoint = run_dir / f"params_{step}.pkl"
+            result["checkpoints"][str(step)] = {
+                "path": str(checkpoint.resolve()), "exists": checkpoint.is_file(),
+                "sha256": _sha_file(checkpoint),
+            }
+        result["passed"] = bool(
+            result["repositories"]["passed"] and source_hash == EXPECTED_SOURCE
+            and subset_hash == EXPECTED_SUBSET and not missing and gsr_hash == EXPECTED_GSR
+            and weights_meta.get("weights_content_sha256") == EXPECTED_GSR
+            and flags.get("agent", {}).get("actor_type") == "adaln_zero"
+            and actor_count == EXPECTED_ACTOR_PARAMS and critic_hash == EXPECTED_CRITIC_SHA
+            and all(item["exists"] for item in result["checkpoints"].values())
+        )
+        del actor, data
+    else:
+        result["passed"] = False
+    _write(OUT / "gates/g0.json", result)
+    print(json.dumps(result, indent=2), flush=True)
+    return 0 if result["passed"] else 4
+
+
+def _load_graph_and_data():
+    from utils.robomimic import load_robomimic_fields
+
+    fields, data = load_robomimic_fields("square", str(SUBSET), protocol="absorbing_goal", dataset_type="mh")
+    components = np.load(GRAPH / "components.npy", mmap_mode="r", allow_pickle=False)
+    radii = np.load(GRAPH / "local_radii.npy", mmap_mode="r", allow_pickle=False)
+    node_rows = np.load(GRAPH / "node_rows.npy", mmap_mode="r", allow_pickle=False)
+    node_demos = np.load(GRAPH / "node_demos.npy", mmap_mode="r", allow_pickle=False)
+    costs = np.load(GRAPH / "cost_steps.npy", mmap_mode="r", allow_pickle=False)
+    if components.shape[1] != 18 or radii.shape != (len(components), 6):
+        raise ValueError("unexpected v2.1b graph component/radius shape")
+    medians = np.median(np.asarray(radii), axis=0)
+    if np.any(~np.isfinite(medians)) or np.any(medians <= 0):
+        raise ValueError("v2.1b radii medians must be finite and positive")
+    node_loss = np.sum(np.log(np.asarray(radii, dtype=np.float64) / medians[None, :]), axis=1)
+    loss_threshold = float(np.quantile(node_loss, 0.25))
+    node_fine = node_loss <= loss_threshold
+    errors = {}
+    probe_n = min(512, len(node_rows))
+    probe_rows = np.asarray(node_rows[:probe_n], dtype=np.int64)
+    target = np.asarray(components[:probe_n], dtype=np.float64)
+    for order in ("xyzw", "wxyz"):
+        candidate = _component_state("square", np.asarray(data.observations[probe_rows]),
+                                     "xyzw", order)
+        errors[order] = float(np.mean(np.abs(candidate - target)))
+    eef_order = min(errors, key=errors.get)
+    if errors[eef_order] > 1e-5:
+        raise ValueError(f"could not match graph quaternion convention: {errors}")
+    return {
+        "fields": fields, "data": data, "components": components, "radii": radii,
+        "node_rows": node_rows, "node_demos": node_demos, "costs": costs,
+        "medians": medians, "node_loss": node_loss, "loss_threshold": loss_threshold,
+        "node_fine": node_fine, "eef_order": eef_order, "eef_order_errors": errors,
+    }
+
+
+def _map_components(query_components: np.ndarray, graph: dict, *, batch_size: int = 16) -> dict:
+    queries = np.asarray(query_components, dtype=np.float64)
+    nodes = graph["components"]
+    radii = graph["radii"]
+    costs = np.asarray(graph["costs"][graph["node_rows"]], dtype=np.float64)
+    count, node_count = len(queries), len(nodes)
+    nearest = np.empty(count, dtype=np.int64)
+    min_rho = np.empty(count, dtype=np.float64)
+    acceptable_cost = np.full(count, np.inf, dtype=np.float64)
+    for lo in range(0, count, batch_size):
+        hi = min(count, lo + batch_size)
+        block = queries[lo:hi]
+        x = np.concatenate((np.asarray(nodes), block), axis=0)
+        ids = np.arange(len(block), dtype=np.int64) + node_count
+        i = np.repeat(ids, node_count)
+        j = np.tile(np.arange(node_count, dtype=np.int64), len(block))
+        distances = _component_distances("square", x, i, j).reshape(len(block), node_count, 6)
+        rho = np.max(distances / radii[None, :, :], axis=2)
+        local_nearest = np.argmin(rho, axis=1)
+        rows = np.arange(len(block), dtype=np.int64)
+        nearest[lo:hi] = local_nearest
+        min_rho[lo:hi] = rho[rows, local_nearest]
+        accepted = rho <= 1.0
+        masked = np.where(accepted, costs[None, :], np.inf)
+        acceptable_cost[lo:hi] = np.min(masked, axis=1)
+    return {
+        "nearest_node": nearest, "min_rho": min_rho,
+        "graph_on": min_rho <= 1.0,
+        "acceptable_cost": acceptable_cost,
+        "fine_candidate": graph["node_fine"][nearest],
+        "mapped_node_loss": graph["node_loss"][nearest],
+        "start_cost": costs[nearest],
+    }
+
+
+def _map_observations(observations: np.ndarray, graph: dict, *, batch_size: int = 16) -> dict:
+    obs = np.asarray(observations, dtype=np.float64)
+    components = _component_state("square", obs, "xyzw", graph["eef_order"])
+    return _map_components(components, graph, batch_size=batch_size)
+
+
+def _success_info(info) -> bool:
+    if not isinstance(info, dict):
+        return False
+    if float(info.get("success", 0.0) or 0.0) > 0:
+        return True
+    return any(_success_info(value) for value in info.values() if isinstance(value, dict))
+
+
+def _make_env():
+    from utils.robomimic import make_robomimic_env
+
+    return make_robomimic_env("square", seed=0, dataset_type="mh", dataset_path=str(SUBSET))
+
+
+def _episode_npz(seed: int) -> Path:
+    return OUT / "rollouts" / f"episode_{seed}.npz"
+
+
+def stage_r1() -> int:
+    if not json.loads((OUT / "gates/g0.json").read_text(encoding="utf-8"))["passed"]:
+        raise RuntimeError("G0 must pass before R1")
+    import jax
+    import jax.numpy as jnp
+
+    actor, flags, run_dir, _, _ = _load_agent()
+    env = _make_env()
+    OUT.joinpath("rollouts").mkdir(parents=True, exist_ok=True)
+    summaries = []
+    try:
+        for seed in ROLLOUT_SEEDS:
+            obs, _ = env.reset(options={"seed": int(seed)})
+            key_stream = jax.random.PRNGKey(int(seed))
+            observation_rows, next_observation_rows, action_rows, success_rows = [], [], [], []
+            decision_obs, decision_states, decision_frames, decision_starts = [], [], [], []
+            done = False
+            info = {}
+            while not done and len(action_rows) < 400:
+                decision_obs.append(np.asarray(obs, dtype=np.float32).copy())
+                decision_states.append(np.asarray(env.env.get_state()["states"]).copy())
+                decision_frames.append(int(env.t))
+                decision_starts.append(len(action_rows))
+                key_stream, sample_key = jax.random.split(key_stream)
+                chunk = np.asarray(jax.device_get(actor.sample_actions(
+                    observations=jnp.asarray(obs, dtype=jnp.float32), goals=None,
+                    seed=sample_key, best_of_n_override=1,
+                )), dtype=np.float32).reshape(5, 7)
+                for action in chunk:
+                    if done or len(action_rows) >= 400:
+                        break
+                    action = np.clip(action, -1.0, 1.0).astype(np.float32)
+                    next_obs, reward, terminated, truncated, info = env.step(action)
+                    success = bool(float(reward) > 0.0 or _success_info(info))
+                    observation_rows.append(np.asarray(obs, dtype=np.float32))
+                    next_observation_rows.append(np.asarray(next_obs, dtype=np.float32))
+                    action_rows.append(action.copy())
+                    success_rows.append(success)
+                    obs = next_obs
+                    done = bool(terminated or truncated)
+            arrays = {
+                "observations": np.asarray(observation_rows, dtype=np.float32),
+                "next_observations": np.asarray(next_observation_rows, dtype=np.float32),
+                "actions": np.asarray(action_rows, dtype=np.float32),
+                "success": np.asarray(success_rows, dtype=np.bool_),
+                "decision_observations": np.asarray(decision_obs, dtype=np.float32),
+                "decision_states": np.asarray(decision_states),
+                "decision_wrapper_frames": np.asarray(decision_frames, dtype=np.int32),
+                "decision_action_starts": np.asarray(decision_starts, dtype=np.int32),
+                "reset_seed": np.asarray(seed, dtype=np.int32),
+                "checkpoint_step": np.asarray(50_000, dtype=np.int32),
+                "horizon": np.asarray(400, dtype=np.int32),
+            }
+            np.savez_compressed(_episode_npz(seed), **arrays)
+            summary = {
+                "reset_seed": int(seed), "frames": len(action_rows),
+                "success": bool(any(success_rows)), "success_frames": int(sum(success_rows)),
+                "decision_states": len(decision_frames), "npz": str(_episode_npz(seed).relative_to(ROOT)),
+            }
+            summaries.append(summary)
+            print(json.dumps(summary, sort_keys=True), flush=True)
+    finally:
+        env.close()
+    record = {
+        "schema_version": "robomimic_v211b_r1_v1", "checkpoint_step": 50_000,
+        "critic_step": 300_000, "critic_sha256": _tree_sha256(actor.network.params["modules_action_critic"]),
+        "actor_type": flags.get("agent", {}).get("actor_type"), "run_dir": str(run_dir.resolve()),
+        "seeds": list(ROLLOUT_SEEDS), "episodes": summaries,
+        "episode_count": len(summaries), "success_count": int(sum(row["success"] for row in summaries)),
+        "success_rate": float(np.mean([row["success"] for row in summaries])) if summaries else None,
+    }
+    _write(OUT / "rollouts/r1.json", record)
+    return 0 if len(summaries) == 50 else 4
+
+
+def _demo_nodes(graph: dict, *, outside_quality: set[str] | None = None,
+                max_frame: int | None = 375) -> list[dict]:
+    data = graph["data"]
+    names = list(data.demo_names)
+    offsets = np.asarray(data.demo_offsets, dtype=np.int64)
+    with h5py.File(SOURCE, "r") as source:
+        with h5py.File(SUBSET, "r") as subset:
+            subset_names = {name for name in subset["data"].keys()}
+        quality = {}
+        masks = {q: [x.decode("utf-8") if isinstance(x, bytes) else str(x)
+                     for x in source[f"mask/{q}"][:]] for q in ("better", "okay", "worse")}
+        for q, ids in masks.items():
+            quality.update({name: q for name in ids})
+        rows = []
+        for node_idx, (row_raw, demo_raw) in enumerate(zip(graph["node_rows"], graph["node_demos"], strict=True)):
+            row, demo = int(row_raw), int(demo_raw)
+            name = names[demo]
+            frame = row - int(offsets[demo])
+            if max_frame is not None and frame > max_frame:
+                continue
+            if outside_quality is not None and (name in subset_names or quality.get(name) not in outside_quality):
+                continue
+            rows.append({
+                "node_index": node_idx, "row": row, "demo_index": demo, "demo": name,
+                "frame": frame, "quality": quality.get(name),
+            })
+    return rows
+
+
+def _demo_state(demo: str, frame: int) -> np.ndarray:
+    with h5py.File(SOURCE, "r") as source:
+        states = source[f"data/{demo}/states"]
+        if frame < 0 or frame >= len(states):
+            raise IndexError(f"{demo} state frame {frame} outside {len(states)} saved simulator states")
+        return np.asarray(states[frame])
+
+
+def _rollout_decisions(*, max_frame: int | None = 375):
+    rows = []
+    for seed in ROLLOUT_SEEDS:
+        path = _episode_npz(seed)
+        with np.load(path, allow_pickle=False) as episode:
+            observations = np.asarray(episode["decision_observations"], dtype=np.float32)
+            states = np.asarray(episode["decision_states"])
+            frames = np.asarray(episode["decision_wrapper_frames"], dtype=np.int32)
+            starts = np.asarray(episode["decision_action_starts"], dtype=np.int32)
+            success = np.asarray(episode["success"], dtype=np.bool_)
+            for idx in range(len(frames)):
+                if max_frame is not None and int(frames[idx]) > max_frame:
+                    continue
+                rows.append({
+                    "seed": int(seed), "unit": f"episode_{seed}", "decision_index": int(idx),
+                    "frame": int(frames[idx]), "action_start": int(starts[idx]),
+                    "observation": observations[idx].copy(), "sim_state": states[idx].copy(),
+                    "episode_success": bool(np.any(success)),
+                })
+    return rows
+
+
+def _require_gates(*names: str) -> None:
+    for name in names:
+        path = OUT / "gates" / f"{name.lower()}.json"
+        if not path.is_file() or not json.loads(path.read_text(encoding="utf-8")).get("passed", False):
+            raise RuntimeError(f"{name} must pass before this stage")
+
+
+def stage_g1() -> int:
+    _require_gates("G0")
+    graph = _load_graph_and_data()
+    rollout_rows = _rollout_decisions()
+    eligible = []
+    for row in rollout_rows:
+        path = _episode_npz(row["seed"])
+        with np.load(path, allow_pickle=False) as episode:
+            if row["action_start"] + 5 <= len(episode["actions"]):
+                eligible.append(row)
+    if len(eligible) < 20:
+        raise RuntimeError(f"G1 requires 20 rollout decisions with five recorded actions; found {len(eligible)}")
+    rng = np.random.default_rng(0)
+    selected_roll = [eligible[i] for i in rng.permutation(len(eligible))[:20]]
+    rng_demo = np.random.default_rng(0)
+    all_demo = _demo_nodes(graph, max_frame=None)
+    selected_demo = [all_demo[i] for i in rng_demo.permutation(len(all_demo))[:20]]
+    env = _make_env()
+    rollout_errors, demo_errors = [], []
+    try:
+        for row in selected_roll:
+            with np.load(_episode_npz(row["seed"]), allow_pickle=False) as episode:
+                actions = np.asarray(episode["actions"], dtype=np.float32)
+                expected_obs = np.asarray(episode["observations"], dtype=np.float32)
+                expected_next = np.asarray(episode["next_observations"], dtype=np.float32)
+                start = row["action_start"]
+                env.env.reset_to({"states": row["sim_state"]})
+                env.t = int(row["frame"])
+                obs = np.asarray(env.get_observation(), dtype=np.float32)
+                error = float(np.max(np.abs(obs - expected_obs[start])))
+                for step in range(5):
+                    obs, _, terminated, truncated, _ = env.step(actions[start + step])
+                    replay_obs = np.asarray(obs, dtype=np.float32)
+                    error = max(error, float(np.max(np.abs(replay_obs - expected_next[start + step]))))
+                    if (terminated or truncated) and step < 4:
+                        raise RuntimeError("rollout replay terminated before five recorded actions")
+                rollout_errors.append(error)
+        with h5py.File(SOURCE, "r") as source:
+            for row in selected_demo:
+                sim_state = np.asarray(source[f"data/{row['demo']}/states"][row["frame"]])
+                expected = np.asarray(graph["data"].observations[row["row"]], dtype=np.float32)
+                env.env.reset_to({"states": sim_state})
+                env.t = int(row["frame"])
+                actual = np.asarray(env.get_observation(), dtype=np.float32)
+                demo_errors.append(float(np.max(np.abs(actual - expected))))
+    finally:
+        env.close()
+    result = {
+        "schema_version": "robomimic_v211b_g1_v1",
+        "rollout_decisions_tested": len(rollout_errors),
+        "rollout_max_abs_observation_error": max(rollout_errors, default=0.0),
+        "rollout_limit": 1e-5,
+        "demo_nodes_tested": len(demo_errors),
+        "demo_max_abs_observation_error": max(demo_errors, default=0.0),
+        "demo_limit": 1e-4,
+    }
+    result["passed"] = bool(
+        len(rollout_errors) == 20 and len(demo_errors) == 20
+        and result["rollout_max_abs_observation_error"] <= result["rollout_limit"]
+        and result["demo_max_abs_observation_error"] <= result["demo_limit"]
+    )
+    _write(OUT / "gates/g1.json", result)
+    print(json.dumps(result, indent=2), flush=True)
+    return 0 if result["passed"] else 4
+
+
+def _actor_candidates(agent, observation: np.ndarray, sample_key, count: int = 8) -> np.ndarray:
+    obs = jnp.asarray(observation, dtype=jnp.float32)
+    keys = jax.random.split(sample_key, count)
+    action_dim = int(agent.config.get("actor_action_dim", agent.config["ac_action_dim"]))
+    noises = jax.vmap(lambda key: jax.random.normal(key, (action_dim,)))(keys)
+    obs_batch = jnp.broadcast_to(obs, (count, *obs.shape))
+    actor_params = agent.network.params
+    if agent.config.get("actor_type", "flow") == "adaln_zero":
+        actor_params = {**agent.network.params, "modules_actor_bc": agent.ema_actor_params}
+    actions = agent.compute_flow_actions(obs_batch, noises, actor_params=actor_params)
+    actions = np.asarray(jax.device_get(actions), dtype=np.float32)
+    return actions[:, :35]
+
+
+def _critic_scores(agent, observation: np.ndarray, candidates: np.ndarray) -> np.ndarray:
+    observation_j = jnp.asarray(observation, dtype=jnp.float32)
+    actions_j = jnp.asarray(candidates, dtype=jnp.float32)
+
+    def score(action):
+        heads = agent.network.select("action_critic")(
+            observation_j, goals=None, actions=action[..., :int(agent.config["ac_action_dim"])]
+        )
+        return jnp.mean(heads, axis=0)
+
+    scores = jax.vmap(score)(actions_j)
+    return np.asarray(jax.device_get(scores), dtype=np.float64).reshape(len(candidates), -1).mean(axis=1)
+
+
+def _sample_one_chunk(agent, observation: np.ndarray, key) -> np.ndarray:
+    chunk = np.asarray(jax.device_get(agent.sample_actions(
+        observations=jnp.asarray(observation, dtype=jnp.float32),
+        goals=None, seed=key, best_of_n_override=1,
+    )), dtype=np.float32)
+    return chunk.reshape(5, 7)
+
+
+def _simulate_candidate(env, agent, sim_state: np.ndarray, frame: int, action35: np.ndarray,
+                        continuation_keys: list, graph: dict) -> dict:
+    original_limit = int(env.max_episode_length)
+    env.max_episode_length = max(original_limit, int(frame) + 26)
+    try:
+        env.env.reset_to({"states": np.asarray(sim_state)})
+        env.t = int(frame)
+        obs = np.asarray(env.get_observation(), dtype=np.float32)
+        success = False
+        executed = 0
+        done = False
+        for action in np.asarray(action35, dtype=np.float32).reshape(5, 7):
+            obs, reward, terminated, truncated, info = env.step(action)
+            executed += 1
+            success = bool(float(reward) > 0.0 or _success_info(info))
+            done = bool(terminated or truncated)
+            if success:
+                break
+            if truncated:
+                raise RuntimeError("counterfactual branch truncated inside its 25-frame horizon")
+        if not success:
+            for key in continuation_keys:
+                chunk = _sample_one_chunk(agent, obs, key)
+                for action in chunk:
+                    obs, reward, terminated, truncated, info = env.step(action)
+                    executed += 1
+                    success = bool(float(reward) > 0.0 or _success_info(info))
+                    done = bool(terminated or truncated)
+                    if success:
+                        break
+                    if truncated:
+                        raise RuntimeError("counterfactual branch truncated inside its 25-frame horizon")
+                if success:
+                    break
+        final_sim_state = np.asarray(env.env.get_state()["states"]).copy()
+        mapped = _map_observations(np.asarray(obs, dtype=np.float32)[None, :], graph, batch_size=1)
+        final_rho = float(mapped["min_rho"][0])
+        label = bool(success or final_rho <= 1.0)
+        return {
+            "label": label, "success": success, "executed_frames": executed,
+            "observation": np.asarray(obs, dtype=np.float32).copy(),
+            "sim_state": final_sim_state, "min_rho": final_rho,
+            "nearest_node": int(mapped["nearest_node"][0]),
+            "final_cost": float(mapped["acceptable_cost"][0]),
+            "truncated": bool(done and not success and executed < 25),
+        }
+    finally:
+        env.max_episode_length = original_limit
+
+
+def _split_units(demo_names: list[str], rollout_seeds: list[int]) -> dict:
+    demo_rng = np.random.default_rng(0)
+    demo_perm = demo_rng.permutation(len(demo_names))
+    demo_train = {demo_names[int(i)] for i in demo_perm[:90]}
+    demo_val = {demo_names[int(i)] for i in demo_perm[90:120]}
+    demo_test = {demo_names[int(i)] for i in demo_perm[120:150]}
+    roll_rng = np.random.default_rng(0)
+    roll_perm = roll_rng.permutation(len(rollout_seeds))
+    roll_train = {rollout_seeds[int(i)] for i in roll_perm[:30]}
+    roll_val = {rollout_seeds[int(i)] for i in roll_perm[30:40]}
+    roll_test = {rollout_seeds[int(i)] for i in roll_perm[40:50]}
+    splits = {"demo_train": sorted(demo_train), "demo_val": sorted(demo_val),
+              "demo_test": sorted(demo_test), "rollout_train": sorted(roll_train),
+              "rollout_val": sorted(roll_val), "rollout_test": sorted(roll_test)}
+    return splits
+
+
+def stage_g2() -> int:
+    _require_gates("G0", "G1")
+    actor, _, _, data, _ = _load_agent()
+    graph = _load_graph_and_data()
+    demo_rows = _demo_nodes(graph)
+    roll_rows = _rollout_decisions()
+    if len(demo_rows) < 4 or len(roll_rows) < 4:
+        raise RuntimeError("G2 requires at least four demonstration and four rollout states")
+    chosen = []
+    for rows, source, n in ((demo_rows, "demo", 4), (roll_rows, "rollout", 4)):
+        ids = np.random.default_rng(0).permutation(len(rows))[:n]
+        for idx in ids:
+            row = rows[int(idx)]
+            if source == "demo":
+                sim_state = _demo_state(row["demo"], row["frame"])
+                obs = np.asarray(data.observations[row["row"]], dtype=np.float32)
+                frame = row["frame"]
+                identity = f"{row['demo']}:{row['frame']}"
+            else:
+                sim_state = row["sim_state"]
+                obs = row["observation"]
+                frame = row["frame"]
+                identity = f"episode_{row['seed']}:{row['decision_index']}"
+            chosen.append({"source": source, "identity": identity, "sim_state": sim_state,
+                           "observation": obs, "frame": int(frame)})
+    env = _make_env()
+    max_action_error = 0.0
+    deterministic_state_error = 0.0
+    labels_equal = True
+    try:
+        for state_index, row in enumerate(chosen):
+            base_key = jax.random.fold_in(jax.random.PRNGKey(0), state_index)
+            candidates = _actor_candidates(actor, row["observation"], base_key, count=8)
+            scores = _critic_scores(actor, row["observation"], candidates)
+            selected = int(np.argmax(scores))
+            dqc_selected = np.asarray(jax.device_get(actor.sample_actions(
+                observations=jnp.asarray(row["observation"], dtype=jnp.float32), goals=None,
+                seed=base_key, best_of_n_override=8,
+            )), dtype=np.float32).reshape(-1)[:35]
+            max_action_error = max(max_action_error, float(np.max(np.abs(candidates[selected] - dqc_selected))))
+            cont_root = jax.random.fold_in(jax.random.PRNGKey(123), state_index)
+            cont_keys = list(jax.random.split(cont_root, 4))
+            first = _simulate_candidate(env, actor, row["sim_state"], row["frame"],
+                                        candidates[selected], cont_keys, graph)
+            second = _simulate_candidate(env, actor, row["sim_state"], row["frame"],
+                                         candidates[selected], cont_keys, graph)
+            delta = float(np.max(np.abs(first["sim_state"] - second["sim_state"])))
+            deterministic_state_error = max(deterministic_state_error, delta)
+            labels_equal = labels_equal and first["label"] == second["label"]
+    finally:
+        env.close()
+    result = {
+        "schema_version": "robomimic_v211b_g2_v1", "states_tested": len(chosen),
+        "state_sources": [row["source"] for row in chosen],
+        "candidate_selected_action_max_abs_error": max_action_error,
+        "candidate_action_limit": 1e-6,
+        "repeat_final_sim_state_max_abs_error": deterministic_state_error,
+        "repeat_state_limit": 1e-6, "repeat_labels_equal": bool(labels_equal),
+    }
+    result["passed"] = bool(
+        len(chosen) == 8 and max_action_error <= 1e-6
+        and deterministic_state_error <= 1e-6 and labels_equal
+    )
+    _write(OUT / "gates/g2.json", result)
+    print(json.dumps(result, indent=2), flush=True)
+    return 0 if result["passed"] else 4
+
+
+def stage_g3() -> int:
+    _require_gates("G0", "G1", "G2")
+    demo_names = sorted(_load_graph_and_data()["data"].demo_names,
+                        key=lambda name: int(name.removeprefix("demo_")))
+    splits = _split_units(demo_names, list(ROLLOUT_SEEDS))
+    demo_sets = [set(splits[f"demo_{name}"]) for name in ("train", "val", "test")]
+    rollout_sets = [set(splits[f"rollout_{name}"]) for name in ("train", "val", "test")]
+    demo_disjoint = all(not (demo_sets[i] & demo_sets[j]) for i in range(3) for j in range(i + 1, 3))
+    rollout_disjoint = all(not (rollout_sets[i] & rollout_sets[j]) for i in range(3)
+                           for j in range(i + 1, 3))
+    prior_seeds = set(range(0, 50)) | set(range(1000, 1050)) | set(range(2000, 2050))
+    overlap = sorted(set(ROLLOUT_SEEDS) & prior_seeds)
+    result = {
+        "schema_version": "robomimic_v211b_g3_v1", "demo_split_counts": [len(x) for x in demo_sets],
+        "rollout_split_counts": [len(x) for x in rollout_sets],
+        "demo_splits_disjoint": demo_disjoint, "rollout_splits_disjoint": rollout_disjoint,
+        "rollout_seeds": list(ROLLOUT_SEEDS), "prior_seed_overlap": overlap,
+        "splits": splits,
+        "passed": bool(demo_disjoint and rollout_disjoint and not overlap
+                       and [len(x) for x in demo_sets] == [90, 30, 30]
+                       and [len(x) for x in rollout_sets] == [30, 10, 10]),
+    }
+    _write(OUT / "gates/g3.json", result)
+    print(json.dumps({k: v for k, v in result.items() if k != "splits"}, indent=2), flush=True)
+    return 0 if result["passed"] else 4
+
+
+def _source_quality_and_subset() -> tuple[dict, set[str]]:
+    with h5py.File(SOURCE, "r") as source, h5py.File(SUBSET, "r") as subset:
+        subset_names = {name for name in subset["data"].keys()}
+        quality = {}
+        for q in ("better", "okay", "worse"):
+            values = [x.decode("utf-8") if isinstance(x, bytes) else str(x)
+                      for x in source[f"mask/{q}"][:]]
+            quality.update({name: q for name in values})
+    return quality, subset_names
+
+
+def _outside_demo_decisions() -> tuple[list[np.ndarray], list[dict]]:
+    quality, subset_names = _source_quality_and_subset()
+    observations, rows = [], []
+    with h5py.File(SOURCE, "r") as source:
+        demos = sorted(source["data"].keys(), key=lambda name: int(name.removeprefix("demo_")))
+        for name in demos:
+            if name in subset_names or quality.get(name) not in {"okay", "better"}:
+                continue
+            group = source[f"data/{name}"]
+            frames = np.arange(0, len(group["actions"]), 5, dtype=np.int64)
+            if not len(frames):
+                continue
+            obs = np.concatenate(
+                [np.asarray(group[f"obs/{key}"][frames], dtype=np.float32) for key in OBS_KEYS],
+                axis=-1,
+            )
+            for frame, observation in zip(frames, obs, strict=True):
+                rows.append({"demo": name, "frame": int(frame), "quality": quality[name]})
+                observations.append(observation)
+    return observations, rows
+
+
+def _fraction_record(mask: np.ndarray) -> dict:
+    mask = np.asarray(mask, dtype=bool)
+    return {
+        "state_count": int(len(mask)), "graph_on_count": int(np.count_nonzero(mask)),
+        "graph_on_fraction": float(np.mean(mask)) if len(mask) else None,
+    }
+
+
+def stage_e1() -> int:
+    _require_gates("G0", "G1", "G2", "G3")
+    graph = _load_graph_and_data()
+    outside_obs, outside_rows = _outside_demo_decisions()
+    outside_map = _map_observations(np.asarray(outside_obs, dtype=np.float32), graph)
+    rollout_rows = _rollout_decisions(max_frame=None)
+    rollout_obs = np.asarray([row["observation"] for row in rollout_rows], dtype=np.float32)
+    rollout_map = _map_observations(rollout_obs, graph)
+    success_mask = np.asarray([row["episode_success"] for row in rollout_rows], dtype=bool)
+    r1 = json.loads((OUT / "rollouts/r1.json").read_text(encoding="utf-8"))
+    all_min_rho = np.asarray(rollout_map["min_rho"], dtype=np.float64)
+    result = {
+        "schema_version": "robomimic_v211b_e1_v1",
+        "groups": {
+            "subset_outside_okay_better_demos": _fraction_record(outside_map["graph_on"]),
+            "r1_success_episodes": _fraction_record(rollout_map["graph_on"][success_mask]),
+            "r1_failed_episodes": _fraction_record(rollout_map["graph_on"][~success_mask]),
+        },
+        "outside_okay_better_demo_count": len({row["demo"] for row in outside_rows}),
+        "r1_decision_states": len(rollout_rows),
+        "r1_min_rho_p10_p50_p90": [float(x) for x in np.quantile(all_min_rho, [0.1, 0.5, 0.9])],
+        "r1_fine_candidate_count": int(np.count_nonzero(rollout_map["fine_candidate"])),
+        "r1_fine_candidate_fraction": float(np.mean(rollout_map["fine_candidate"]))
+        if len(rollout_rows) else None,
+        "r1_n1_successes": int(r1["success_count"]),
+        "r1_n1_episodes": int(r1["episode_count"]),
+        "r1_n1_success_rate": r1["success_rate"],
+    }
+    _write(OUT / "e1.json", result)
+    print(json.dumps(result, indent=2), flush=True)
+    return 0
+
+
+def stage_select() -> int:
+    _require_gates("G0", "G1", "G2", "G3")
+    if not (OUT / "e1.json").is_file():
+        raise RuntimeError("E1 must complete before state selection")
+    graph = _load_graph_and_data()
+    splits = _split_units(sorted(graph["data"].demo_names,
+                                 key=lambda name: int(name.removeprefix("demo_"))),
+                          list(ROLLOUT_SEEDS))
+    demo_split = {name: label for label in ("train", "val", "test")
+                  for name in splits[f"demo_{label}"]}
+    roll_split = {int(seed): label for label in ("train", "val", "test")
+                  for seed in splits[f"rollout_{label}"]}
+    demo_pool = _demo_nodes(graph)
+    demo_obs = np.asarray([graph["data"].observations[row["row"]] for row in demo_pool], dtype=np.float32)
+    demo_map = _map_observations(demo_obs, graph)
+    roll_pool = _rollout_decisions()
+    roll_obs = np.asarray([row["observation"] for row in roll_pool], dtype=np.float32)
+    roll_map = _map_observations(roll_obs, graph)
+    pools = {
+        "D-P": [("demo", i) for i, row in enumerate(demo_pool) if graph["node_fine"][row["node_index"]]],
+        "D-C": [("demo", i) for i, row in enumerate(demo_pool) if not graph["node_fine"][row["node_index"]]],
+        "R-P": [("rollout", i) for i in range(len(roll_pool)) if roll_map["fine_candidate"][i]],
+        "R-C": [("rollout", i) for i in range(len(roll_pool)) if not roll_map["fine_candidate"][i]],
+    }
+    rng = np.random.default_rng(0)
+    selected = []
+    pool_sizes = {}
+    for group_name in GROUP_ORDER:
+        pool = pools[group_name]
+        order = rng.permutation(len(pool))
+        count = min(GROUP_COUNTS[group_name], len(pool))
+        pool_sizes[group_name] = {"available": len(pool), "requested": GROUP_COUNTS[group_name],
+                                  "selected": count}
+        for pos in order[:count]:
+            source, idx = pool[int(pos)]
+            if source == "demo":
+                row = demo_pool[idx]
+                mapped = {
+                    key: value[idx] for key, value in demo_map.items()
+                }
+                selected.append({
+                    "group": group_name, "source": "demo", "unit": row["demo"],
+                    "frame": row["frame"], "source_id": f"{row['demo']}:{row['frame']}",
+                    "observation": demo_obs[idx].copy(), "node_index": row["node_index"],
+                    "mapped_node": int(mapped["nearest_node"]), "min_rho": float(mapped["min_rho"]),
+                    "fine_candidate": bool(mapped["fine_candidate"]),
+                    "start_cost": float(mapped["start_cost"])
+                    if np.isfinite(mapped["start_cost"]) else None,
+                    "split": demo_split[row["demo"]],
+                    "demo": row["demo"],
+                })
+            else:
+                row = roll_pool[idx]
+                selected.append({
+                    "group": group_name, "source": "rollout", "unit": row["unit"],
+                    "frame": row["frame"], "source_id": f"episode_{row['seed']}:{row['decision_index']}",
+                    "observation": row["observation"].copy(), "sim_state": row["sim_state"].copy(),
+                    "node_index": -1, "mapped_node": int(roll_map["nearest_node"][idx]),
+                    "min_rho": float(roll_map["min_rho"][idx]),
+                    "fine_candidate": bool(roll_map["fine_candidate"][idx]),
+                    "start_cost": float(roll_map["start_cost"][idx])
+                    if np.isfinite(roll_map["start_cost"][idx]) else None,
+                    "split": roll_split[int(row["seed"])], "seed": int(row["seed"]),
+                    "decision_index": int(row["decision_index"]),
+                })
+    if not selected:
+        raise RuntimeError("state selection produced no states")
+    with h5py.File(SOURCE, "r") as source:
+        for row in selected:
+            if row["source"] == "demo":
+                states = source[f"data/{row['demo']}/states"]
+                frame = int(row["frame"])
+                if frame < 0 or frame >= len(states):
+                    raise IndexError(f"{row['demo']} simulator state frame {frame} outside saved range")
+                row["sim_state"] = np.asarray(states[frame])
+    state_shape = np.asarray(selected[0]["sim_state"]).shape
+    if any(np.asarray(row["sim_state"]).shape != state_shape for row in selected):
+        raise ValueError("selected simulator states have inconsistent shapes")
+    OUT.joinpath("states").mkdir(parents=True, exist_ok=True)
+    state_path = OUT / "states/simulator_states.npy"
+    obs_path = OUT / "states/observations.npy"
+    state_mm = np.lib.format.open_memmap(state_path, mode="w+", dtype=np.asarray(selected[0]["sim_state"]).dtype,
+                                         shape=(len(selected), *state_shape))
+    obs_mm = np.lib.format.open_memmap(obs_path, mode="w+", dtype=np.float32, shape=(len(selected), 23))
+    manifest_rows = []
+    for index, row in enumerate(selected):
+        state_mm[index] = row["sim_state"]
+        obs_mm[index] = row["observation"]
+        manifest_rows.append({key: value for key, value in row.items()
+                              if key not in {"sim_state", "observation"}})
+    state_mm.flush()
+    obs_mm.flush()
+    manifest = {
+        "schema_version": "robomimic_v211b_selected_states_v1",
+        "state_count": len(selected), "groups": pool_sizes,
+        "group_counts_selected": {name: sum(row["group"] == name for row in selected)
+                                  for name in GROUP_ORDER},
+        "demo_split_counts": [90, 30, 30], "rollout_split_counts": [30, 10, 10],
+        "split_seed": 0, "loss_threshold": graph["loss_threshold"],
+        "state_arrays": {"simulator_states": str(state_path.relative_to(ROOT)),
+                         "observations": str(obs_path.relative_to(ROOT))},
+        "states": manifest_rows,
+    }
+    _write(OUT / "states/manifest.json", manifest)
+    print(json.dumps({key: value for key, value in manifest.items() if key != "states"},
+                     indent=2), flush=True)
+    return 0
+
+
+def _counterfactual_summary(manifest: dict, labels: np.ndarray, scores: np.ndarray,
+                            selected: np.ndarray, min_rho: np.ndarray, start_cost: np.ndarray,
+                            final_cost: np.ndarray, noise_indices: np.ndarray,
+                            noise_original: np.ndarray, noise_alt: np.ndarray) -> dict:
+    noise_by_index = {int(index): bool(original != alternate)
+                      for index, original, alternate in zip(noise_indices, noise_original, noise_alt, strict=True)}
+    rows = []
+    for group_name in GROUP_ORDER:
+        ids = np.asarray([i for i, row in enumerate(manifest["states"]) if row["group"] == group_name],
+                         dtype=np.int64)
+        state_labels = labels[ids]
+        confirmed = np.any(state_labels, axis=1) & np.any(~state_labels, axis=1)
+        confirmed_ids = ids[confirmed]
+        critic_fail = [not bool(labels[index, selected[index]]) for index in confirmed_ids]
+        random_fail = [1.0 - float(np.mean(labels[index])) for index in confirmed_ids]
+        row_noise = [noise_by_index[index] for index in ids if index in noise_by_index]
+        positive_cost_increases = int(np.count_nonzero(
+            (labels[ids] == 1) & np.isfinite(final_cost[ids])
+            & (final_cost[ids] > start_cost[ids, None])
+        ))
+        rows.append({
+            "group": group_name, "state_count": int(len(ids)),
+            "candidate_mean_y": float(np.mean(labels[ids])) if len(ids) else None,
+            "confirmed_count": int(np.count_nonzero(confirmed)),
+            "confirmed_fraction": float(np.mean(confirmed)) if len(ids) else None,
+            "all_success_count": int(np.count_nonzero(np.all(state_labels, axis=1))),
+            "all_success_fraction": float(np.mean(np.all(state_labels, axis=1))) if len(ids) else None,
+            "all_failure_count": int(np.count_nonzero(np.all(~state_labels, axis=1))),
+            "all_failure_fraction": float(np.mean(np.all(~state_labels, axis=1))) if len(ids) else None,
+            "critic_selected_failure_count": int(np.count_nonzero(critic_fail)),
+            "critic_selected_failure_rate_confirmed": float(np.mean(critic_fail)) if critic_fail else None,
+            "random_failure_rate_confirmed": float(np.mean(random_fail)) if random_fail else None,
+            "y1_cost_increase_candidate_count": positive_cost_increases,
+            "noise_rerun_count": len(row_noise),
+            "noise_label_changed_count": int(sum(row_noise)),
+            "noise_label_changed_fraction": float(np.mean(row_noise)) if row_noise else None,
+        })
+    return {"groups": rows}
+
+
+def stage_counterfactual() -> int:
+    _require_gates("G0", "G1", "G2", "G3")
+    manifest_path = OUT / "states/manifest.json"
+    if not manifest_path.is_file():
+        raise RuntimeError("state selection must complete before counterfactual")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    states = np.load(OUT / manifest["state_arrays"]["simulator_states"], mmap_mode="r", allow_pickle=False)
+    observations = np.load(OUT / manifest["state_arrays"]["observations"], mmap_mode="r", allow_pickle=False)
+    actor, _, _, _, _ = _load_agent()
+    graph = _load_graph_and_data()
+    env = _make_env()
+    count = len(manifest["states"])
+    candidates_out = np.empty((count, 8, 35), dtype=np.float32)
+    scores_out = np.empty((count, 8), dtype=np.float64)
+    labels_out = np.zeros((count, 8), dtype=np.bool_)
+    success_out = np.zeros((count, 8), dtype=np.bool_)
+    rho_out = np.full((count, 8), np.inf, dtype=np.float64)
+    final_cost_out = np.full((count, 8), np.inf, dtype=np.float64)
+    frames_out = np.zeros((count, 8), dtype=np.int16)
+    selected_out = np.zeros(count, dtype=np.int8)
+    noise_indices, noise_original, noise_alt = [], [], []
+    try:
+        for index, row in enumerate(manifest["states"]):
+            candidate_key = jax.random.fold_in(jax.random.PRNGKey(0), index)
+            candidates = _actor_candidates(actor, observations[index], candidate_key, count=8)
+            scores = _critic_scores(actor, observations[index], candidates)
+            chosen = int(np.argmax(scores))
+            candidates_out[index] = candidates
+            scores_out[index] = scores
+            selected_out[index] = chosen
+            continuation_root = jax.random.fold_in(jax.random.PRNGKey(91), index)
+            continuation_keys = list(jax.random.split(continuation_root, 4))
+            for candidate_index in range(8):
+                result = _simulate_candidate(
+                    env, actor, states[index], int(row["frame"]), candidates[candidate_index],
+                    continuation_keys, graph,
+                )
+                labels_out[index, candidate_index] = result["label"]
+                success_out[index, candidate_index] = result["success"]
+                rho_out[index, candidate_index] = result["min_rho"]
+                final_cost_out[index, candidate_index] = result["final_cost"]
+                frames_out[index, candidate_index] = result["executed_frames"]
+            if index % 10 == 0 or index + 1 == count:
+                print(json.dumps({"state": index + 1, "total_states": count,
+                                  "group": row["group"], "critic_candidate": chosen,
+                                  "positive_labels": int(np.count_nonzero(labels_out[index]))},
+                                 sort_keys=True), flush=True)
+        confirmed = np.any(labels_out, axis=1) & np.any(~labels_out, axis=1)
+        confirmed_ids = np.flatnonzero(confirmed)[:50]
+        for index in confirmed_ids:
+            row = manifest["states"][int(index)]
+            alt_root = jax.random.fold_in(jax.random.PRNGKey(177), int(index))
+            alt_keys = list(jax.random.split(alt_root, 4))
+            repeated = _simulate_candidate(
+                env, actor, states[index], int(row["frame"]), candidates_out[index, 0],
+                alt_keys, graph,
+            )
+            noise_indices.append(int(index))
+            noise_original.append(bool(labels_out[index, 0]))
+            noise_alt.append(bool(repeated["label"]))
+    finally:
+        env.close()
+    start_cost = np.asarray([
+        float(row["start_cost"]) if row["start_cost"] is not None else np.inf
+        for row in manifest["states"]
+    ], dtype=np.float64)
+    summary = _counterfactual_summary(
+        manifest, labels_out, scores_out, selected_out, rho_out, start_cost, final_cost_out,
+        np.asarray(noise_indices, dtype=np.int32), np.asarray(noise_original, dtype=np.bool_),
+        np.asarray(noise_alt, dtype=np.bool_),
+    )
+    np.savez_compressed(
+        OUT / "counterfactual.npz",
+        candidate_actions=candidates_out, critic_scores=scores_out, labels=labels_out,
+        success=success_out, min_rho=rho_out, start_cost=start_cost,
+        final_cost=final_cost_out, executed_frames=frames_out,
+        critic_selected_index=selected_out, noise_state_indices=np.asarray(noise_indices, dtype=np.int32),
+        noise_original_label=np.asarray(noise_original, dtype=np.bool_),
+        noise_alternate_label=np.asarray(noise_alt, dtype=np.bool_),
+    )
+    result = {
+        "schema_version": "robomimic_v211b_counterfactual_v1",
+        "state_count": count, "candidate_count_per_state": 8,
+        "candidate_rows": int(count * 8), "noise_states_checked": len(noise_indices),
+        **summary,
+    }
+    _write(OUT / "counterfactual.json", result)
+    print(json.dumps(result, indent=2), flush=True)
+    return 0
+
+
+def _auc(labels: np.ndarray, scores: np.ndarray) -> float | None:
+    y = np.asarray(labels, dtype=np.int8)
+    p = np.asarray(scores, dtype=np.float64)
+    positive = y == 1
+    negative = y == 0
+    n_pos, n_neg = int(np.count_nonzero(positive)), int(np.count_nonzero(negative))
+    if n_pos == 0 or n_neg == 0:
+        return None
+    order = np.argsort(p, kind="mergesort")
+    sorted_scores = p[order]
+    ranks = np.empty(len(p), dtype=np.float64)
+    start = 0
+    while start < len(p):
+        stop = start + 1
+        while stop < len(p) and sorted_scores[stop] == sorted_scores[start]:
+            stop += 1
+        ranks[order[start:stop]] = (start + 1 + stop) / 2.0
+        start = stop
+    return float((np.sum(ranks[positive]) - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
+
+
+def _balanced_row_weights(labels: np.ndarray) -> np.ndarray:
+    y = np.asarray(labels, dtype=np.int8)
+    n = len(y)
+    positive = int(np.count_nonzero(y == 1))
+    negative = n - positive
+    weights = np.ones(n, dtype=np.float32)
+    if positive and negative:
+        weights[y == 1] = n / (2.0 * positive)
+        weights[y == 0] = n / (2.0 * negative)
+    return weights
+
+
+def _verifier_model(model_name: str, input_dim: int):
+    import torch.nn as nn
+
+    if model_name == "V-MLP":
+        return nn.Sequential(
+            nn.Linear(input_dim, 128), nn.GELU(), nn.LayerNorm(128),
+            nn.Linear(128, 128), nn.GELU(), nn.LayerNorm(128),
+            nn.Linear(128, 1),
+        )
+    if model_name in {"V-LR", "S-LR"}:
+        return nn.Linear(input_dim, 1)
+    raise ValueError(f"unknown verifier model {model_name}")
+
+
+def _make_feature_rows(manifest: dict, observations: np.ndarray, candidate_actions: np.ndarray):
+    state_count = len(manifest["states"])
+    state_index = np.repeat(np.arange(state_count, dtype=np.int64), 8)
+    labels = np.load(OUT / "counterfactual.npz", allow_pickle=False)["labels"].reshape(-1).astype(np.int8)
+    splits = np.asarray([row["split"] for row in manifest["states"]], dtype=object)
+    sources = np.asarray([row["source"] for row in manifest["states"]], dtype=object)
+    group_names = np.asarray([row["group"] for row in manifest["states"]], dtype=object)
+    obs_rows = np.asarray(observations[state_index], dtype=np.float32)
+    action_rows = np.asarray(candidate_actions.reshape(-1, 35), dtype=np.float32)
+    row_splits = splits[state_index]
+    train_state_ids = np.flatnonzero(splits == "train")
+    train_obs = np.asarray(observations[train_state_ids], dtype=np.float64)
+    state_mean = np.mean(train_obs, axis=0)
+    state_std = np.std(train_obs, axis=0)
+    state_std[state_std < 1e-8] = 1.0
+    state_rows = ((obs_rows.astype(np.float64) - state_mean) / state_std).astype(np.float32)
+    joint = np.concatenate((state_rows, action_rows), axis=1)
+    return {
+        "state_index": state_index, "labels": labels, "row_splits": row_splits,
+        "state_splits": splits, "sources": sources[state_index], "groups": group_names[state_index],
+        "state_features": state_rows, "joint_features": joint,
+        "state_mean": state_mean.astype(np.float32), "state_std": state_std.astype(np.float32),
+    }
+
+
+def stage_verifier(model_name: str) -> int:
+    import copy
+    import torch
+    import torch.nn.functional as functional
+
+    if model_name not in MODEL_NAMES:
+        raise ValueError(f"model must be one of {MODEL_NAMES}")
+    _require_gates("G0", "G1", "G2", "G3")
+    manifest = json.loads((OUT / "states/manifest.json").read_text(encoding="utf-8"))
+    observations = np.load(OUT / manifest["state_arrays"]["observations"],
+                           mmap_mode="r", allow_pickle=False)
+    with np.load(OUT / "counterfactual.npz", allow_pickle=False) as counterfactual:
+        labels = np.asarray(counterfactual["labels"], dtype=np.int8)
+        actions = np.asarray(counterfactual["candidate_actions"], dtype=np.float32)
+        critic_scores = np.asarray(counterfactual["critic_scores"], dtype=np.float64)
+    features = _make_feature_rows(manifest, observations, actions)
+    x_np = features["state_features"] if model_name == "S-LR" else features["joint_features"]
+    y_np = features["labels"]
+    train_rows = np.flatnonzero(features["row_splits"] == "train")
+    val_rows = np.flatnonzero(features["row_splits"] == "val")
+    test_rows = np.flatnonzero(features["row_splits"] == "test")
+    if not len(train_rows) or not len(val_rows):
+        raise RuntimeError(f"{model_name}: empty train or validation split")
+    torch.set_num_threads(1)
+    torch.manual_seed(0)
+    model = _verifier_model(model_name, int(x_np.shape[1]))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
+    x = torch.from_numpy(np.ascontiguousarray(x_np, dtype=np.float32))
+    y = torch.from_numpy(np.ascontiguousarray(y_np.astype(np.float32)))
+    train_weights_np = _balanced_row_weights(y_np[train_rows])
+    train_weights = torch.from_numpy(train_weights_np)
+    val_weights = torch.from_numpy(_balanced_row_weights(y_np[val_rows]))
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(0)
+    best_loss = float("inf")
+    best_step = 0
+    best_parameters = None
+    patience = 0
+    max_steps = 5000
+    batch_size = 256
+    for step in range(1, max_steps + 1):
+        batch_positions = torch.randint(len(train_rows), (batch_size,), generator=generator)
+        batch_ids = torch.from_numpy(train_rows)[batch_positions]
+        logits = model(x[batch_ids]).reshape(-1)
+        batch_labels = y[batch_ids]
+        batch_class_weights = train_weights[batch_positions]
+        losses = functional.binary_cross_entropy_with_logits(logits, batch_labels, reduction="none")
+        loss = torch.mean(losses * batch_class_weights)
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        optimizer.step()
+        if step % 250:
+            continue
+        model.eval()
+        with torch.no_grad():
+            val_logits = model(x[val_rows]).reshape(-1)
+            val_loss = torch.mean(functional.binary_cross_entropy_with_logits(
+                val_logits, y[val_rows], reduction="none"
+            ) * val_weights).item()
+        model.train()
+        if val_loss < best_loss:
+            best_loss = float(val_loss)
+            best_step = step
+            best_parameters = copy.deepcopy(model.state_dict())
+            patience = 0
+        else:
+            patience += 1
+            if patience >= 4:
+                break
+    if best_parameters is None:
+        raise RuntimeError(f"{model_name}: no validation checkpoint was selected")
+    model.load_state_dict(best_parameters)
+    model.eval()
+    with torch.no_grad():
+        train_logits = model(x[train_rows]).reshape(-1)
+        train_loss = float(torch.mean(functional.binary_cross_entropy_with_logits(
+            train_logits, y[train_rows], reduction="none"
+        ) * train_weights).item())
+        val_logits = model(x[val_rows]).reshape(-1)
+        val_loss = float(torch.mean(functional.binary_cross_entropy_with_logits(
+            val_logits, y[val_rows], reduction="none"
+        ) * val_weights).item())
+        test_logits = model(x[test_rows]).reshape(-1)
+        test_probabilities = torch.sigmoid(test_logits).cpu().numpy().astype(np.float64)
+    test_labels = y_np[test_rows]
+    state_auc_values = []
+    if model_name != "S-LR":
+        test_prob_by_row = np.full(len(y_np), np.nan, dtype=np.float64)
+        test_prob_by_row[test_rows] = test_probabilities
+        for state_index in range(len(manifest["states"])):
+            if manifest["states"][state_index]["split"] != "test":
+                continue
+            ys = labels[state_index]
+            if np.any(ys) and np.any(~ys):
+                ids = np.arange(state_index * 8, state_index * 8 + 8, dtype=np.int64)
+                value = _auc(ys, test_prob_by_row[ids])
+                if value is not None:
+                    state_auc_values.append(value)
+    selection_metrics = None
+    if model_name in {"V-MLP", "V-LR"}:
+        probabilities_all = np.full(len(y_np), np.nan, dtype=np.float64)
+        probabilities_all[test_rows] = test_probabilities
+        selection_metrics = {}
+        for source in ("demo", "rollout"):
+            state_ids = [
+                idx for idx, row in enumerate(manifest["states"])
+                if row["split"] == "test" and row["source"] == source
+                and np.any(labels[idx]) and np.any(~labels[idx])
+            ]
+            source_metrics = {
+                "confirmed_test_state_count": int(len(state_ids)),
+                "random_success_rate": None, "critic_success_rate": None,
+                "verifier_argmax_success_rate": None, "verifier_pass_critic_success_rate": None,
+            }
+            if state_ids:
+                random_values, critic_values, argmax_values, pass_values = [], [], [], []
+                for state_index in state_ids:
+                    row_ids = np.arange(state_index * 8, state_index * 8 + 8, dtype=np.int64)
+                    y_state = labels[state_index]
+                    p_state = probabilities_all[row_ids]
+                    critic_choice = int(np.argmax(critic_scores[state_index]))
+                    verifier_choice = int(np.argmax(p_state))
+                    passed = np.flatnonzero(p_state >= 0.5)
+                    policy_choice = int(passed[np.argmax(critic_scores[state_index, passed])]) \
+                        if len(passed) else verifier_choice
+                    random_values.append(float(np.mean(y_state)))
+                    critic_values.append(float(y_state[critic_choice]))
+                    argmax_values.append(float(y_state[verifier_choice]))
+                    pass_values.append(float(y_state[policy_choice]))
+                source_metrics.update({
+                    "random_success_rate": float(np.mean(random_values)),
+                    "critic_success_rate": float(np.mean(critic_values)),
+                    "verifier_argmax_success_rate": float(np.mean(argmax_values)),
+                    "verifier_pass_critic_success_rate": float(np.mean(pass_values)),
+                })
+            selection_metrics[source] = source_metrics
+    overconfident = int(np.count_nonzero((test_probabilities > 0.99) | (test_probabilities < 0.01)))
+    metrics = {
+        "schema_version": "robomimic_v211b_verifier_metrics_v1",
+        "model": model_name, "best_step": int(best_step), "train_loss": train_loss,
+        "validation_loss": val_loss, "test_candidate_rows": int(len(test_rows)),
+        "test_positive_rows": int(np.count_nonzero(test_labels)),
+        "test_auc": _auc(test_labels, test_probabilities),
+        "test_confirmed_state_auc_mean": float(np.mean(state_auc_values)) if state_auc_values else None,
+        "test_confirmed_state_auc_count": int(len(state_auc_values)) if model_name != "S-LR" else None,
+        "test_overconfident_rows": overconfident,
+        "test_overconfidence_fraction": float(overconfident / len(test_rows)) if len(test_rows) else None,
+        "selection_success": selection_metrics,
+        "train_rows": int(len(train_rows)), "validation_rows": int(len(val_rows)),
+        "max_steps": max_steps, "batch_size": batch_size,
+        "state_mean": features["state_mean"].astype(float).tolist(),
+        "state_std": features["state_std"].astype(float).tolist(),
+    }
+    slug = {"V-MLP": "v_mlp", "V-LR": "v_lr", "S-LR": "s_lr"}[model_name]
+    model_dir = OUT / "verifier"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    torch.save({
+        "model": model_name, "best_step": int(best_step),
+        "state_dict": model.state_dict(), "state_mean": features["state_mean"],
+        "state_std": features["state_std"],
+        "input_dim": int(x_np.shape[1]), "seed": 0,
+    }, model_dir / f"{slug}.pt")
+    _write(model_dir / f"{slug}.json", metrics)
+    print(json.dumps(metrics, indent=2), flush=True)
+    return 0
+
+
+def stage_metrics() -> int:
+    _require_gates("G0", "G1", "G2", "G3")
+    paths = {
+        "V-MLP": OUT / "verifier/v_mlp.json",
+        "V-LR": OUT / "verifier/v_lr.json",
+        "S-LR": OUT / "verifier/s_lr.json",
+    }
+    missing = [name for name, path in paths.items() if not path.is_file()]
+    if missing:
+        raise RuntimeError(f"verifier stages are missing: {missing}")
+    result = {
+        "schema_version": "robomimic_v211b_metrics_v1",
+        "gates": {name: json.loads((OUT / f"gates/{name.lower()}.json").read_text(encoding="utf-8"))
+                  for name in ("G0", "G1", "G2", "G3")},
+        "e1": json.loads((OUT / "e1.json").read_text(encoding="utf-8")),
+        "state_manifest": json.loads((OUT / "states/manifest.json").read_text(encoding="utf-8")),
+        "counterfactual": json.loads((OUT / "counterfactual.json").read_text(encoding="utf-8")),
+        "verifiers": {name: json.loads(path.read_text(encoding="utf-8")) for name, path in paths.items()},
+    }
+    _write(OUT / "metrics.json", result)
+    print(json.dumps({
+        "state_count": result["state_manifest"]["state_count"],
+        "group_counts": result["state_manifest"]["group_counts_selected"],
+        "counterfactual_rows": result["counterfactual"]["candidate_rows"],
+        "verifiers": {name: {"best_step": row["best_step"], "test_auc": row["test_auc"]}
+                      for name, row in result["verifiers"].items()},
+    }, indent=2), flush=True)
+    return 0
+
+
+def _fmt(value, digits: int = 6) -> str:
+    if value is None:
+        return "—"
+    if isinstance(value, (float, np.floating)):
+        return f"{float(value):.{digits}f}"
+    return str(value)
+
+
+def _report_commands() -> tuple[list[tuple[str, str, list[str]]], str]:
+    import subprocess
+
+    repositories = [
+        ("QC", ROOT / "third_party/qc", "graph-critic",
+         "cd /home/yjw/graphcritic/third_party/qc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic"),
+        ("FQL", ROOT / "third_party/fql", "master",
+         "cd /home/yjw/graphcritic/third_party/fql && git status -sb && git log --oneline origin/master..HEAD && git push origin master"),
+        ("DQC", ROOT / "third_party/dqc", "graph-critic",
+         "cd /home/yjw/graphcritic/third_party/dqc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic"),
+    ]
+    output = []
+    for name, repo, branch, command in repositories:
+        remote_ref = f"origin/{branch}"
+        exists = subprocess.run(["git", "-C", str(repo), "show-ref", "--verify", "--quiet",
+                                 f"refs/remotes/{remote_ref}"], check=False).returncode == 0
+        commits = subprocess.check_output(
+            ["git", "-C", str(repo), "log", "--oneline", f"{remote_ref}..HEAD"] if exists
+            else ["git", "-C", str(repo), "log", "--oneline", "-1", "HEAD"],
+            text=True,
+        ).splitlines()
+        output.append((name, command, commits if exists else []))
+    root_remote_branch = subprocess.run(
+        ["git", "-C", str(ROOT), "show-ref", "--verify", "--quiet",
+         "refs/remotes/origin/v2.1.1b"], check=False,
+    ).returncode == 0
+    root_base = "origin/v2.1.1b" if root_remote_branch else "origin/quasi_develop"
+    root_log = subprocess.check_output(
+        ["git", "-C", str(ROOT), "log", "--oneline", f"{root_base}..HEAD"], text=True
+    ).splitlines()
+    root_log_command = (
+        "git log --oneline origin/v2.1.1b..HEAD" if root_remote_branch else
+        "(git log --oneline origin/v2.1.1b..HEAD 2>/dev/null || git log --oneline origin/quasi_develop..HEAD)"
+    )
+    push = "git push origin v2.1.1b" if root_remote_branch else "git push -u origin v2.1.1b"
+    output.append(("루트", "cd /home/yjw/graphcritic && git status -sb && "
+                   + root_log_command + " && " + push, root_log))
+    return output, root_base
+
+
+def stage_report() -> int:
+    import subprocess
+
+    metrics_path = OUT / "metrics.json"
+    if not metrics_path.is_file():
+        raise RuntimeError("metrics stage must complete before the report")
+    metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    e1 = metrics["e1"]
+    cf = metrics["counterfactual"]
+    verifiers = metrics["verifiers"]
+    lines = [
+        "# Graph Critic v2.1.1b precision verifier",
+        "",
+        "## 1. 동기화, 시작 상태, 데이터 확인, 게이트",
+        "",
+        "| 항목 | 값 |",
+        "|---|---:|",
+    ]
+    g0 = metrics["gates"]["g0"]
+    lines.extend([
+        f"| 루트 브랜치 | {g0['repositories']['root']['branch']} |",
+        f"| 루트 HEAD | {g0['repositories']['root']['head']} |",
+        f"| 040e636 조상 | {int(g0['repositories']['root_has_040e636'])} |",
+        f"| QC HEAD / 포인터 일치 | {g0['repositories']['qc']['head']} / {int(g0['repositories']['third_party/qc']['passed'])} |",
+        f"| FQL HEAD | {g0['repositories']['fql']['head']} |",
+        f"| DQC HEAD / 포인터 일치 | {g0['repositories']['dqc']['head']} / {int(g0['repositories']['third_party/dqc']['passed'])} |",
+        f"| DQC be94481 조상 | {int(g0['repositories']['dqc_has_be94481'])} |",
+        f"| 원본 SHA256 일치 | {int(g0['source_sha256'] == g0['source_expected_sha256'])} |",
+        f"| subset SHA256 일치 | {int(g0['subset_sha256'] == g0['subset_expected_sha256'])} |",
+        f"| GSR weights content SHA256 일치 | {int(g0['gsr_weights_content_sha256'] == g0['gsr_weights_expected_sha256'])} |",
+        f"| actor 파라미터 수 | {g0.get('actor_parameter_count', '—')} |",
+        f"| 300k action critic SHA256 | {g0.get('critic_300k_modules_action_critic_sha256', '—')} |",
+        f"| G0 통과 | {int(bool(g0.get('passed')))} |",
+        "",
+        "| 게이트 | 통과 | 최대 오차 / 겹침 수 |",
+        "|---|---:|---:|",
+        f"| G1 rollout 복원 | {int(bool(metrics['gates']['g1']['passed']))} | {_fmt(metrics['gates']['g1']['rollout_max_abs_observation_error'])} |",
+        f"| G1 demo 복원 | {int(bool(metrics['gates']['g1']['passed']))} | {_fmt(metrics['gates']['g1']['demo_max_abs_observation_error'])} |",
+        f"| G2 후보 일치 | {int(bool(metrics['gates']['g2']['passed']))} | {_fmt(metrics['gates']['g2']['candidate_selected_action_max_abs_error'])} |",
+        f"| G2 반복 결정성 | {int(bool(metrics['gates']['g2']['passed']))} | {_fmt(metrics['gates']['g2']['repeat_final_sim_state_max_abs_error'])} |",
+        f"| G3 분할 | {int(bool(metrics['gates']['g3']['passed']))} | {len(metrics['gates']['g3']['prior_seed_overlap'])} |",
+        "",
+        "## 2. E1",
+        "",
+        "| 그룹 | 상태 수 | graph-on 수 | graph-on 비율 |",
+        "|---|---:|---:|---:|",
+    ])
+    for group, values in e1["groups"].items():
+        lines.append(f"| {group} | {values['state_count']} | {values['graph_on_count']} | {_fmt(values['graph_on_fraction'])} |")
+    lines.extend([
+        "",
+        "| R1 항목 | 값 |",
+        "|---|---:|",
+        f"| 결정 상태 수 | {e1['r1_decision_states']} |",
+        f"| min rho p10 | {_fmt(e1['r1_min_rho_p10_p50_p90'][0])} |",
+        f"| min rho p50 | {_fmt(e1['r1_min_rho_p10_p50_p90'][1])} |",
+        f"| min rho p90 | {_fmt(e1['r1_min_rho_p10_p50_p90'][2])} |",
+        f"| 미세 조작 후보 수 | {e1['r1_fine_candidate_count']} |",
+        f"| 미세 조작 후보 비율 | {_fmt(e1['r1_fine_candidate_fraction'])} |",
+        f"| N=1 성공 수 / 에피소드 수 | {e1['r1_n1_successes']} / {e1['r1_n1_episodes']} |",
+        f"| N=1 성공률 | {_fmt(e1['r1_n1_success_rate'])} |",
+        "",
+        "## 3. Counterfactual",
+        "",
+        "| 그룹 | 상태 수 | 후보 평균 y | 확정 수 / 비율 | 전부 성공 수 / 비율 | 전부 실패 수 / 비율 | critic 선택 실패율 | 무작위 실패율 | y=1, C(sT)>C(v*) 수 | 노이즈 확인 수 | 라벨 변경 수 / 비율 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    for row in cf["groups"]:
+        lines.append(
+            f"| {row['group']} | {row['state_count']} | {_fmt(row['candidate_mean_y'])} "
+            f"| {row['confirmed_count']} / {_fmt(row['confirmed_fraction'])} "
+            f"| {row['all_success_count']} / {_fmt(row['all_success_fraction'])} "
+            f"| {row['all_failure_count']} / {_fmt(row['all_failure_fraction'])} "
+            f"| {_fmt(row['critic_selected_failure_rate_confirmed'])} "
+            f"| {_fmt(row['random_failure_rate_confirmed'])} "
+            f"| {row['y1_cost_increase_candidate_count']} "
+            f"| {row['noise_rerun_count']} "
+            f"| {row['noise_label_changed_count']} / {_fmt(row['noise_label_changed_fraction'])} |"
+        )
+    lines.extend([
+        "",
+        "## 4. Verifier",
+        "",
+        "| 모델 | 최적 step | train loss | val loss | test 후보 수 | test 양성 수 | test AUC | 상태 내 AUC 평균 | 상태 내 AUC 수 | 과신 행 수 / 비율 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    for name in MODEL_NAMES:
+        row = verifiers[name]
+        lines.append(
+            f"| {name} | {row['best_step']} | {_fmt(row['train_loss'])} | {_fmt(row['validation_loss'])} "
+            f"| {row['test_candidate_rows']} | {row['test_positive_rows']} | {_fmt(row['test_auc'])} "
+            f"| {_fmt(row['test_confirmed_state_auc_mean'])} "
+            f"| {_fmt(row['test_confirmed_state_auc_count'])} "
+            f"| {row['test_overconfident_rows']} / {_fmt(row['test_overconfidence_fraction'])} |"
+        )
+    lines.extend([
+        "",
+        "| 모델 | 출처 | 확정 test 상태 수 | 무작위 성공률 | critic 성공률 | verifier argmax 성공률 | verifier 통과 후 critic 성공률 |",
+        "|---|---|---:|---:|---:|---:|---:|",
+    ])
+    for name in ("V-MLP", "V-LR"):
+        for source in ("demo", "rollout"):
+            row = verifiers[name]["selection_success"][source]
+            lines.append(
+                f"| {name} | {source} | {row['confirmed_test_state_count']} "
+                f"| {_fmt(row['random_success_rate'])} | {_fmt(row['critic_success_rate'])} "
+                f"| {_fmt(row['verifier_argmax_success_rate'])} "
+                f"| {_fmt(row['verifier_pass_critic_success_rate'])} |"
+            )
+    lines.extend([
+        "",
+        "## 5. 실행 자원",
+        "",
+        "| 단계 | MemoryMax (GiB) | wall time | 최대 RSS (MiB) | 종료 코드 |",
+        "|---|---:|---:|---:|---:|",
+    ])
+    resource_stages = [
+        ("G0", "g0"), ("R1 rollout", "r1"), ("G1", "g1"), ("G2", "g2"),
+        ("G3", "g3"), ("E1", "e1"), ("상태 선택", "select"),
+        ("Counterfactual", "counterfactual"), ("V-MLP", "verifier_v_mlp"),
+        ("V-LR", "verifier_v_lr"), ("S-LR", "verifier_s_lr"), ("지표 집계", "metrics"),
+    ]
+    for label, key in resource_stages:
+        resource_path = OUT / f"logs/{key}.resources.json"
+        if not resource_path.is_file():
+            lines.append(f"| {label} | — | — | — | — |")
+            continue
+        row = json.loads(resource_path.read_text(encoding="utf-8"))
+        rss_mib = row["maximum_rss_bytes"] / (1024 ** 2) if row.get("maximum_rss_bytes") is not None else None
+        lines.append(
+            f"| {label} | {_fmt(row['memory_max_gib'], 3)} | {row.get('wall_time') or '—'} "
+            f"| {_fmt(rss_mib, 1)} | {row.get('exit_code', '—')} |"
+        )
+    lines.extend([
+        "",
+        "## 6. 산출물과 커밋",
+        "",
+        f"| 산출물 경로 | {OUT.relative_to(ROOT)} |",
+        "",
+    ])
+    commands, root_base = _report_commands()
+    lines.append(f"루트 push 기준: {root_base}")
+    for name, command, commits in commands:
+        lines.extend(["", f"### {name}", ""])
+        if commits:
+            lines.extend(["| 해시 | 제목 |", "|---|---|"])
+            for commit in commits:
+                fields = commit.split(" ", 1)
+                lines.append(f"| {fields[0]} | {fields[1] if len(fields) > 1 else ''} |")
+        else:
+            lines.append("변경 없음.")
+    lines.extend(["", "## 7. push 명령", ""])
+    for name, command, _ in commands:
+        lines.extend([f"### {name}", "", "    " + command, ""])
+    report_path = ROOT / "docs/reports/v2.1.1b_precision_verifier.md"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    current_head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    print(json.dumps({"report": str(report_path), "root_head_before_report_commit": current_head,
+                      "push_repository_count": len(commands)}, indent=2), flush=True)
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=(
+        "g0", "r1", "g1", "g2", "g3", "e1", "select", "counterfactual",
+        "verifier", "metrics", "report",
+    ))
+    parser.add_argument("--model", choices=MODEL_NAMES)
+    args = parser.parse_args()
+    dispatch = {
+        "g0": stage_g0, "r1": stage_r1, "g1": stage_g1, "g2": stage_g2,
+        "g3": stage_g3, "e1": stage_e1, "select": stage_select,
+        "counterfactual": stage_counterfactual, "metrics": stage_metrics, "report": stage_report,
+    }
+    if args.stage == "verifier":
+        if args.model is None:
+            parser.error("verifier requires --model")
+        return stage_verifier(args.model)
+    return dispatch[args.stage]()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

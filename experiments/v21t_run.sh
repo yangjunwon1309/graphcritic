@@ -10,7 +10,7 @@ TASK_SCRIPT=$ROOT/experiments/v21t_task_prep.py
 OUT=$ROOT/outputs/robomimic/v21t
 
 if [[ $# != 1 ]]; then
-  echo "usage: $0 {d1|g0|g1|b0|eda-transport-mh|eda-transport-ph|eda-tool-hang-ph|b1-train|b2-train|b1-final|b2-final|summary}" >&2
+  echo "usage: $0 {d1|g0|g1|b0|eda-transport-mh|eda-transport-ph|eda-tool-hang-ph|b1-train|b2-train|train-transport|train-toolhang|b1-final|b2-final|summary}" >&2
   exit 2
 fi
 STAGE=$1
@@ -75,6 +75,31 @@ run_train() {
     --best_of_n_eval_values=1 --critic_mode=bc --save_dir="$save_dir"
 }
 
+run_train_only() {
+  local task=$1 dataset_type=$2 task_dir=$3 stage_name=$4
+  require_dataset_ready "$task_dir"
+  local data_path=$HOME/.robomimic/$task/$dataset_type/low_dim_v15.hdf5
+  local cache=$ROOT/outputs/robomimic/$task_dir/v21t/cache
+  local save_dir=$ROOT/outputs/robomimic/$task_dir/v21t/runs/BC_train_only/seed0
+  local run_group="v21t-${task}-${dataset_type}-bc-train-only-s0"
+  gpu_gate "$stage_name"
+  "$STAGE_DRIVER" "$stage_name" "$OUT" -- \
+    "$PY" "$DQC/main.py" --run_group="$run_group" \
+    --seed=0 --env_name="${task}-${dataset_type}-low_dim" --task_mode=robomimic \
+    --robomimic_task="$task" --robomimic_dataset_type="$dataset_type" \
+    --robomimic_dataset_path="$data_path" --robomimic_cache_dir="$cache" \
+    --robomimic_protocol=absorbing_goal --offline_steps=300000 --log_interval=5000 \
+    --eval_interval=0 --save_interval=50000 --eval_episodes=0 --video_episodes=0 \
+    --report_success_episode_length_p50=False --agent="$DQC/agents/dqc.py" \
+    --agent.actor_type=adaln_zero --agent.actor_pred_horizon=16 --agent.policy_chunk_size=5 \
+    --agent.backup_horizon=16 --agent.use_chunk_critic=True \
+    --agent.graph_target_level=chunk --agent.actor_hidden_dims=512,512,512,512 \
+    --agent.actor_layer_norm=True --agent.batch_size=256 --agent.lr=0.0003 \
+    --agent.actor_lr_schedule=warmup_cosine_500_300000 --agent.discount=0.995 \
+    --agent.flow_steps=10 --agent.best_of_n=1 --agent.bc_weight_mode=none \
+    --best_of_n_eval_values=1 --critic_mode=bc --save_dir="$save_dir"
+}
+
 case "$STAGE" in
   d1) run_task_stage d1-manifest d1 ;;
   g0) run_task_stage g0 g0 ;;
@@ -96,6 +121,8 @@ case "$STAGE" in
     ;;
   b1-train) run_train transport mh transport_mh ;;
   b2-train) run_train tool_hang ph tool_hang_ph ;;
+  train-transport) run_train_only transport mh transport_mh transport-mh-train-only ;;
+  train-toolhang) run_train_only tool_hang ph tool_hang_ph tool-hang-ph-train-only ;;
   b1-final)
     require_dataset_ready transport_mh
     [[ -d $ROOT/outputs/robomimic/transport_mh/v21t/runs/BC/seed0 ]]

@@ -722,7 +722,12 @@ def _replay_ten(name: str, data) -> dict:
                 actions = np.asarray(group["actions"])
                 first_success = None
                 for frame, action in enumerate(actions, start=1):
-                    _, reward, _, _ = env.step(action)
+                    step_result = env.step(action)
+                    if len(step_result) == 5:
+                        _, reward, terminated, truncated, _ = step_result
+                    else:
+                        _, reward, terminated, _ = step_result
+                        truncated = False
                     if first_success is None and (float(reward) > 0.0 or (frame - 1 < len(rewards) and rewards[frame - 1] > 0)):
                         first_success = frame
                 rows.append({"demo": demo, "success": first_success is not None,
@@ -746,7 +751,13 @@ def _zero_action_speed(name: str, data) -> dict:
             frames = 0
             done = False
             while not done and frames < spec["horizon"]:
-                _, _, done, _ = env.step(np.zeros(spec["action_dim"], dtype=np.float32))
+                step_result = env.step(np.zeros(spec["action_dim"], dtype=np.float32))
+                if len(step_result) == 5:
+                    _, _, terminated, truncated, _ = step_result
+                    done = bool(terminated or truncated)
+                else:
+                    _, _, terminated, _ = step_result
+                    done = bool(terminated)
                 frames += 1
             elapsed = time.perf_counter() - start
             episodes.append({"seed": seed, "frames": frames, "wall_seconds": elapsed,

@@ -15,6 +15,10 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "outputs/robomimic/v21e/support_penalty"
+REV1_GATES = OUT / "gates_rev1.json"
+REV1_CALIB = OUT / "calib_rev1.json"
+REV1_REPORT = OUT / "revision1_report.json"
+REV1_SUMMARY = OUT / "summary_rev1.json"
 DIAG = ROOT / "outputs/robomimic/v21e/selection_ood_diag"
 META_PATH = DIAG / "subset_memmap/square/metadata.json"
 STEPS = (50_000, 100_000, 150_000, 200_000, 250_000, 300_000)
@@ -140,7 +144,8 @@ def _validate_record(row: dict) -> dict:
     return {**row, "checks": checks, **details, "passed": bool(checks and all(checks.values()))}
 
 
-def run_gate() -> dict:
+def run_gate(output_path: Path | None = None) -> dict:
+    output_path = output_path or (OUT / "gates.json")
     repos = {
         "root": (ROOT, "quasi_develop"),
         "qc": (ROOT / "third_party/qc", "graph-critic"),
@@ -220,7 +225,7 @@ def run_gate() -> dict:
         "v211d_inputs": d1d, "square_records": records,
         "passed": bool(passed),
     }
-    _write(OUT / "gates.json", result)
+    _write(output_path, result)
     if not passed:
         return result
     # Restore once to verify the checkpoint's actual action-critic pytree hash.
@@ -231,8 +236,12 @@ def run_gate() -> dict:
                                  "expected_sha256": EXPECTED_CRITIC,
                                  "passed": actual_hash == EXPECTED_CRITIC}
     result["passed"] = bool(result["passed"] and actual_hash == EXPECTED_CRITIC)
-    _write(OUT / "gates.json", result, replace=True)
+    _write(output_path, result, replace=True)
     return result
+
+
+def run_gate_rev1() -> dict:
+    return run_gate(REV1_GATES)
 
 
 def _require_gate() -> dict:
@@ -242,6 +251,15 @@ def _require_gate() -> dict:
     result = json.loads(path.read_text())
     if not result.get("passed"):
         raise RuntimeError("G0 failed; later stages are blocked")
+    return result
+
+
+def _require_gate_rev1() -> dict:
+    if not REV1_GATES.is_file():
+        raise RuntimeError(f"revision 1 G0 gate is missing: {REV1_GATES}")
+    result = json.loads(REV1_GATES.read_text())
+    if not result.get("passed"):
+        raise RuntimeError("revision 1 G0 failed; later stages are blocked")
     return result
 
 
@@ -439,6 +457,90 @@ def run_gate_u() -> dict:
     gates["G1"] = result
     gates["passed"] = bool(gates.get("passed") and passed)
     _write(OUT / "gates.json", gates, replace=True)
+    return result
+
+
+def run_calib_rev1() -> dict:
+    _require_gate_rev1()
+    if REV1_CALIB.exists():
+        raise FileExistsError(REV1_CALIB)
+    original = json.loads((OUT / "calib.json").read_text())
+    tau = float(original["tau"])
+    q90 = float(original["q90"])
+    rule_lambda = float(original["lambda"])
+    expected_tau = 6.2074664116
+    if abs(tau - expected_tau) > 5e-11:
+        raise RuntimeError(f"existing tau differs from requested fixed value: {tau}")
+    if not q90 > tau:
+        raise RuntimeError(f"q90 must exceed tau: q90={q90}, tau={tau}")
+    result = {
+        "revision": 1,
+        "source": "outputs/robomimic/v21e/support_penalty/calib.json",
+        "tau": tau,
+        "q90": q90,
+        "rule_lambda": rule_lambda,
+        "used_lambda": 1.0,
+        "lambda": 1.0,
+        "q90_gt_tau": True,
+    }
+    _write(REV1_CALIB, result)
+    return result
+
+
+def run_report_rev1() -> dict:
+    _require_gate_rev1()
+    calib = json.loads(REV1_CALIB.read_text())
+    if calib.get("used_lambda") != 1.0:
+        raise RuntimeError("revision 1 fixed lambda is not 1")
+    metadata, _, chunks_mm, action_std, _, tree = _support_arrays()
+    rows = []
+    total_decisions = 0
+    total_lambda0_match = 0
+    total_lambda1_changed = 0
+    for spec in _all_square_records():
+        observations, candidates, scores, recorded_selected, _ = _existing_record_arrays(spec)
+        u = _candidate_u(observations, candidates, metadata=metadata,
+                         chunks_mm=chunks_mm, action_std=action_std, tree=tree)
+        values = _sigmoid(scores)
+        lambda0_selected = np.argmax(values, axis=1)
+        lambda1_selected = np.argmax(
+            values - np.maximum(0.0, u - float(calib["tau"])), axis=1
+        )
+        lambda0_match = lambda0_selected == recorded_selected
+        lambda1_changed = lambda1_selected != recorded_selected
+        count = int(len(recorded_selected))
+        total_decisions += count
+        total_lambda0_match += int(lambda0_match.sum())
+        total_lambda1_changed += int(lambda1_changed.sum())
+        rows.append({
+            "id": spec["id"], "source": spec["source"], "phase": spec["phase"],
+            "checkpoint_step": int(spec["step"]), "n": int(spec["n"]),
+            "decisions": count,
+            "lambda0_matches_recorded": int(lambda0_match.sum()),
+            "lambda0_match_fraction": float(lambda0_match.mean()),
+            "lambda1_changes_from_recorded": int(lambda1_changed.sum()),
+            "lambda1_change_fraction": float(lambda1_changed.mean()),
+        })
+    old_g2_path = OUT / "g2_n4.json"
+    if not old_g2_path.is_file():
+        raise FileNotFoundError(old_g2_path)
+    old_g2 = json.loads(old_g2_path.read_text())
+    result = {
+        "revision": 1,
+        "tau": float(calib["tau"]), "q90": float(calib["q90"]),
+        "rule_lambda": float(calib["rule_lambda"]), "used_lambda": 1.0,
+        "v211d_records": rows,
+        "all_records": {
+            "decisions": total_decisions,
+            "lambda0_matches_recorded": total_lambda0_match,
+            "lambda0_match_fraction": total_lambda0_match / total_decisions,
+            "lambda1_changes_from_recorded": total_lambda1_changed,
+            "lambda1_change_fraction": total_lambda1_changed / total_decisions,
+        },
+        "first_execution_g2_n4": old_g2,
+        "first_execution_g2_n32": "not run",
+    }
+    _write(REV1_REPORT, result)
     return result
 
 
@@ -712,7 +814,12 @@ def _require_g2() -> dict:
 
 
 def run_penalty_eval(step: int, count: int) -> dict:
-    calib = _require_g2()
+    _require_gate_rev1()
+    if not REV1_CALIB.is_file():
+        raise RuntimeError("revision 1 calibration record is missing")
+    calib = json.loads(REV1_CALIB.read_text())
+    if calib.get("used_lambda") != 1.0:
+        raise RuntimeError("revision 1 evaluations require lambda=1")
     if step not in STEPS or count not in NS:
         raise ValueError((step, count))
     stem = OUT / f"evaluations/square/actor_{step:06d}_n{count}.json"
@@ -720,7 +827,7 @@ def run_penalty_eval(step: int, count: int) -> dict:
     if stem.exists() and npz_stem.exists():
         existing = json.loads(stem.read_text())
         expected = (existing.get("checkpoint_step") == step and existing.get("n") == count
-                    and existing.get("lambda") == calib["lambda"]
+                    and existing.get("lambda") == 1.0
                     and existing.get("tau") == calib["tau"]
                     and existing.get("reset_seeds") == [1000, 1049]
                     and existing.get("critic_sha256") == EXPECTED_CRITIC)
@@ -729,7 +836,7 @@ def run_penalty_eval(step: int, count: int) -> dict:
         raise RuntimeError(f"existing output does not match evaluation request: {stem}")
     if stem.exists() or npz_stem.exists():
         raise RuntimeError(f"partial output exists; refusing to overwrite: {stem}")
-    return _do_eval(step, count, lam=float(calib["lambda"]), tau=float(calib["tau"]),
+    return _do_eval(step, count, lam=1.0, tau=float(calib["tau"]),
                     episodes=50, seed_start=1000, suffix="")
 
 
@@ -808,10 +915,8 @@ def _penalty_metrics(path: Path, tau: float) -> dict:
 
 
 def run_summary() -> dict:
-    gates = json.loads((OUT / "gates.json").read_text())
-    if not gates.get("passed"):
-        raise RuntimeError("one or more hard gates failed")
-    calib = _require_g2()
+    _require_gate_rev1()
+    calib = json.loads(REV1_CALIB.read_text())
     final_path = ROOT / "outputs/robomimic/v21e/final/square.json"
     checkpoints = []
     columns = {
@@ -836,7 +941,7 @@ def run_summary() -> dict:
             if (row.get("checkpoint_step") != step or row.get("n") != count
                     or row.get("episodes") != 50 or row.get("reset_seeds") != [1000, 1049]
                     or row.get("critic_sha256") != EXPECTED_CRITIC
-                    or row.get("lambda") != calib["lambda"] or row.get("tau") != calib["tau"]):
+                    or row.get("lambda") != 1.0 or row.get("tau") != calib["tau"]):
                 raise RuntimeError(f"penalty evaluation metadata failed validation: {path}")
             new_rows[count] = row
         row = {"checkpoint_step": step, "N=1 existing": n1row,
@@ -865,7 +970,8 @@ def run_summary() -> dict:
                       "count": len(values)}
     result = {
         "task": "square", "steps": list(STEPS), "final_seed_interval": [1000, 1049],
-        "calibration": {"tau": calib["tau"], "q90": calib["q90"], "lambda": calib["lambda"]},
+        "calibration": {"tau": calib["tau"], "q90": calib["q90"],
+                        "rule_lambda": calib["rule_lambda"], "used_lambda": 1.0},
         "checkpoint_rows": checkpoints, "column_means": means,
         "penalty_evaluations": eval_metrics,
         "existing_sources": {
@@ -874,7 +980,7 @@ def run_summary() -> dict:
             "N=32": "outputs/robomimic/v21e/final/square.json and outputs/robomimic/v21e/gc_select/final_square.json",
         },
     }
-    _write(OUT / "summary.json", result)
+    _write(REV1_SUMMARY, result)
     return result
 
 
@@ -885,6 +991,12 @@ def main() -> int:
     stage = args.stage
     if stage == "gate":
         result = run_gate()
+    elif stage == "gate-rev1":
+        result = run_gate_rev1()
+    elif stage == "calib-rev1":
+        result = run_calib_rev1()
+    elif stage == "report-rev1":
+        result = run_report_rev1()
     elif stage == "calibrate":
         result = run_calibrate()
     elif stage == "gate-u":
@@ -895,7 +1007,7 @@ def main() -> int:
         result = run_gate_lambda0(32)
     elif stage == "gate-lambda0-compare-n4":
         result = run_record_g2(4)
-    elif stage == "summary":
+    elif stage in {"summary", "summary-rev1"}:
         result = run_summary()
     elif stage.startswith("eval-n"):
         _, nstep = stage.split("-", 1)
@@ -904,7 +1016,7 @@ def main() -> int:
     else:
         parser.error(f"unknown stage {stage}")
     print(json.dumps({"stage": stage, "passed": result.get("passed", True)}, sort_keys=True))
-    if stage in {"gate", "calibrate", "gate-u", "gate-lambda0-n4", "gate-lambda0-n32",
+    if stage in {"gate", "gate-rev1", "calibrate", "gate-u", "gate-lambda0-n4", "gate-lambda0-n32",
                  "gate-lambda0-compare-n4"} and not result.get("passed"):
         raise SystemExit(4)
     return 0

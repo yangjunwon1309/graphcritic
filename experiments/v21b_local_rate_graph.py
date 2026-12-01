@@ -132,7 +132,10 @@ def _rotation(q: np.ndarray, order: str) -> np.ndarray:
     return values
 
 
-def _component_state(task: str, obs: np.ndarray, world_order: str, eef_order: str):
+def _component_state(task: str, obs: np.ndarray, world_order: str, eef_order: str,
+                    component_spec: dict | None = None):
+    if component_spec is not None:
+        return component_spec["state_fn"](obs, world_order, eef_order)
     values = np.asarray(obs, dtype=np.float64)
     eef_pos = values[..., :3]
     eef_q = _rotation(values[..., 3:7], eef_order)
@@ -149,7 +152,10 @@ def _component_state(task: str, obs: np.ndarray, world_order: str, eef_order: st
     return np.concatenate((eef_pos, eef_q, grip[..., None], obj_pos, obj_q, relative), axis=-1)
 
 
-def _component_distances(task: str, x: np.ndarray, i: np.ndarray, j: np.ndarray) -> np.ndarray:
+def _component_distances(task: str, x: np.ndarray, i: np.ndarray, j: np.ndarray,
+                         component_spec: dict | None = None) -> np.ndarray:
+    if component_spec is not None:
+        return component_spec["distance_fn"](x, i, j)
     i = np.asarray(i, dtype=np.int64)
     j = np.asarray(j, dtype=np.int64)
     out = np.empty((len(i), 6), dtype=np.float64)
@@ -183,7 +189,13 @@ def _infer_eef_order(task: str, geometry_obs: np.ndarray, world_order: str) -> t
 
 
 def _node_graph(task: str, data, geom: np.ndarray, world_order: str, eef_order: str,
-                graph_dir: Path, watch: RSSWatch):
+                graph_dir: Path, watch: RSSWatch, component_spec: dict | None = None):
+    component_names = COMPONENTS if component_spec is None else tuple(component_spec["names"])
+    component_eps = EPS if component_spec is None else np.asarray(component_spec["eps"], dtype=np.float64)
+    component_count = len(component_names)
+    feature_obs_dim = 23 if component_spec is None else int(component_spec["feature_obs_dim"])
+    feature_fn = _canonical_full_window if component_spec is None else component_spec["feature_fn"]
+    neighbor_count = M if component_spec is None else int(component_spec.get("M", M))
     n = len(data.observations)
     node_rows_l, node_demo_l, node_frames_l, node_los_l, node_his_l = [], [], [], [], []
     demo_nodes: list[np.ndarray] = []
@@ -208,17 +220,18 @@ def _node_graph(task: str, data, geom: np.ndarray, world_order: str, eef_order: 
 
     # Canonical retrieval features and six raw-unit physical components live on disk.
     f_path = graph_dir / "features_standardized.npy"
-    f = np.lib.format.open_memmap(f_path, mode="w+", dtype=np.float32, shape=(nn, WINDOW * 23))
-    feat_sum = np.zeros(WINDOW * 23, dtype=np.float64)
+    f = np.lib.format.open_memmap(f_path, mode="w+", dtype=np.float32, shape=(nn, WINDOW * feature_obs_dim))
+    feat_sum = np.zeros(WINDOW * feature_obs_dim, dtype=np.float64)
     feat_sum_sq = np.zeros_like(feat_sum)
     comp_path = graph_dir / "components.npy"
-    comp = np.lib.format.open_memmap(comp_path, mode="w+", dtype=np.float64, shape=(nn, 18))
+    component_state_dim = 18 if component_spec is None else int(component_spec["state_dim"])
+    comp = np.lib.format.open_memmap(comp_path, mode="w+", dtype=np.float64, shape=(nn, component_state_dim))
     for i, (row, lo) in enumerate(zip(node_rows, node_lo)):
-        rawf = _canonical_full_window(geom, int(lo), int(row))
+        rawf = feature_fn(geom, int(lo), int(row))
         f[i] = rawf
         feat_sum += rawf
         feat_sum_sq += rawf.astype(np.float64) ** 2
-        comp[i] = _component_state(task, geom[int(row)], world_order, eef_order)
+        comp[i] = _component_state(task, geom[int(row)], world_order, eef_order, component_spec)
         if i % 512 == 0:
             watch.set_counts(state_count=i, queue_size=nn-i)
             watch.check()
@@ -233,7 +246,7 @@ def _node_graph(task: str, data, geom: np.ndarray, world_order: str, eef_order: 
 
     # Local temporal deltas, including the available side at trajectory endpoints.
     delta = np.lib.format.open_memmap(graph_dir / "delta_components.npy", mode="w+",
-                                      dtype=np.float64, shape=(nn, 6))
+                                      dtype=np.float64, shape=(nn, component_count))
     delta[:] = 0.0
     for ids in demo_nodes:
         for pos, idx in enumerate(ids):
@@ -242,24 +255,24 @@ def _node_graph(task: str, data, geom: np.ndarray, world_order: str, eef_order: 
             if pos + 1 < len(ids): neighbors.append(int(ids[pos+1]))
             if neighbors:
                 ds = _component_distances(task, comp, np.full(len(neighbors), int(idx)),
-                                          np.asarray(neighbors))
+                                          np.asarray(neighbors), component_spec)
                 delta[int(idx)] = ds.max(axis=0)
     delta.flush()
     tree = cKDTree(f)
-    _, nearest = tree.query(f, k=min(nn, M + 1), workers=1)
+    _, nearest = tree.query(f, k=min(nn, neighbor_count + 1), workers=1)
     nearest = np.asarray(nearest, dtype=np.int64).reshape(nn, -1)
-    nearest_no_self = np.empty((nn, min(M, nn-1)), dtype=np.int64)
+    nearest_no_self = np.empty((nn, min(neighbor_count, nn-1)), dtype=np.int64)
     for i in range(nn):
         ids = nearest[i][nearest[i] != i][:nearest_no_self.shape[1]]
         if len(ids) != nearest_no_self.shape[1]:
             raise RuntimeError("KD-tree returned too few non-self neighbors")
         nearest_no_self[i] = ids
-    r = np.maximum(delta[nearest_no_self].mean(axis=1), EPS[None, :])
+    r = np.maximum(delta[nearest_no_self].mean(axis=1), component_eps[None, :])
     np.save(graph_dir / "local_radii.npy", r.astype(np.float32), allow_pickle=False)
-    floor_hit = np.mean(np.asarray(r) <= EPS[None, :] + 1e-12, axis=0)
-    r_stats = {COMPONENTS[k]: {"p10_p50_p90": _quantile(r[:, k]),
-                               "epsilon": float(EPS[k]), "floor_fraction": float(floor_hit[k])}
-               for k in range(6)}
+    floor_hit = np.mean(np.asarray(r) <= component_eps[None, :] + 1e-12, axis=0)
+    r_stats = {component_names[k]: {"p10_p50_p90": _quantile(r[:, k]),
+                                    "epsilon": float(component_eps[k]), "floor_fraction": float(floor_hit[k])}
+               for k in range(component_count)}
 
     # Unfloored GSR scalar tolerance for its Equation 3-5 diagnostic.
     d_f = np.lib.format.open_memmap(graph_dir / "delta_feature.npy", mode="w+",
@@ -283,7 +296,9 @@ def _node_graph(task: str, data, geom: np.ndarray, world_order: str, eef_order: 
         "node_skill": node_skill, "f": f, "components": comp, "delta": delta,
         "radii": r, "tree": tree, "nearest": nearest_no_self,
         "delta_f": d_f, "tau_f": tau_f, "radius_stats": r_stats,
-        "radius_floor_hit_fraction": {COMPONENTS[k]: float(floor_hit[k]) for k in range(6)},
+        "radius_floor_hit_fraction": {component_names[k]: float(floor_hit[k]) for k in range(component_count)},
+        "component_names": component_names,
+        "component_eps": component_eps,
         "feature_mean": mean.tolist(), "feature_std": std.tolist(),
     }
 
@@ -298,7 +313,9 @@ def _write_pair_spool(path: Path, pairs: np.ndarray):
             np.asarray(pairs, dtype=np.int32).tofile(stream)
 
 
-def _scan_edges(task: str, graph: dict, graph_dir: Path, watch: RSSWatch):
+def _scan_edges(task: str, graph: dict, graph_dir: Path, watch: RSSWatch,
+                component_spec: dict | None = None, *, include_gsr_diagnostic: bool = True,
+                include_motion_stats: bool = True):
     rows, demos, frames = graph["node_rows"], graph["node_demo"], graph["node_frames"]
     x, r, feat, tau_f = graph["components"], graph["radii"], graph["f"], graph["tau_f"]
     node_skill, delta = graph["node_skill"], graph["delta"]
@@ -306,12 +323,15 @@ def _scan_edges(task: str, graph: dict, graph_dir: Path, watch: RSSWatch):
     comp_spool = graph_dir / "component_edges.tmp.bin"
     gsr_spool = graph_dir / "gsr_edges.tmp.bin"
     comp_spool.unlink(missing_ok=True); gsr_spool.unlink(missing_ok=True)
-    first_fail = np.zeros(6, dtype=np.int64)
+    component_names = COMPONENTS if component_spec is None else tuple(component_spec["names"])
+    fail_order = FAIL_ORDER if component_spec is None else tuple(component_spec["fail_order"])
+    component_count = len(component_names)
+    first_fail = np.zeros(component_count, dtype=np.int64)
     tested_by_demo_relation = np.zeros(2, dtype=np.int64)  # same-demo, cross-demo
     accepted_by_relation = np.zeros(2, dtype=np.int64)
     accepted_quality = {"worse-worse": 0, "worse-okay": 0, "okay-okay": 0}
     accepted_motion = {"stationary-stationary": 0, "stationary-moving": 0, "moving-moving": 0}
-    limiter = np.zeros(6, dtype=np.int64)
+    limiter = np.zeros(component_count, dtype=np.int64)
     rho_values = []
     gsr_count = 0
     gsr_viol_any = gsr_viol_obj = gsr_viol_rel = 0
@@ -334,10 +354,13 @@ def _scan_edges(task: str, graph: dict, graph_dir: Path, watch: RSSWatch):
         tested_by_demo_relation[0] += int(np.count_nonzero(~cross))
         tested_by_demo_relation[1] += int(np.count_nonzero(cross))
         active = np.ones(len(i), dtype=np.bool_)
-        for comp_id in FAIL_ORDER:
+        for comp_id in fail_order:
             ai = np.flatnonzero(active)
             if not len(ai): break
-            ds = _component_distances(task, x, i[ai], j[ai])[:, comp_id]
+            if component_spec is not None and "distance_one_fn" in component_spec:
+                ds = component_spec["distance_one_fn"](x, i[ai], j[ai], comp_id)
+            else:
+                ds = _component_distances(task, x, i[ai], j[ai], component_spec)[:, comp_id]
             threshold = np.minimum(r[i[ai], comp_id], r[j[ai], comp_id])
             fail = ds > threshold
             if np.any(fail):
@@ -346,7 +369,7 @@ def _scan_edges(task: str, graph: dict, graph_dir: Path, watch: RSSWatch):
         ids = np.flatnonzero(active)
         if len(ids):
             ui, vi = i[ids], j[ids]
-            ds = _component_distances(task, x, ui, vi)
+            ds = _component_distances(task, x, ui, vi, component_spec)
             ratios = ds / np.minimum(r[ui], r[vi])
             arg = np.argmax(ratios, axis=1)
             np.add.at(limiter, arg, 1)
@@ -359,15 +382,16 @@ def _scan_edges(task: str, graph: dict, graph_dir: Path, watch: RSSWatch):
                 quality_pair = ("worse-worse" if names == ("worse", "worse") else
                                 "okay-okay" if names == ("okay", "okay") else "worse-okay")
                 accepted_quality[quality_pair] += 1
-            static_i = delta[ui, 3] < EPS[3]
-            static_j = delta[vi, 3] < EPS[3]
-            accepted_motion["stationary-stationary"] += int(np.count_nonzero(static_i & static_j))
-            accepted_motion["moving-moving"] += int(np.count_nonzero(~static_i & ~static_j))
-            accepted_motion["stationary-moving"] += int(np.count_nonzero(static_i ^ static_j))
+            if include_motion_stats and component_spec is None:
+                static_i = delta[ui, 3] < EPS[3]
+                static_j = delta[vi, 3] < EPS[3]
+                accepted_motion["stationary-stationary"] += int(np.count_nonzero(static_i & static_j))
+                accepted_motion["moving-moving"] += int(np.count_nonzero(~static_i & ~static_j))
+                accepted_motion["stationary-moving"] += int(np.count_nonzero(static_i ^ static_j))
             _write_pair_spool(comp_spool, np.column_stack((ui, vi)))
 
         # Exact GSR Eq. 3-5 diagnostic edges; query_ball_point is radius-complete.
-        for local, src in enumerate(block):
+        for local, src in (enumerate(block) if include_gsr_diagnostic else ()):
             candidates = graph["tree"].query_ball_point(feat[int(src)], float(tau_f[int(src)]), workers=1)
             cand = np.asarray([v for v in candidates if v > int(src)], dtype=np.int32)
             if len(cand):
@@ -384,7 +408,7 @@ def _scan_edges(task: str, graph: dict, graph_dir: Path, watch: RSSWatch):
             if len(gsr_all_edges) >= 16:
                 _write_pair_spool(gsr_spool, np.concatenate(gsr_all_edges, axis=0))
                 gsr_all_edges.clear()
-            dd = _component_distances(task, x, gsru, cand)
+            dd = _component_distances(task, x, gsru, cand, component_spec)
             bad = np.any(dd > np.minimum(r[gsru], r[cand]), axis=1)
             gsr_viol_any += int(np.count_nonzero(bad))
             gsr_viol_obj += int(np.count_nonzero(dd[:, 3] > np.minimum(r[gsru, 3], r[cand, 3])))
@@ -417,8 +441,8 @@ def _scan_edges(task: str, graph: dict, graph_dir: Path, watch: RSSWatch):
             "accepted_undirected_edges": int(len(component_edges)),
             "accepted_same_demo_nonadjacent": int(accepted_by_relation[0]),
             "accepted_cross_demo": int(accepted_by_relation[1]),
-            "first_rejected_component_counts": {COMPONENTS[k]: int(first_fail[k]) for k in range(6)},
-            "limiting_component_counts": {COMPONENTS[k]: int(limiter[k]) for k in range(6)},
+            "first_rejected_component_counts": {component_names[k]: int(first_fail[k]) for k in range(component_count)},
+            "limiting_component_counts": {component_names[k]: int(limiter[k]) for k in range(component_count)},
             "accepted_rho_p10_p50_p90": _quantile(np.concatenate(rho_values) if rho_values else []),
             "accepted_quality_pair_counts": accepted_quality,
             "accepted_motion_pair_counts": accepted_motion,
@@ -514,14 +538,14 @@ def _row_costs(node_cost: np.ndarray, graph: dict, goals: np.ndarray, offsets: n
     return c0, cost
 
 
-def _simple_pair_accept(task, x, radii, demos, frames, i, j):
+def _simple_pair_accept(task, x, radii, demos, frames, i, j, component_spec: dict | None = None):
     if demos[i] == demos[j] and abs(int(frames[i]) - int(frames[j])) == WINDOW:
         return False
-    d = _component_distances(task, x, np.asarray([i]), np.asarray([j]))[0]
+    d = _component_distances(task, x, np.asarray([i]), np.asarray([j]), component_spec)[0]
     return bool(np.all(d <= np.minimum(radii[i], radii[j])))
 
 
-def _accuracy_check(task, graph, edges, graph_dir: Path) -> dict:
+def _accuracy_check(task, graph, edges, graph_dir: Path, component_spec: dict | None = None) -> dict:
     rng = np.random.default_rng(0)
     nn = len(graph["node_rows"])
     sample = np.sort(rng.choice(nn, size=min(500, nn), replace=False))
@@ -534,7 +558,7 @@ def _accuracy_check(task, graph, edges, graph_dir: Path) -> dict:
     x, r, d, f = graph["components"], graph["radii"], graph["node_demo"], graph["node_frames"]
     for p, i in enumerate(sample):
         for j in sample[p+1:]:
-            if _simple_pair_accept(task, x, r, d, f, int(i), int(j)):
+            if _simple_pair_accept(task, x, r, d, f, int(i), int(j), component_spec):
                 reference.add((int(i), int(j)))
     # Ensure no edge with both endpoints in the probe subset is omitted from the scan.
     passed = found == reference

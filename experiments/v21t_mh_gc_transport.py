@@ -203,6 +203,7 @@ def _g0_and_g1() -> dict:
               "quality_group_lengths": group_lengths}
     result["passed"] = bool(g0["passed"] and g1["passed"])
     _dump(OUT / "g0_g1_pregraph.json", result)
+    _dump(OUT / "gates_pregraph.json", result)
     return result
 
 

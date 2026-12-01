@@ -2230,11 +2230,7 @@ def stage_report() -> int:
         "| 2 | eef position `0.03158452322883651`; eef quaternion d_q `0.035924866307192715`; gripper `0.0037739619123945203`; relative position `0.015113707325171033`; object position `0.03301624611037901` | R1 seed `3000–3049` 재수집; full integration state와 실제 `current_action` 저장; demo `qacc_warmstart=0` |",
         "| 3 | eef position `0.03167241584781519`; eef quaternion d_q `0.0359584855927384`; relative position `0.3776705195195973`; relative quaternion d_q `0.9727320168167353`; object position `0.03310481684264102`; object quaternion d_q `0.10596677430433951` | Observable timer/sample/delay/current value와 `_obs_cache` snapshot 추가; 관측 입력은 R1/HDF5; label은 25 frame 뒤 forced observation |",
         "| 4 | qpos `0.048786624233827736`, `seed=3020:decision=8`; qvel `0.09564420989911146`, 같은 상태; forced observation mismatch `19/20`, 최대 `1.9489457607269287`, `seed=3046:decision=57` | 개정 4 시도는 코드 변경·실행 없이 중단됨; 개정 5는 R1 full-state restore 후 deepcopy 사용, replay 비교 제거, 근사 복원 허용치 적용 |",
-        ("| 5 | G1a `19/20`; `demo_288:frame=285`; A/B/A frame 수 `" +
-         f"`{next((row.get('branch_frames_A_B_A') for row in previous_g1a.get('states', []) if row.get('state_id') == 'demo_288:frame=285'), '—')}`" +
-         "; same-A label `" +
-         f"`{next((row.get('same_A_label') for row in previous_g1a.get('states', []) if row.get('state_id') == 'demo_288:frame=285'), '—')}`" +
-         " | 개정 5.1은 25 frame 전 성공/horizon 종료를 허용; 두 A의 실행 frame 수·종료 이유가 같고 실행된 frame의 관측·적분 상태 오차 `≤1e-9`, label 동일; B 종료 판정 제외 |"),
+        (f"| 5 | G1a `{sum(bool(row.get('passed')) for row in previous_g1a.get('states', []))}/{len(previous_g1a.get('states', []))}`; `demo_288:frame=285`; A/B/A frame 수 `{next((row.get('branch_frames_A_B_A') for row in previous_g1a.get('states', []) if row.get('state_id') == 'demo_288:frame=285'), '—')}`; same-A label `{next((row.get('same_A_label') for row in previous_g1a.get('states', []) if row.get('state_id') == 'demo_288:frame=285'), '—')}` | 개정 5.1은 25 frame 전 성공/horizon 종료를 허용; 두 A의 실행 frame 수·종료 이유가 같고 실행된 frame의 관측·적분 상태 오차 `≤1e-9`, label 동일; B 종료 판정 제외 |"),
         "",
         "### 개정 3 G1a 진단: 저장 시점 정렬",
         "",
@@ -2300,7 +2296,10 @@ def stage_report() -> int:
             available = [row for row in rows if isinstance(row.get(metric), (float, int))]
             if available:
                 worst = max(available, key=lambda row: row[metric])
-                lines.append(f"| {metric} | `{worst[metric]}` | `{worst[state_key]}` | `{worst.get(frame_key, '—')}` |")
+                frame_value = worst.get(frame_key)
+                if frame_value is None:
+                    frame_value = "—"
+                lines.append(f"| {metric} | `{worst[metric]}` | `{worst[state_key]}` | `{frame_value}` |")
         failed_states = [row for row in gates["G1a"].get("states", []) if not row.get("passed")]
         if failed_states:
             lines.extend(["", "#### G1a 실패 상태", "",
@@ -2413,7 +2412,8 @@ def stage_report() -> int:
         lines.extend([f"{name} — {label}.", "", "    " + command, ""])
     report_path = ROOT / "docs/reports/v2.1.1b_precision_verifier.md"
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    content = "\n".join(line.rstrip() for line in lines).rstrip() + "\n"
+    report_path.write_text(content, encoding="utf-8")
     print(json.dumps({"report": str(report_path), "root_head_before_report_commit": root_head,
                       "g1_passed": gates.get("G1", {}).get("passed"),
                       "resource_rows": len(resources)}, indent=2), flush=True)

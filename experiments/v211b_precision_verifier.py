@@ -2230,6 +2230,11 @@ def stage_report() -> int:
             if available:
                 worst = max(available, key=lambda row: row[metric])
                 lines.append(f"| {metric} | `{worst[metric]}` | `{worst[state_key]}` | `{worst.get(frame_key, '—')}` |")
+        failed_states = [row for row in gates["G1a"].get("states", []) if not row.get("passed")]
+        lines.extend(["", "#### G1a 실패 상태", "",
+                      "| 상태 | source | A/B/A frame 수 | A/B/A label | 관측 최대 오차 | 적분 상태 최대 오차 |", "|---|---|---|---|---:|---:|"])
+        for row in failed_states:
+            lines.append(f"| `{row['state_id']}` | {row['source']} | `{row['branch_frames_A_B_A']}` | `{row['branch_labels_A_B_A']}` | `{row['A_observation_max_abs_error']}` | `{row['A_integration_state_max_abs_error']}` |")
     if "G1b" in gates:
         lines.extend(["", "#### G1b 블록별 복원 오차 p50 / p90 / 최대", "",
                       "| 블록 | metric | p50 | p90 | 최대 | 상태 |", "|---|---|---:|---:|---:|---|"])

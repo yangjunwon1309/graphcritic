@@ -884,7 +884,7 @@ def main() -> int:
     elif args.stage == "b0":
         result = _b0()
     elif args.stage.startswith("eda-"):
-        result = _eda(args.stage.removeprefix("eda-"))
+        result = _eda(args.stage.removeprefix("eda-").replace("-", "_"))
     elif args.stage == "final-transport":
         result = _final_eval("transport_mh")
     elif args.stage == "final-tool-hang":

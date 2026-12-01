@@ -324,17 +324,21 @@ COMPONENT_SPEC.update({"state_fn": _transport_component_state,
 
 def _manual_component_state(obs: np.ndarray) -> np.ndarray:
     # Independent explicit slice calculations for the five-node G2 hand check.
-    p0, p1 = obs[0:3], obs[9:12]
-    q0 = np.asarray(obs[3:7], dtype=np.float64).copy()
-    q1 = np.asarray(obs[12:16], dtype=np.float64).copy()
+    values = np.asarray(obs, dtype=np.float64)
+    p0, p1 = values[0:3], values[9:12]
+    q0 = values[3:7].copy()
+    q1 = values[12:16].copy()
     q0 /= max(np.linalg.norm(q0), 1e-12); q1 /= max(np.linalg.norm(q1), 1e-12)
-    pp, pt, pl = obs[18:21], obs[25:28], obs[32:35]
-    qp, qt, ql = obs[21:25], obs[28:32], obs[35:39]
+    pp, pt, pl = values[18:21], values[25:28], values[32:35]
+    qp, qt, ql = (values[21:25].copy(), values[28:32].copy(), values[35:39].copy())
+    qp /= max(np.linalg.norm(qp), 1e-12)
+    qt /= max(np.linalg.norm(qt), 1e-12)
+    ql /= max(np.linalg.norm(ql), 1e-12)
     r0p = rotate_vector_xyzw(np.r_[-q0[:3], q0[3]], pp-p0)
     r0l = rotate_vector_xyzw(np.r_[-q0[:3], q0[3]], pl-p0)
     r1p = rotate_vector_xyzw(np.r_[-q1[:3], q1[3]], pp-p1)
     r1t = rotate_vector_xyzw(np.r_[-q1[:3], q1[3]], pt-p1)
-    return np.concatenate((p0, p1, q0, q1, [obs[7]-obs[8], obs[16]-obs[17]], pp, pt, pl,
+    return np.concatenate((p0, p1, q0, q1, [values[7]-values[8], values[16]-values[17]], pp, pt, pl,
                            qp, qt, ql, r0p, r0l, r1p, r1t))
 
 

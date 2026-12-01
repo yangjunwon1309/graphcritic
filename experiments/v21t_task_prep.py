@@ -349,9 +349,13 @@ def _b0() -> dict:
     eligible = list(g1.get("passed_datasets", []))
     if not eligible:
         raise RuntimeError("G1 has no passing dataset; B0 must not run")
-    probes = {name: _actor_probe(name) for name in eligible}
+    transport_probe = next((name for name in ("transport_mh", "transport_ph") if name in eligible), None)
+    probe_names = ([transport_probe] if transport_probe else [])
+    if "tool_hang_ph" in eligible:
+        probe_names.append("tool_hang_ph")
+    probes = {name: _actor_probe(name) for name in probe_names}
     expected = {name: (59, 14) if DATASETS[name]["task"] == "transport" else (53, 7)
-                for name in eligible}
+                for name in probe_names}
     dimension_results = {
         name: {"expected": list(expected[name]),
                "observed": [probes[name]["observation_dim"], probes[name]["action_dim"]],
@@ -374,7 +378,8 @@ def _b0() -> dict:
               "passed": obs_error == 0.0 and action_error == 0.0}
     result = {"g1_passed_datasets": eligible, "g1_failed_datasets": [
                   name for name in DATASETS if name not in eligible
-              ], "actor_probes": probes, "dimension_results": dimension_results,
+              ], "actor_probe_datasets": probe_names, "actor_probes": probes,
+              "dimension_results": dimension_results,
               "expected_dims": expected, "dimension_gate_passed": dims_pass,
               "actor_lr_schedule": {"points": lr_points, "critic_lr": 3e-4, "passed": lr_pass},
               "square_existing_path_comparison": square,

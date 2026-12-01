@@ -28,7 +28,7 @@ require_b0_gate() {
 require_dataset_ready() {
   local dataset=$1
   require_b0_gate
-  "$PY" -c 'import json,sys; g=json.load(open(sys.argv[1])); b=json.load(open(sys.argv[2])); n=sys.argv[3]; raise SystemExit(0 if g.get("datasets",{}).get(n,{}).get("passed") and n in b.get("actor_probes",{}) and b.get("passed") else 4)' \
+  "$PY" -c 'import json,sys; g=json.load(open(sys.argv[1])); b=json.load(open(sys.argv[2])); n=sys.argv[3]; probes=b.get("actor_probes",{}); task_probe="tool_hang_ph" if n == "tool_hang_ph" else next((x for x in ("transport_mh","transport_ph") if x in probes), None); raise SystemExit(0 if g.get("datasets",{}).get(n,{}).get("passed") and task_probe in probes and b.get("passed") else 4)' \
     "$OUT/g1.json" "$OUT/b0.json" "$dataset"
 }
 
@@ -84,7 +84,7 @@ case "$STAGE" in
     ;;
   b0)
     "$PY" -c 'import json,sys; raise SystemExit(0 if json.load(open(sys.argv[1])).get("passed_any_dataset") else 4)' "$OUT/g1.json"
-    run_task_stage b0 b0
+    run_task_stage b0-task-probe b0
     ;;
   eda-transport-mh|eda-transport-ph|eda-tool-hang-ph)
     case "$STAGE" in

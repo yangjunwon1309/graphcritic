@@ -306,10 +306,10 @@ def load_robomimic_task(
     *,
     cache_dir: str | Path,
 ) -> RobomimicTaskData:
-    """Load Transport MH or Tool Hang PH into read-only NPY memmaps."""
-    supported = {"can": "mh", "square": "mh", "transport": "mh", "tool_hang": "ph"}
-    if supported.get(task) != dataset_type:
-        raise ValueError("supported task/data pairs are Can MH, Square MH, Transport MH, and Tool Hang PH")
+    """Load supported low-dimensional robomimic tasks into read-only NPY memmaps."""
+    supported = {"can": {"mh"}, "square": {"mh"}, "transport": {"mh", "ph"}, "tool_hang": {"ph"}}
+    if dataset_type not in supported.get(task, set()):
+        raise ValueError("supported task/data pairs are Can MH, Square MH, Transport MH/PH, and Tool Hang PH")
     try:
         import h5py
     except ImportError as exc:  # pragma: no cover - bench environment only

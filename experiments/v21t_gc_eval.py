@@ -116,13 +116,14 @@ def _g0() -> dict:
                              "merge-base", "--is-ancestor", commit, head], check=False).returncode == 0
         if not ok:
             raise RuntimeError(f"required ancestor {commit} missing from {label}")
-    expected_pointers = {"third_party/qc": "d2d6234", "third_party/fql": "e8cd16e",
-                         "third_party/dqc": "978f34a"}
+    expected_pointers = {"third_party/qc": ("d2d6234", "qc"),
+                         "third_party/fql": ("e8cd16e", "fql"),
+                         "third_party/dqc": ("978f34a", "dqc")}
     pointers = {}
-    for path, prefix in expected_pointers.items():
+    for path, (prefix, repo_name) in expected_pointers.items():
         actual = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", f"HEAD:{path}"], text=True).strip()
         pointers[path] = {"actual": actual, "expected_prefix": prefix, "passed": actual.startswith(prefix)}
-        if not pointers[path]["passed"] or not actual.startswith(repos["qc" if "qc" in path else "fql" if "fql" in path else "dqc"]["head"][:7]):
+        if not pointers[path]["passed"] or actual != repos[repo_name]["head"]:
             raise RuntimeError(f"submodule pointer mismatch: {path}: {pointers[path]}")
     bench = ROOT / ".pixi/envs/bench/bin/python"
     if not bench.is_file():

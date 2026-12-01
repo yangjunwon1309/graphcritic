@@ -326,6 +326,16 @@ def _success_info(info) -> bool:
     return any(_success_info(value) for value in info.values() if isinstance(value, dict))
 
 
+def _step_terminal_reason(env, success: bool, terminated: bool, truncated: bool):
+    if success:
+        return "success"
+    if truncated or int(getattr(env, "t", -1)) >= 400:
+        return "horizon"
+    if terminated:
+        return "terminated"
+    return None
+
+
 def _make_env():
     from utils.robomimic import make_robomimic_env
 
@@ -784,7 +794,8 @@ def _run_g1_rev5_candidate(snapshot_env, actor, graph: dict, state_id: str,
         snapshot_env, state_id=state_id, clone_label=label
     )
     observations, integration_states = [], []
-    success, done = False, False
+    success = False
+    terminal_reason = None
     obs = None
     candidate = np.asarray(action35, dtype=np.float32).reshape(5, 7)
     continuation_chunk = None
@@ -805,8 +816,10 @@ def _run_g1_rev5_candidate(snapshot_env, actor, graph: dict, state_id: str,
         success = success or bool(float(reward) > 0.0 or _success_info(info))
         observations.append(np.asarray(obs, dtype=np.float32).copy())
         integration_states.append(_get_mujoco_integration_state(branch))
-        done = bool(terminated or truncated)
-        if done:
+        terminal_reason = _step_terminal_reason(
+            branch, success, bool(terminated), bool(truncated)
+        )
+        if terminal_reason is not None:
             break
     stable = _force_until_stable(branch, max_updates=4)
     stable_observation = np.asarray(stable["observation"], dtype=np.float32)
@@ -818,6 +831,7 @@ def _run_g1_rev5_candidate(snapshot_env, actor, graph: dict, state_id: str,
         "integration_states": integration_states,
         "frames": len(observations),
         "horizon_complete": len(observations) == 25,
+        "terminal_reason": terminal_reason or "25_frames",
         "success": bool(success), "label": label_value,
         "min_rho": min_rho, "forced_observation": stable_observation,
         "observation_stable": bool(stable["stable"]),
@@ -887,8 +901,10 @@ def stage_g1a_rev5() -> int:
             observation_error_frame = None
             state_error_frame = None
             same_length = False
+            same_terminal_reason = False
             if first_a is not None and a_again is not None:
                 same_length = first_a["frames"] == a_again["frames"]
+                same_terminal_reason = first_a["terminal_reason"] == a_again["terminal_reason"]
                 if same_length:
                     observation_error = 0.0
                     integration_error = 0.0
@@ -907,7 +923,9 @@ def stage_g1a_rev5() -> int:
                             state_error_frame = frame_index + 1
             state_passed = bool(
                 candidate_b_index is not None and same_length
-                and all(item["horizon_complete"] for item in candidate_results)
+                and same_terminal_reason
+                and (first_a["frames"] == 25
+                     or first_a["terminal_reason"] in {"success", "horizon"})
                 and observation_error is not None and observation_error <= 1e-9
                 and integration_error is not None and integration_error <= 1e-9
                 and candidate_results[0]["label"] == candidate_results[2]["label"]
@@ -919,6 +937,8 @@ def stage_g1a_rev5() -> int:
                 "candidate_B_differs_from_A": candidate_b_index is not None,
                 "branch_labels_A_B_A": branch_labels,
                 "branch_frames_A_B_A": [item["frames"] for item in candidate_results],
+                "branch_terminal_reasons_A_B_A": [item["terminal_reason"] for item in candidate_results],
+                "A_terminal_reason_equal": same_terminal_reason,
                 "same_A_label": bool(first_a and a_again and first_a["label"] == a_again["label"]),
                 "A_observation_max_abs_error": observation_error,
                 "A_observation_max_error_frame": observation_error_frame,
@@ -940,11 +960,27 @@ def stage_g1a_rev5() -> int:
     finally:
         env.close()
     failures = [row for row in state_rows if not row["passed"]]
+    early_end_states = [
+        {
+            "state_id": row["state_id"],
+            "reason": row["branch_terminal_reasons_A_B_A"][0],
+            "frames": row["branch_frames_A_B_A"][0],
+        }
+        for row in state_rows
+        if row["branch_frames_A_B_A"] and row["branch_frames_A_B_A"][0] < 25
+    ]
+    early_end_reason_counts = {
+        reason: sum(row["reason"] == reason for row in early_end_states)
+        for reason in sorted({row["reason"] for row in early_end_states})
+    }
     result = {
-        "schema_version": "robomimic_v211b_g1a_rev5_v1",
+        "schema_version": "robomimic_v211b_g1a_rev51_v1",
         "rollout_states_tested": sum(row["source"] == "rollout" for row in state_rows),
         "demo_states_tested": sum(row["source"] == "demo" for row in state_rows),
         "integration_state_limit": 1e-9, "observation_limit": 1e-9,
+        "early_end_state_count": len(early_end_states),
+        "early_end_reason_counts": early_end_reason_counts,
+        "early_end_states": early_end_states,
         "states": state_rows, "failure_state_ids": [row["state_id"] for row in failures],
         "passed": bool(len(state_rows) == 20 and not failures),
     }
@@ -1560,31 +1596,37 @@ def _simulate_candidate(env, agent, action35: np.ndarray,
                         continuation_keys: list, graph: dict) -> dict:
     success = False
     executed = 0
-    done = False
+    terminal_reason = None
     observation = None
     for action in np.asarray(action35, dtype=np.float32).reshape(5, 7):
         observation, reward, terminated, truncated, info = env.step(action)
         executed += 1
         success = success or bool(float(reward) > 0.0 or _success_info(info))
-        done = bool(terminated or truncated)
-        if done:
+        terminal_reason = _step_terminal_reason(
+            env, success, bool(terminated), bool(truncated)
+        )
+        if terminal_reason is not None:
             break
-    if executed < 25 and not done:
+    if executed < 25 and terminal_reason is None:
         for key in continuation_keys:
             chunk = _sample_one_chunk(agent, observation, key)
             for action in chunk:
-                if executed >= 25 or done:
+                if executed >= 25 or terminal_reason is not None:
                     break
                 observation, reward, terminated, truncated, info = env.step(action)
                 executed += 1
                 success = success or bool(float(reward) > 0.0 or _success_info(info))
-                done = bool(terminated or truncated)
-                if done:
+                terminal_reason = _step_terminal_reason(
+                    env, success, bool(terminated), bool(truncated)
+                )
+                if terminal_reason is not None:
                     break
-            if executed >= 25 or done:
+            if executed >= 25 or terminal_reason is not None:
                 break
-    if executed < 25 and not done:
+    if executed < 25 and terminal_reason is None:
         raise RuntimeError(f"counterfactual branch stopped before frame 25: {executed}")
+    if terminal_reason is None:
+        terminal_reason = "25_frames"
     final_sim_state = np.asarray(env.env.get_state()["states"]).copy()
     stabilized = _force_until_stable(env, max_updates=4)
     final_observation = np.asarray(stabilized["observation"], dtype=np.float32)
@@ -1593,10 +1635,11 @@ def _simulate_candidate(env, agent, action35: np.ndarray,
     label_value = bool(success or final_rho <= 1.0)
     return {
         "label": label_value, "success": bool(success), "executed_frames": executed,
+        "terminal_reason": terminal_reason,
         "observation": final_observation, "sim_state": final_sim_state,
         "min_rho": final_rho, "nearest_node": int(mapped["nearest_node"][0]),
         "final_cost": float(mapped["acceptable_cost"][0]),
-        "truncated": bool(done and not success and executed < 25),
+        "truncated": bool(terminal_reason == "horizon" and executed < 25),
         "observation_stable": bool(stabilized["stable"]),
         "observation_update_count": int(stabilized["updates"]),
         "first_vs_stable_block_errors": stabilized["first_vs_stable_block_errors"],
@@ -2148,6 +2191,9 @@ def stage_report() -> int:
     r1 = json.loads(r1_path.read_text(encoding="utf-8")) if r1_path.is_file() else {}
     cleanup_path = OUT / "logs/intermediate/g1_attempt5_rev4/cleanup.json"
     cleanup = json.loads(cleanup_path.read_text(encoding="utf-8")) if cleanup_path.is_file() else {}
+    previous_g1a_path = OUT / "logs/intermediate/g1_attempt6_rev5/gates/g1a_rev5.json"
+    previous_g1a = (json.loads(previous_g1a_path.read_text(encoding="utf-8"))
+                    if previous_g1a_path.is_file() else {})
 
     lines = [
         "# Graph Critic v2.1.1b precision verifier — Square",
@@ -2173,14 +2219,20 @@ def stage_report() -> int:
         f"| 개정 4 정리 | 종료 PID `{cleanup.get('terminated_pids', [])}`; GPU process `{cleanup.get('gpu_processes', [])}`; 미커밋 코드 `{cleanup.get('uncommitted_revision4_changes', False)}` |",
         "",
         "개정 5 기준: 라벨에는 후보 간 같은 시작점과 허용치보다 작은 복원 오차만 필요하다.",
+        "개정 5.1: 25 frame 전 성공/horizon 종료 허용; A1/A2 frame·종료 이유 일치; 실행 frame 관측·적분 상태 오차 `≤1e-9`; A labels 동일; B 종료 시점 판정 제외. Counterfactual은 성공 시 해당 frame에서 종료하고 label `1`.",
         "",
-        "### 이전 G1 실패 1–4와 후속 변경",
+        "### 이전 G1 실패 1–5와 후속 변경",
         "",
         "| 실패 | 수치 | 후속 변경 |", "|---|---|---|",
         "| 1 | rollout relative quaternion raw `1.9961783289909363`; demo relative quaternion raw `1.9898642301559448`; demo relative position `0.897356703877449` | quaternion sign-invariant comparison; demo frame `0–4` 제외; wrapper reset 1회; wrapper fields 직접 설정 |",
         "| 2 | eef position `0.03158452322883651`; eef quaternion d_q `0.035924866307192715`; gripper `0.0037739619123945203`; relative position `0.015113707325171033`; object position `0.03301624611037901` | R1 seed `3000–3049` 재수집; full integration state와 실제 `current_action` 저장; demo `qacc_warmstart=0` |",
         "| 3 | eef position `0.03167241584781519`; eef quaternion d_q `0.0359584855927384`; relative position `0.3776705195195973`; relative quaternion d_q `0.9727320168167353`; object position `0.03310481684264102`; object quaternion d_q `0.10596677430433951` | Observable timer/sample/delay/current value와 `_obs_cache` snapshot 추가; 관측 입력은 R1/HDF5; label은 25 frame 뒤 forced observation |",
         "| 4 | qpos `0.048786624233827736`, `seed=3020:decision=8`; qvel `0.09564420989911146`, 같은 상태; forced observation mismatch `19/20`, 최대 `1.9489457607269287`, `seed=3046:decision=57` | 개정 4 시도는 코드 변경·실행 없이 중단됨; 개정 5는 R1 full-state restore 후 deepcopy 사용, replay 비교 제거, 근사 복원 허용치 적용 |",
+        ("| 5 | G1a `19/20`; `demo_288:frame=285`; A/B/A frame 수 `" +
+         f"`{next((row.get('branch_frames_A_B_A') for row in previous_g1a.get('states', []) if row.get('state_id') == 'demo_288:frame=285'), '—')}`" +
+         "; same-A label `" +
+         f"`{next((row.get('same_A_label') for row in previous_g1a.get('states', []) if row.get('state_id') == 'demo_288:frame=285'), '—')}`" +
+         " | 개정 5.1은 25 frame 전 성공/horizon 종료를 허용; 두 A의 실행 frame 수·종료 이유가 같고 실행된 frame의 관측·적분 상태 오차 `≤1e-9`, label 동일; B 종료 판정 제외 |"),
         "",
         "### 개정 3 G1a 진단: 저장 시점 정렬",
         "",
@@ -2201,9 +2253,9 @@ def stage_report() -> int:
             lines.append(f"| `{state_id}` | `{frame}` | `{saved_time:.17g}` | `{delta:.17g}` |")
     else:
         lines.append("미실행.")
-    lines.extend(["", "### G1 개정 5", "", "| 게이트 | 통과 | 상태 수 | 기준 |", "|---|---:|---:|---|"])
+    lines.extend(["", "### G1 개정 5.1", "", "| 게이트 | 통과 | 상태 수 | 기준 |", "|---|---:|---:|---|"])
     for name, criterion in (
-        ("G1a", "A/B/A; integration state·env.step observation `≤1e-9`; A labels equal"),
+        ("G1a", "A/B/A; early success/horizon allowed; A frame/reason equal; executed-frame integration state·observation `≤1e-9`; A labels equal; B end ignored"),
         ("G1b", "position/gripper `≤0.003`; quaternion d_q `≤0.026`; relative report only"),
         ("G1c", "50 R1 episodes; current_action exact"),
         ("G1d", "60 states; stable ≤4 updates; relative position `≤1e-5`; relative quaternion d_q `≤1e-4`"),
@@ -2231,10 +2283,12 @@ def stage_report() -> int:
                 worst = max(available, key=lambda row: row[metric])
                 lines.append(f"| {metric} | `{worst[metric]}` | `{worst[state_key]}` | `{worst.get(frame_key, '—')}` |")
         failed_states = [row for row in gates["G1a"].get("states", []) if not row.get("passed")]
-        lines.extend(["", "#### G1a 실패 상태", "",
-                      "| 상태 | source | A/B/A frame 수 | A/B/A label | 관측 최대 오차 | 적분 상태 최대 오차 |", "|---|---|---|---|---:|---:|"])
-        for row in failed_states:
-            lines.append(f"| `{row['state_id']}` | {row['source']} | `{row['branch_frames_A_B_A']}` | `{row['branch_labels_A_B_A']}` | `{row['A_observation_max_abs_error']}` | `{row['A_integration_state_max_abs_error']}` |")
+        if failed_states:
+            lines.extend(["", "#### G1a 실패 상태", "",
+                          "| 상태 | source | A/B/A frame 수 | A/B/A 종료 이유 | A label 일치 | A/B/A label | 관측 최대 오차 | 적분 상태 최대 오차 |", "|---|---|---|---|---:|---|---:|---:|"])
+            for row in failed_states:
+                lines.append(f"| `{row['state_id']}` | {row['source']} | `{row['branch_frames_A_B_A']}` | `{row.get('branch_terminal_reasons_A_B_A', '—')}` | `{row.get('A_terminal_reason_equal', '—')}` | `{row['branch_labels_A_B_A']}` | `{row['A_observation_max_abs_error']}` | `{row['A_integration_state_max_abs_error']}` |")
+        lines.extend(["", f"조기 종료 상태 수: `{gates['G1a'].get('early_end_state_count', '—')}`; 이유별 수: `{json.dumps(gates['G1a'].get('early_end_reason_counts', {}), sort_keys=True)}`"])
     if "G1b" in gates:
         lines.extend(["", "#### G1b 블록별 복원 오차 p50 / p90 / 최대", "",
                       "| 블록 | metric | p50 | p90 | 최대 | 상태 |", "|---|---|---:|---:|---:|---|"])
@@ -2304,7 +2358,7 @@ def stage_report() -> int:
             for source, metrics in (row.get("selection_success") or {}).items():
                 lines.append(f"| {name} {source} 선택 성공률 | random `{metrics['random_success_rate']}`; critic `{metrics['critic_success_rate']}`; verifier argmax `{metrics['verifier_argmax_success_rate']}`; verifier-pass critic `{metrics['verifier_pass_critic_success_rate']}` | — | — | — | — | — |")
 
-    lines.extend(["", "## 5. 수치", "", "1절의 과거 G1 결과, 개정 3 저장 시점 정렬, 개정 5 G1, 안정화 수치.",
+    lines.extend(["", "## 5. 수치", "", "1절의 과거 G1 결과, 개정 3 저장 시점 정렬, 개정 5.1 G1, 안정화 수치.",
                   "", "## 6. 단계별 자원", "",
                   "| 단계 | MemoryMax GiB | wall time | 최대 RSS KiB | 종료 코드 |",
                   "|---|---:|---:|---:|---:|"])
@@ -2316,7 +2370,7 @@ def stage_report() -> int:
             continue
         resources.append((path, record))
     for path, record in resources:
-        stage = path.name.removesuffix(".resources.json")
+        stage = path.relative_to(OUT / "logs").as_posix().removesuffix(".resources.json")
         lines.append(f"| {stage} | `{record.get('memory_max_gib', '—')}` | `{record.get('wall_time', '—')}` | `{record.get('maximum_rss_kib', '—')}` | `{record.get('exit_code', '—')}` |")
     if not resources:
         lines.append("| 미실행 | — | — | — | — |")

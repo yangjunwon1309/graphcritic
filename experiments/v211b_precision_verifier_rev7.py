@@ -895,6 +895,7 @@ def stage_report_rev7() -> int:
     noise = json.loads(NOISE_JSON.read_text(encoding="utf-8")) if NOISE_JSON.is_file() else {}
     p0 = json.loads(P0_JSON.read_text(encoding="utf-8")) if P0_JSON.is_file() else {}
     p1 = json.loads(P1_JSON.read_text(encoding="utf-8")) if P1_JSON.is_file() else {}
+    cell = lambda value: "—" if value is None else str(value)
     rev6_groups = {row["group"]: row for row in rev6_cf.get("groups", [])}
     rev7_groups = {row["group"]: row for row in rev7_cf.get("groups", [])}
     noise_by_group = {row["group"]: row for row in rev7_groups.values()}
@@ -928,10 +929,10 @@ def stage_report_rev7() -> int:
     for group in base.GROUP_ORDER:
         row6, row7 = rev6_groups.get(group, {}), rev7_groups.get(group, {})
         for label, key in metrics:
-            lines.append(f"| {group} | {label} | `{row6.get(key, '—')}` | `{row7.get(key, '—')}` |")
+            lines.append(f"| {group} | {label} | `{cell(row6.get(key))}` | `{cell(row7.get(key))}` |")
         noise_row = noise_by_group.get(group, {})
-        lines.append(f"| {group} | 노이즈 재실행 수 | `{row6.get('noise_rerun_count', '—')}` | `{noise_row.get('noise_rerun_count', '—')}` |")
-        lines.append(f"| {group} | 노이즈 label 변경 비율 | `{row6.get('noise_label_changed_fraction', '—')}` | `{noise_row.get('noise_label_changed_fraction', '—')}` |")
+        lines.append(f"| {group} | 노이즈 재실행 수 | `{cell(row6.get('noise_rerun_count'))}` | `{cell(noise_row.get('noise_rerun_count'))}` |")
+        lines.append(f"| {group} | 노이즈 label 변경 비율 | `{cell(row6.get('noise_label_changed_fraction'))}` | `{cell(noise_row.get('noise_label_changed_fraction'))}` |")
     lines.extend(["", "### Verifier: revision 6 · revision 7", "",
                   "| 모델 | 지표 | Rev6 | Rev7 |", "|---|---|---:|---:|"])
     for name, slug in (("V-MLP", "v_mlp"), ("V-LR", "v_lr"), ("S-LR", "s_lr")):
@@ -942,7 +943,7 @@ def stage_report_rev7() -> int:
         for label, key in (("test AUC", "test_auc"),
                            ("상태 내 AUC", "test_confirmed_state_auc_mean"),
                            ("과신 비율", "test_overconfidence_fraction")):
-            lines.append(f"| {name} | {label} | `{old_metrics.get(key, '—')}` | `{new_metrics.get(key, '—')}` |")
+            lines.append(f"| {name} | {label} | `{cell(old_metrics.get(key))}` | `{cell(new_metrics.get(key))}` |")
         if name in {"V-MLP", "V-LR"}:
             for source in ("demo", "rollout"):
                 for label, key in (("무작위 성공률", "random_success_rate"),
@@ -951,7 +952,7 @@ def stage_report_rev7() -> int:
                                    ("verifier 통과 후보 중 critic 성공률", "verifier_pass_critic_success_rate")):
                     old_value = (old_metrics.get("selection_success") or {}).get(source, {}).get(key)
                     new_value = (new_metrics.get("selection_success") or {}).get(source, {}).get(key)
-                    lines.append(f"| {name} {source} | {label} | `{old_value if old_value is not None else '—'}` | `{new_value if new_value is not None else '—'}` |")
+                    lines.append(f"| {name} {source} | {label} | `{cell(old_value)}` | `{cell(new_value)}` |")
     lines.extend(["", "### Revision 7 label and worker data", "",
                   f"상태 수: `{rev7_cf.get('state_count', '—')}`; 후보 수: `{rev7_cf.get('candidate_count', '—')}`; "
                   f"확정 상태 수: `{rev7_cf.get('confirmed_state_count', '—')}`; "

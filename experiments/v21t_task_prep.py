@@ -15,6 +15,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "third_party/dqc"))
 sys.path.insert(0, str(ROOT / "experiments"))
 
 OUT = ROOT / "outputs/robomimic/v21t"

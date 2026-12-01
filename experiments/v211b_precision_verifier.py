@@ -2069,7 +2069,8 @@ def _verifier_model(model_name: str, input_dim: int):
 def _make_feature_rows(manifest: dict, observations: np.ndarray, candidate_actions: np.ndarray):
     state_count = len(manifest["states"])
     state_index = np.repeat(np.arange(state_count, dtype=np.int64), 8)
-    labels = np.load(OUT / "counterfactual_rev5.npz", allow_pickle=False)["labels"].reshape(-1).astype(np.int8)
+    labels_by_state = np.load(OUT / "counterfactual_rev5.npz", allow_pickle=False)["labels"].astype(np.int8)
+    labels = labels_by_state.reshape(-1)
     splits = np.asarray([row["split"] for row in manifest["states"]], dtype=object)
     sources = np.asarray([row["source"] for row in manifest["states"]], dtype=object)
     group_names = np.asarray([row["group"] for row in manifest["states"]], dtype=object)
@@ -2086,6 +2087,7 @@ def _make_feature_rows(manifest: dict, observations: np.ndarray, candidate_actio
     return {
         "state_index": state_index, "labels": labels, "row_splits": row_splits,
         "state_splits": splits, "sources": sources[state_index], "groups": group_names[state_index],
+        "labels_by_state": labels_by_state,
         "state_features": state_rows, "joint_features": joint,
         "state_mean": state_mean.astype(np.float32), "state_std": state_std.astype(np.float32),
     }
@@ -2183,7 +2185,7 @@ def stage_verifier(model_name: str) -> int:
         for state_index in range(len(manifest["states"])):
             if manifest["states"][state_index]["split"] != "test":
                 continue
-            ys = labels[state_index]
+            ys = features["labels_by_state"][state_index]
             if np.any(ys) and np.any(~ys):
                 ids = np.arange(state_index * 8, state_index * 8 + 8, dtype=np.int64)
                 value = _auc(ys, test_prob_by_row[ids])
@@ -2198,7 +2200,8 @@ def stage_verifier(model_name: str) -> int:
             state_ids = [
                 idx for idx, row in enumerate(manifest["states"])
                 if row["split"] == "test" and row["source"] == source
-                and np.any(labels[idx]) and np.any(~labels[idx])
+                and np.any(features["labels_by_state"][idx])
+                and np.any(~features["labels_by_state"][idx])
             ]
             source_metrics = {
                 "confirmed_test_state_count": int(len(state_ids)),
@@ -2209,7 +2212,7 @@ def stage_verifier(model_name: str) -> int:
                 random_values, critic_values, argmax_values, pass_values = [], [], [], []
                 for state_index in state_ids:
                     row_ids = np.arange(state_index * 8, state_index * 8 + 8, dtype=np.int64)
-                    y_state = labels[state_index]
+                    y_state = features["labels_by_state"][state_index]
                     p_state = probabilities_all[row_ids]
                     critic_choice = int(np.argmax(critic_scores[state_index]))
                     verifier_choice = int(np.argmax(p_state))

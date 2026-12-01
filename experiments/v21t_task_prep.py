@@ -497,12 +497,14 @@ def _feature_arrays(name: str, data, object_layout: dict):
         if absolute and sensor_name.endswith("_quat") and hi - lo == 4:
             pose_pairs.setdefault(sensor_name[:-5], {})["quat"] = (object_start + lo, object_start + hi)
     object_names = []
-    if pose_pairs and all("pos" in pair and "quat" in pair for pair in pose_pairs.values()):
-        for object_name, pair in sorted(pose_pairs.items()):
-            ps, qs = pair["pos"], pair["quat"]
+    for object_name, pair in sorted(pose_pairs.items()):
+        if "pos" in pair:
+            ps = pair["pos"]
             comps[f"object:{object_name}:position"] = np.asarray(obs_block[:, slice(*ps)], dtype=np.float64)
-            comps[f"object:{object_name}:quaternion"] = np.asarray(obs_block[:, slice(*qs)], dtype=np.float64)
             object_names.append(object_name)
+        if "quat" in pair:
+            qs = pair["quat"]
+            comps[f"object:{object_name}:quaternion"] = np.asarray(obs_block[:, slice(*qs)], dtype=np.float64)
     relative_sensor_values = {}
     for sensor in (object_layout.get("relative_position_sensors", [])
                    if object_layout.get("object_sensor_layout_matches_object_state") else []):

@@ -83,9 +83,10 @@ def _sha256(path: Path) -> str:
 def _quantiles(values) -> dict:
     a = np.asarray(values, dtype=np.float64)
     if not a.size:
-        return {"count": 0, "p10": None, "p50": None, "p90": None, "max": None}
+        return {"count": 0, "min": None, "p10": None, "p50": None, "p90": None, "max": None}
     return {
         "count": int(a.size),
+        "min": float(np.min(a)),
         "p10": float(np.quantile(a, 0.10)),
         "p50": float(np.quantile(a, 0.50)),
         "p90": float(np.quantile(a, 0.90)),
@@ -537,20 +538,28 @@ def _component_spec():
 
 
 def _dist_one(states, i, j, component: int, spec) -> np.ndarray:
-    a = np.asarray(states[i], dtype=np.float64)
-    b = np.asarray(states[j], dtype=np.float64)
+    # Index only the component columns. Indexing the full 26-D rows first makes
+    # two large advanced-index copies for every predicate in the all-pairs scan.
     if component == 0:
+        a = states[i, 0:7]
+        b = states[j, 0:7]
         return np.max(np.abs(a[:, 0:7] - b[:, 0:7]), axis=1)
     if component == 1:
-        return np.max(np.abs(a[:, 7:9] - b[:, 7:9]), axis=1)
+        a = states[i, 7:9]
+        b = states[j, 7:9]
+        return np.max(np.abs(a - b), axis=1)
     if 2 <= component <= 7:
         lo, hi = spec["slices"][component]
         scale = spec["object_scales"][component - 2]
-        return np.max(np.abs(a[:, lo:hi] - b[:, lo:hi]) / scale[None, :], axis=1)
+        a = states[i, lo:hi]
+        b = states[j, lo:hi]
+        return np.max(np.abs(a - b) / scale[None, :], axis=1)
     if component == 8:
-        return np.linalg.norm(a[:, 19:22] - b[:, 19:22], axis=1)
-    qa = a[:, 22:26]
-    qb = b[:, 22:26]
+        a = states[i, 19:22]
+        b = states[j, 19:22]
+        return np.linalg.norm(a - b, axis=1)
+    qa = states[i, 22:26]
+    qb = states[j, 22:26]
     na = np.maximum(np.linalg.norm(qa, axis=1), 1e-12)
     nb = np.maximum(np.linalg.norm(qb, axis=1), 1e-12)
     dot = np.abs(np.sum(qa * qb, axis=1) / (na * nb))
@@ -665,43 +674,49 @@ def _graph_build(dataset: str) -> dict:
     spool.unlink(missing_ok=True)
     with spool.open("wb") as edge_stream:
         all_cols = np.arange(nn, dtype=np.int32)
+        # Keep the required 512-row outer block while tiling the column side.
+        # This bounds temporary pair indices and component work arrays without
+        # changing the set or ordering of tested pairs.
+        column_tile = 4096
         for block_start in range(0, nn, BLOCK_ROWS):
             block = np.arange(block_start, min(nn, block_start + BLOCK_ROWS), dtype=np.int32)
-            bi, bj = np.nonzero(all_cols[None, :] > block[:, None])
-            if not len(bi):
-                continue
-            ii = block[bi]
-            jj = all_cols[bj]
-            keep = ~((node_demo[ii] == node_demo[jj]) & (np.abs(node_frames[ii] - node_frames[jj]) == WINDOW))
-            ii, jj = ii[keep], jj[keep]
-            same = node_demo[ii] == node_demo[jj]
-            tested_same += int(np.count_nonzero(same))
-            tested_cross += int(np.count_nonzero(~same))
-            active = np.ones(len(ii), dtype=np.bool_)
-            for component in range(len(spec["names"])):
-                active_ids = np.flatnonzero(active)
-                if not len(active_ids):
-                    break
-                d = _dist_one(comp, ii[active_ids], jj[active_ids], component, spec)
-                limit = np.minimum(radii[ii[active_ids], component], radii[jj[active_ids], component])
-                fail = d > limit
-                first_reject[component] += int(np.count_nonzero(fail))
-                active[active_ids[fail]] = False
-            keep_ids = np.flatnonzero(active)
-            if len(keep_ids):
-                ei, ej = ii[keep_ids], jj[keep_ids]
-                ratio = np.empty((len(ei), len(spec["names"])), dtype=np.float64)
+            for col_start in range(0, nn, column_tile):
+                cols = all_cols[col_start : min(nn, col_start + column_tile)]
+                bi, bj = np.nonzero(cols[None, :] > block[:, None])
+                if not len(bi):
+                    continue
+                ii = block[bi]
+                jj = cols[bj]
+                keep = ~((node_demo[ii] == node_demo[jj]) & (np.abs(node_frames[ii] - node_frames[jj]) == WINDOW))
+                ii, jj = ii[keep], jj[keep]
+                same = node_demo[ii] == node_demo[jj]
+                tested_same += int(np.count_nonzero(same))
+                tested_cross += int(np.count_nonzero(~same))
+                active = np.ones(len(ii), dtype=np.bool_)
                 for component in range(len(spec["names"])):
-                    d = _dist_one(comp, ei, ej, component, spec)
-                    ratio[:, component] = d / np.minimum(radii[ei, component], radii[ej, component])
-                rho = np.max(ratio, axis=1)
-                np.add.at(limiter, np.argmax(ratio, axis=1), 1)
-                rho_parts.append(rho)
-                accepted_same += int(np.count_nonzero(node_demo[ei] == node_demo[ej]))
-                accepted_cross += int(np.count_nonzero(node_demo[ei] != node_demo[ej]))
-                edge_different_sets += int(np.count_nonzero(np.any(node_done[ei] != node_done[ej], axis=1)))
-                np.column_stack((ei, ej)).astype(np.int32, copy=False).tofile(edge_stream)
-            rejected += int(len(ii) - len(keep_ids))
+                    active_ids = np.flatnonzero(active)
+                    if not len(active_ids):
+                        break
+                    d = _dist_one(comp, ii[active_ids], jj[active_ids], component, spec)
+                    limit = np.minimum(radii[ii[active_ids], component], radii[jj[active_ids], component])
+                    fail = d > limit
+                    first_reject[component] += int(np.count_nonzero(fail))
+                    active[active_ids[fail]] = False
+                keep_ids = np.flatnonzero(active)
+                if len(keep_ids):
+                    ei, ej = ii[keep_ids], jj[keep_ids]
+                    ratio = np.empty((len(ei), len(spec["names"])), dtype=np.float64)
+                    for component in range(len(spec["names"])):
+                        d = _dist_one(comp, ei, ej, component, spec)
+                        ratio[:, component] = d / np.minimum(radii[ei, component], radii[ej, component])
+                    rho = np.max(ratio, axis=1)
+                    np.add.at(limiter, np.argmax(ratio, axis=1), 1)
+                    rho_parts.append(rho)
+                    accepted_same += int(np.count_nonzero(node_demo[ei] == node_demo[ej]))
+                    accepted_cross += int(np.count_nonzero(node_demo[ei] != node_demo[ej]))
+                    edge_different_sets += int(np.count_nonzero(np.any(node_done[ei] != node_done[ej], axis=1)))
+                    np.column_stack((ei, ej)).astype(np.int32, copy=False).tofile(edge_stream)
+                rejected += int(len(ii) - len(keep_ids))
 
     edge_count = spool.stat().st_size // (2 * np.dtype(np.int32).itemsize)
     edge_path = out / "edges_augmented.npy"

@@ -37,6 +37,9 @@ case "$STAGE" in
   data|audit|graph|support|b0|g4)
     [[ $# == 1 ]] || { echo "$STAGE requires TASK" >&2; exit 2; }
     TASK=$1
+    if [[ $STAGE == b0 || $STAGE == g4 ]]; then
+      gpu_free "${STAGE}-${TASK}"
+    fi
     run_stage "$STAGE-$TASK" "$STAGE" --task "$TASK"
     ;;
   train)

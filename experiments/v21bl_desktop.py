@@ -107,6 +107,9 @@ def stage_a_eval(task: str, step: int) -> dict:
 
 
 def _existing_final_path(task: str, step: int, n: int) -> Path:
+    if task == "square" and n == 32:
+        return ROOT / (f"outputs/robomimic/v21e/graph_select/evaluations/"
+                       f"square/actor_{step:06d}_n32.json")
     return ROOT / (f"outputs/robomimic/v21e/graph_select/revision1/evaluations/"
                    f"{task}/actor_{step:06d}_n{n}.json")
 

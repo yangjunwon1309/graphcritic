@@ -645,7 +645,8 @@ def _load_setting_context(name: str, *, seed: int, graph_template: bool = True):
 
 
 def _load_actor_for_eval(name: str, condition: str, step: int, context: dict,
-                         *, run_seed: int = 1, need_critic: bool = False):
+                         *, run_seed: int = 1, need_critic: bool = False,
+                         n: int | None = None):
     import jax
     s = SETTINGS[name]
     run_condition = "BC" if condition == "BC" else "GRAPH"
@@ -660,9 +661,10 @@ def _load_actor_for_eval(name: str, condition: str, step: int, context: dict,
     action_dim = int(config["action_dim"])
     prefix = 5 * action_dim
     full = int(config["actor_action_dim"])
+    proposal_count = 1 if condition in ("BC", "GSR") else int(32 if n is None else n)
     return {"agent": agent, "condition": condition, "step": int(step),
             "checkpoint_sha256": _sha256(run_dir / f"params_{int(step)}.pkl"),
-            "critic_sha256": critic_hash, "n": (1 if condition in ("BC", "GSR") else 32),
+            "critic_sha256": critic_hash, "n": proposal_count,
             "action_dim": action_dim, "prefix_dim": prefix, "full_dim": full,
             "run_dir": str(run_dir)}
 
@@ -751,7 +753,10 @@ def _evaluate_specs(name: str, stage: str, specs: list[dict], seeds: tuple[int, 
                               "checkpoint_sha256": None, "critic_checkpoint_step": 300000 if spec["condition"] == "GC" else None})
             if not tasks: continue
             info = _load_actor_for_eval(name, spec["condition"], spec["step"], context,
-                                        run_seed=1, need_critic=spec["condition"] == "GC")
+                                        run_seed=1, need_critic=spec["condition"] == "GC",
+                                        n=int(spec["n"]))
+            if info["n"] != int(spec["n"]):
+                raise RuntimeError(f"{eval_id} actor proposal count={info['n']}, expected {spec['n']}")
             tasks = [{**task, "checkpoint_sha256": info["checkpoint_sha256"],
                       "critic_sha256": info["critic_sha256"]} for task in tasks]
             results, elapsed = pool.run(tasks, {eval_id: info}, support if spec["condition"] == "GC" else None,

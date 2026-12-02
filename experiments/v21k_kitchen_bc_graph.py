@@ -109,8 +109,12 @@ def _g0() -> dict:
     import h5py
     if data_path.is_file():
         with h5py.File(data_path, "r") as source:
-            demo_count = len(source["data"])
-            source_steps = sum(int(source["data"][name]["actions"].shape[0]) for name in source["data"])
+            episode_keys = sorted(
+                (name for name in source.keys() if name.startswith("episode_")),
+                key=lambda name: int(name.removeprefix("episode_")),
+            )
+            demo_count = len(episode_keys)
+            source_steps = sum(int(source[name]["actions"].shape[0]) for name in episode_keys)
     else:
         demo_count = source_steps = None
     graph_meta_path = EDA_GRAPH / "graph.json"

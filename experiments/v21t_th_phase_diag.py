@@ -601,10 +601,19 @@ def _counterfactual_stage() -> dict:
     _, filtered_row_cost = local._row_costs(filtered_node_cost, graph, goals, offsets, ROWS)
     filtered_node_path = OUT / "without_different_stage_node_cost.npy"
     filtered_row_path = OUT / "without_different_stage_cost_steps.npy"
-    if filtered_node_path.exists() or filtered_row_path.exists():
-        raise FileExistsError("refusing to overwrite counterfactual cost arrays")
-    np.save(filtered_node_path, np.asarray(filtered_node_cost, dtype=np.float32), allow_pickle=False)
-    np.save(filtered_row_path, np.asarray(filtered_row_cost, dtype=np.float32), allow_pickle=False)
+    reused_arrays = filtered_node_path.exists() or filtered_row_path.exists()
+    if reused_arrays:
+        if not (filtered_node_path.is_file() and filtered_row_path.is_file()):
+            raise FileExistsError("incomplete counterfactual cost array pair")
+        old_node = np.load(filtered_node_path, mmap_mode="r", allow_pickle=False)
+        old_rows = np.load(filtered_row_path, mmap_mode="r", allow_pickle=False)
+        if not np.array_equal(old_node, np.asarray(filtered_node_cost, dtype=np.float32)):
+            raise RuntimeError("existing counterfactual node C differs from recomputed node C")
+        if not np.array_equal(old_rows, np.asarray(filtered_row_cost, dtype=np.float32)):
+            raise RuntimeError("existing counterfactual row C differs from recomputed row C")
+    else:
+        np.save(filtered_node_path, np.asarray(filtered_node_cost, dtype=np.float32), allow_pickle=False)
+        np.save(filtered_row_path, np.asarray(filtered_row_cost, dtype=np.float32), allow_pickle=False)
     original_node = np.load(GRAPH / "node_cost_steps.npy", mmap_mode="r", allow_pickle=False)
     original_rows = np.load(GRAPH / "cost_steps.npy", mmap_mode="r", allow_pickle=False)
     original_graph = _graph_comparison(
@@ -613,13 +622,14 @@ def _counterfactual_stage() -> dict:
     )
     filtered_graph = _graph_comparison(
         "without_different_stage", filtered_node_cost, filtered_row_cost,
-        node_rows, node_demos, phases, offsets, retained,
+        node_rows, node_demos, phases, offsets, goals, retained,
     )
     result = {
         "passed": True,
         "rule": "only augmented edges whose endpoint obs_51/obs_52 values differ are removed",
         "removed_edges": int(len(edges) - len(retained)),
         "retained_edges": int(len(retained)),
+        "reused_existing_cost_arrays_after_prior_attempt": reused_arrays,
         "graphs": {"original": original_graph, "without_different_stage": filtered_graph},
     }
     _write_json(OUT / "counterfactual.json", result)

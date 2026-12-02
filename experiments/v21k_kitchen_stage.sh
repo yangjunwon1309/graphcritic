@@ -4,8 +4,8 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT=${GRAPHCRITIC_ROOT:-$(cd -- "$SCRIPT_DIR/.." && pwd)}
 BENCH_PY=$ROOT/.pixi/envs/bench/bin/python
-WATCH=$ROOT/experiments/v21t_th_gc_eval_watch_pss.py
-MEMORY=$ROOT/experiments/v21t_th_gc_eval_memory.py
+WATCH=$ROOT/experiments/v21k_kitchen_watch_pss.py
+MEMORY=$ROOT/experiments/v21k_kitchen_memory.py
 OUT=$ROOT/outputs/kitchen/v21k
 MANIFEST=$ROOT/experiments/kitchen_env/pixi.toml
 

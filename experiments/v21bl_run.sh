@@ -47,7 +47,7 @@ case "$STAGE" in
   a-eval)
     [[ $# == 2 ]] || { usage; exit 2; }
     task=$1 step=$2 OUT=$ROOT/outputs/robomimic/v21bl/wo_graph_screen
-    run_gpu "screen-${task}-${step}" "$OUT" a-eval --task "$task" --step "$step"
+    run_gpu "screen-${task}-${step}" "$OUT" "$PY" "$PROTO" a-eval --task "$task" --step "$step"
     ;;
   a-summary)
     OUT=$ROOT/outputs/robomimic/v21bl/wo_graph_screen
@@ -57,7 +57,7 @@ case "$STAGE" in
     [[ $# == 2 ]] || { usage; exit 2; }
     task=$1 method=$2 OUT=$(task_out "$task")
     if [[ $method == dqc_td || $method == qc || $method == fql ]]; then
-      run_gpu "b0-${method}" "$OUT/$method" b0 --task "$task" --method "$method"
+      run_gpu "b0-${method}" "$OUT/$method" "$PY" "$PROTO" b0 --task "$task" --method "$method"
     else
       usage; exit 2
     fi
@@ -135,13 +135,13 @@ case "$STAGE" in
   e0)
     [[ $# == 2 && $1 == can ]] || { usage; exit 2; }
     task=$1 method=$2 OUT=$(task_out "$task")
-    run_gpu "e0-${task}-${method}" "$OUT/$method" e0 --task "$task" --method "$method" --episodes 1
+    run_gpu "e0-${task}-${method}" "$OUT/$method" "$PY" "$PROTO" e0 --task "$task" --method "$method" --episodes 1
     ;;
   eval)
     [[ $# == 4 || $# == 5 ]] || { usage; exit 2; }
     task=$1 method=$2 split=$3 step=$4 episodes=${5:-50} OUT=$(task_out "$task")
     run_gpu "eval-${task}-${method}-${split}-${step}" "$OUT/$method" \
-      eval --task "$task" --method "$method" --split "$split" --step "$step" --episodes "$episodes"
+      "$PY" "$PROTO" eval --task "$task" --method "$method" --split "$split" --step "$step" --episodes "$episodes"
     ;;
   select)
     [[ $# == 2 ]] || { usage; exit 2; }

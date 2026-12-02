@@ -482,6 +482,19 @@ def _run_calibration() -> dict:
     return record
 
 
+def _start_kitchen_worker(proc) -> None:
+    site_packages = (KITCHEN_PY.resolve().parents[1] / "lib"
+                     / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages")
+    if not site_packages.is_dir():
+        raise FileNotFoundError(f"Kitchen environment site-packages not found: {site_packages}")
+    parent_path = sys.path[:]
+    try:
+        sys.path.insert(0, str(site_packages))
+        proc.start()
+    finally:
+        sys.path[:] = parent_path
+
+
 def _env_probe(compare_data: bool = True) -> dict:
     import numpy as np
     ctx = mp.get_context("spawn")
@@ -489,7 +502,7 @@ def _env_probe(compare_data: bool = True) -> dict:
     proc = ctx.Process(target=_worker_main, args=(0, task_q, msg_q, reply_q, DATASET_ID,
                                                 json.loads((RAW / "metadata.json").read_text())["target_tasks"]))
     mp.set_executable(str(KITCHEN_PY))
-    proc.start()
+    _start_kitchen_worker(proc)
     ready = None
     try:
         while ready is None:
@@ -667,7 +680,7 @@ def _run_tasks(agents: dict, tasks: list[dict], workers: int, support: dict | No
     try:
         for key, value in {"CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu", "OMP_NUM_THREADS": "1",
                            "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}.items(): os.environ[key] = value
-        for p in processes: p.start()
+        for p in processes: _start_kitchen_worker(p)
     finally:
         for key, value in old_env.items():
             if value is None: os.environ.pop(key, None)

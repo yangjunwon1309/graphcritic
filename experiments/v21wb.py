@@ -497,10 +497,33 @@ def stage_train(task: str, condition: str) -> dict:
     env.update({"XLA_PYTHON_CLIENT_PREALLOCATE": "false", "MUJOCO_GL": "egl",
                 "JAX_PLATFORMS": "cuda", "PYTHONPATH": ":".join(str(ROOT / p) for p in (
                     "", "third_party/qc", "third_party/dqc", "third_party/fql"))})
-    subprocess.run(command, cwd=ROOT, env=env, check=True)
-    run_dir = _run_dir(task, condition)
+    existing_flags = list(save_dir.rglob("flags.json")) if save_dir.exists() else []
+    if existing_flags:
+        if len(existing_flags) != 1:
+            raise RuntimeError(f"refusing to overwrite ambiguous existing run: {existing_flags}")
+        run_dir = existing_flags[0].parent
+        if not all((run_dir / f"params_{step}.pkl").is_file() for step in STEPS):
+            raise RuntimeError(f"refusing to overwrite incomplete existing run: {run_dir}")
+        reused_existing = True
+    else:
+        subprocess.run(command, cwd=ROOT, env=env, check=True)
+        run_dir = _run_dir(task, condition)
+        reused_existing = False
+    result = _verify_training_outputs(task, condition, run_dir, reused_existing=reused_existing)
+    _write(output / "runs" / condition / "train_record.json", result, replace=True)
+    if not result["passed"]:
+        raise RuntimeError(f"{task}/{condition}: training evaluation was not disabled or checkpoints missing")
+    return result
+
+
+def _verify_training_outputs(task: str, condition: str, run_dir: Path, *, reused_existing: bool) -> dict:
+    output = _task_out(task)
     flags = json.loads((run_dir / "flags.json").read_text())
-    eval_rows = list(csv.DictReader((run_dir / "eval.csv").open(newline="", encoding="utf-8")))
+    eval_path = run_dir / "eval.csv"
+    eval_rows = (list(csv.DictReader(eval_path.open(newline="", encoding="utf-8")))
+                 if eval_path.is_file() else [])
+    wall_path = run_dir / "evaluation_wall_times.jsonl"
+    eval_wall_rows = wall_path.read_text().splitlines() if wall_path.is_file() else []
     checkpoints = {}
     for step in STEPS:
         path = run_dir / f"params_{step}.pkl"
@@ -519,13 +542,26 @@ def stage_train(task: str, condition: str) -> dict:
         gc.collect()
     result = {"task": task, "condition": condition, "run_dir": str(run_dir),
               "eval_interval": flags.get("eval_interval"), "eval_csv_rows": len(eval_rows),
-              "training_evaluations_absent": flags.get("eval_interval") == 0 and len(eval_rows) == 0,
+              "eval_csv_exists": eval_path.is_file(), "evaluation_wall_time_rows": len(eval_wall_rows),
+              "dataset_path_matches": flags.get("robomimic_dataset_path") == str(_subset(task)),
+              "training_evaluations_absent": (flags.get("eval_interval") == 0
+                                                and flags.get("eval_episodes") == 0
+                                                and flags.get("video_episodes") == 0
+                                                and len(eval_rows) == 0 and not eval_wall_rows),
+              "reused_existing_run": reused_existing,
               "checkpoint_sha256": checkpoints, "critic_tree_sha256": critic_tree_sha256,
               "passed": False}
-    result["passed"] = bool(result["training_evaluations_absent"] and len(checkpoints) == 6)
-    _write(output / "runs" / condition / "train_record.json", result, replace=True)
+    result["passed"] = bool(result["training_evaluations_absent"] and result["dataset_path_matches"]
+                             and len(checkpoints) == 6 and (condition != "GRAPH" or critic_tree_sha256))
+    return result
+
+
+def stage_verify_train(task: str, condition: str) -> dict:
+    run_dir = _run_dir(task, condition)
+    result = _verify_training_outputs(task, condition, run_dir, reused_existing=True)
     if not result["passed"]:
-        raise RuntimeError(f"{task}/{condition}: training evaluation was not disabled or checkpoints missing")
+        raise RuntimeError(f"{task}/{condition}: existing training outputs failed verification")
+    _write(_task_out(task) / "runs" / condition / "train_record.json", result, replace=True)
     return result
 
 
@@ -1006,7 +1042,7 @@ def stage_summary() -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("data", "audit", "graph", "support", "b0", "train", "g4",
+    parser.add_argument("stage", choices=("data", "audit", "graph", "support", "b0", "train", "verify-train", "g4",
         "eval", "select", "e1", "summary"))
     parser.add_argument("--task", choices=("can", "square"))
     parser.add_argument("--condition", choices=("BC", "GSR", "GRAPH"))
@@ -1036,6 +1072,10 @@ def main() -> int:
         if args.condition not in ("BC", "GRAPH"):
             parser.error("train requires --condition BC or GRAPH")
         result = stage_train(args.task, args.condition)
+    elif args.stage == "verify-train":
+        if args.condition not in ("BC", "GRAPH"):
+            parser.error("verify-train requires --condition BC or GRAPH")
+        result = stage_verify_train(args.task, args.condition)
     elif args.stage == "g4":
         result = stage_g4(args.task)
     elif args.stage == "eval":

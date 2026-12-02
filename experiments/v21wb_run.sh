@@ -9,7 +9,7 @@ PROGRAM=$ROOT/experiments/v21wb.py
 OUT=$ROOT/outputs/robomimic/v21wb
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: $0 {data|audit|graph|support|b0|train|g4|eval|select|e1|summary} ..." >&2
+  echo "usage: $0 {data|audit|graph|support|b0|train|verify-train|g4|eval|select|e1|summary} ..." >&2
   exit 2
 fi
 STAGE=$1
@@ -47,6 +47,12 @@ case "$STAGE" in
     TASK=$1; CONDITION=$2
     gpu_free "train-${TASK}-${CONDITION,,}"
     run_stage "train-${TASK}-${CONDITION,,}" train --task "$TASK" --condition "$CONDITION"
+    ;;
+  verify-train)
+    [[ $# == 2 ]] || { echo "verify-train requires TASK CONDITION" >&2; exit 2; }
+    TASK=$1; CONDITION=$2
+    if [[ $CONDITION == GRAPH ]]; then gpu_free "verify-train-${TASK}-${CONDITION,,}"; fi
+    run_stage "verify-train-${TASK}-${CONDITION,,}" verify-train --task "$TASK" --condition "$CONDITION"
     ;;
   eval)
     [[ $# == 5 ]] || { echo "eval requires TASK SPLIT CONDITION N STEP" >&2; exit 2; }

@@ -11,7 +11,7 @@ DRIVER=$ROOT/experiments/v21t_th_gc_stage.sh
 TASK=$ROOT/experiments/v21t_th_gc.py
 
 if [[ $# != 1 ]]; then
-  echo "usage: $0 {gate|recount|graph|targets|b0|train-graph}" >&2
+  echo "usage: $0 {gate|recount|graph|targets|b0|train-graph|checkpoint-audit}" >&2
   exit 2
 fi
 STAGE=$1
@@ -97,6 +97,10 @@ case "$STAGE" in
     ;;
   train-graph)
     train_graph
+    ;;
+  checkpoint-audit)
+    run_task checkpoint-audit checkpoint-audit
+    pass_json "$OUT/training.json"
     ;;
   *) echo "unknown stage: $STAGE" >&2; exit 2 ;;
 esac

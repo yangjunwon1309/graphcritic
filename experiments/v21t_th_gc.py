@@ -789,9 +789,115 @@ def stage_b0(watch: RSSWatch) -> dict:
     return result
 
 
+def stage_checkpoint_audit(watch: StageProgressWatch) -> dict:
+    save_root = OUT / "runs/GRAPH/seed0"
+    checkpoints = []
+    run_dirs = set()
+    for step in STEPS:
+        matches = list(save_root.rglob(f"params_{step}.pkl"))
+        if len(matches) != 1:
+            raise RuntimeError(f"expected one checkpoint at step {step}; found {len(matches)}")
+        path = matches[0]
+        run_dirs.add(path.parent)
+        checkpoints.append({
+            "step": step,
+            "path": str(path.relative_to(ROOT)),
+            "sha256": _sha256(path),
+        })
+    if len(run_dirs) != 1:
+        raise RuntimeError(f"checkpoint files span run directories: {sorted(map(str, run_dirs))}")
+    run_dir = run_dirs.pop()
+    flags_path = run_dir / "flags.json"
+    if not flags_path.is_file():
+        raise FileNotFoundError(flags_path)
+    flags = json.loads(flags_path.read_text())
+    agent = flags.get("agent", {})
+    expected_flags = {
+        "run_group": "v21t-th-gc-tool-hang-ph-graph-s0",
+        "seed": 0,
+        "env_name": "tool_hang-ph-low_dim",
+        "task_mode": "robomimic",
+        "robomimic_task": "tool_hang",
+        "robomimic_dataset_type": "ph",
+        "robomimic_protocol": "absorbing_goal",
+        "offline_steps": 300_000,
+        "save_interval": 50_000,
+        "eval_interval": 0,
+        "eval_episodes": 0,
+        "video_episodes": 0,
+        "critic_mode": "graph",
+        "agent.backup_horizon": 5,
+        "agent.policy_chunk_size": 5,
+        "agent.actor_pred_horizon": 16,
+        "agent.use_chunk_critic": False,
+        "agent.graph_target_level": "action",
+        "agent.bc_weight_mode": "external",
+    }
+    observed_flags = {key: flags.get(key) for key in expected_flags if not key.startswith("agent.")}
+    observed_flags.update({
+        key: agent.get(key.removeprefix("agent."))
+        for key in expected_flags if key.startswith("agent.")
+    })
+    mismatches = {
+        key: {"expected": value, "observed": observed_flags.get(key)}
+        for key, value in expected_flags.items() if observed_flags.get(key) != value
+    }
+    dataset_path = Path(str(flags.get("robomimic_dataset_path", ""))).expanduser().resolve()
+    if dataset_path != SOURCE.resolve():
+        mismatches["robomimic_dataset_path"] = {
+            "expected": str(SOURCE.resolve()), "observed": str(dataset_path)
+        }
+    eval_files = []
+    evaluation_rows = 0
+    for path in run_dir.rglob("eval.csv"):
+        lines = path.read_text(errors="replace").splitlines()
+        rows = max(0, len(lines) - 1)
+        evaluation_rows += rows
+        eval_files.append({
+            "path": str(path.relative_to(ROOT)),
+            "line_count": len(lines),
+            "data_rows": rows,
+        })
+    timing_files = list(run_dir.rglob("evaluation_wall_times.jsonl"))
+    timing_rows = sum(
+        len([line for line in path.read_text().splitlines() if line.strip()])
+        for path in timing_files
+    )
+    resource_path = OUT / "logs/graph-train.resources.json"
+    resources = json.loads(resource_path.read_text())
+    if mismatches or evaluation_rows != 0 or timing_rows != 0 or resources.get("exit_code") != 0:
+        raise RuntimeError(
+            f"checkpoint/training audit failed: flags={mismatches}, "
+            f"evaluation_rows={evaluation_rows}, evaluation_timing_rows={timing_rows}, "
+            f"stage_exit={resources.get('exit_code')}"
+        )
+    result = {
+        "run_dir": str(run_dir.relative_to(ROOT)),
+        "flags_path": str(flags_path.relative_to(ROOT)),
+        "flags": observed_flags,
+        "dataset_path": str(dataset_path),
+        "checkpoints": checkpoints,
+        "eval_files": eval_files,
+        "evaluation_rows": evaluation_rows,
+        "evaluation_timing_rows": timing_rows,
+        "training_wall_seconds": resources["wall_seconds"],
+        "memory_max_bytes": resources["memory_max_bytes"],
+        "max_process_tree_pss_bytes": resources["max_process_tree_pss_bytes"],
+        "max_process_tree_rss_bytes": resources["max_process_tree_rss_bytes"],
+        "stage_exit_code": resources["exit_code"],
+        "passed": True,
+    }
+    _dump(OUT / "training.json", result)
+    watch.set_counts(state_count=len(checkpoints), queue_size=0)
+    watch.check()
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", required=True, choices=("gate", "recount", "graph", "targets", "b0"))
+    parser.add_argument("--stage", required=True, choices=(
+        "gate", "recount", "graph", "targets", "b0", "checkpoint-audit",
+    ))
     parser.add_argument("--memory-cap-bytes", type=int, default=int(
         os.environ.get("V21TTHGC_MEMORY_CAP_BYTES", "0")
     ))
@@ -804,6 +910,7 @@ def main() -> int:
     stages = {
         "gate": _stage_gate, "recount": stage_recount, "graph": stage_graph,
         "targets": stage_targets, "b0": stage_b0,
+        "checkpoint-audit": stage_checkpoint_audit,
     }
     OUT.mkdir(parents=True, exist_ok=True)
     watch = StageProgressWatch()

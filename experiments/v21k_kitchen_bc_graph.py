@@ -449,7 +449,7 @@ def _build() -> dict:
         "y": np.asarray(y_mm), "valid": np.asarray(valid_mm), "loss_mask": np.asarray(loss_mm),
     }
     np.savez_compressed(TRAIN / "graph_targets.npz", **arrays)
-    from graphcritic.io import array_content_sha256
+    from experiments.v20g_adv_weights import array_content_sha256
     observation_hash = array_content_sha256(obs)
     action_hash = array_content_sha256(actions)
     y_hash = array_content_sha256(arrays["y"])

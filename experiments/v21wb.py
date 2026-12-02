@@ -812,6 +812,7 @@ def stage_evaluate(task: str, split: str, condition: str, n: int, step: int) -> 
             "selected_u_percentile": np.asarray([r["selected_u_percentile"] for r in records], dtype=np.float32),
             "episode_success": successes, "episode_length": lengths,
         }
+        npz_path.parent.mkdir(parents=True, exist_ok=True)
         with npz_path.open("xb") as stream:
             np.savez_compressed(stream, **arrays)
         result.update({"decisions": len(records), "episode_log_path": str(npz_path),

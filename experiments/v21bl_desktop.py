@@ -73,7 +73,10 @@ def stage_g0() -> dict:
     result["repositories_clean"] = all(
         not subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"], text=True).strip()
         for repo in (ROOT, ROOT / "third_party/qc", ROOT / "third_party/fql", ROOT / "third_party/dqc"))
-    result["no_gpu_compute_processes"] = _no_gpu_compute()
+    # The selector itself restores the two critics after taking its start
+    # snapshot; do not count that same process as an external GPU workload.
+    result["no_gpu_compute_processes"] = result.get(
+        "gpu_compute_processes_before_gate", {}).get("rows", [])
     result["passed"] = bool(result.get("passed") and result["v21bl_start_ancestor_395d112"]
                              and result["repositories_clean"] and not result["no_gpu_compute_processes"])
     _write(OUT_A / "g0.json", result, replace=True)

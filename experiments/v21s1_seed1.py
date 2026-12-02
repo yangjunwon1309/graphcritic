@@ -876,8 +876,9 @@ def stage_b0(name: str) -> dict:
             probe = agent.sample_actions_with_scores_and_proposals(
                 obs, goals=None, seed=jax.random.PRNGKey(7), best_of_n_override=32)
             proposals = np.asarray(jax.device_get(probe[4]), dtype=np.float32).reshape(32, full_dim)
+            critic_obs = jnp.broadcast_to(obs, (32, *obs.shape))
             heads = agent.network.select("action_critic")(
-                obs, goals=None, actions=jnp.asarray(proposals[:, :prefix_dim]))
+                critic_obs, goals=None, actions=jnp.asarray(proposals[:, :prefix_dim]))
             critic_shape = list(np.asarray(jax.device_get(heads)).shape)
         expected_output_shape = [32, full_dim]
         passed = (len(decision_rows) == 20 and max_prefix_error == 0.0

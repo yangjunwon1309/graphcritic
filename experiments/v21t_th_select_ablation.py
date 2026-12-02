@@ -133,14 +133,59 @@ def _g0() -> dict:
 
 
 def _p0() -> dict:
+    import math
+    import psutil
+
     base.EVAL = OUT
     base.CACHE_ROOT = BASE_EVAL / "cache"
-    code = base._p0()
-    if code != 0:
-        raise RuntimeError(f"v2.1t-th-gc-eval P0 failed with status {code}")
-    result = json.loads((OUT / "p0.json").read_text())
-    if not result.get("passed") or int(result.get("W", 0)) < 1:
-        raise RuntimeError(f"invalid P0 result: {result}")
+    started = time.perf_counter()
+    specs = [{"condition": "GC", "run": "GRAPH", "step": step,
+              "eval_id": f"R1-{step}", "checkpoint_sha256": base.CHECKPOINT_HASHES[step],
+              "n": COUNT, "rule": "R1"} for step in STEPS]
+    agents = base._load_agents(specs, gpu_stage="p0")
+    for spec in specs:
+        agents[spec["eval_id"]]["ablation_rule"] = "R1"
+    support = base._load_support_context()
+    main_pss = int(psutil.Process().memory_full_info().pss)
+    task = {"eval_id": "R1-200000", "condition": "GC", "run": "GRAPH",
+            "selection_rule": "R1", "step": 200_000, "n": COUNT, "m": M,
+            "seed": 0, "max_frames": 100, "checkpoint_sha256": base.CHECKPOINT_HASHES[200_000],
+            "critic_checkpoint_step": 300_000,
+            "critic_sha256": agents["R1-200000"]["critic_sha256"]}
+    old_actor_action = base._actor_action
+    base._actor_action = _ablation_actor_action
+    try:
+        results, worker_memory, inference = base._run_tasks(agents, [task], 1,
+                                                             support_context=support)
+    finally:
+        base._actor_action = old_actor_action
+    if len(results) != 1 or int(results[0]["length"]) != 100:
+        raise RuntimeError(f"P0 worker did not execute exactly 100 frames: {results}")
+    pw = max((int(row.get("maximum_pss_bytes", 0)) for row in worker_memory), default=0)
+    cap = int(os.environ["V21T_MEMORY_CAP_BYTES"])
+    physical = psutil.cpu_count(logical=False)
+    workers = min(int(physical) - 2, math.floor((0.70 * cap - main_pss) / pw)) if physical and pw else 0
+    prior_p1 = json.loads((BASE_EVAL / "p1.json").read_text())
+    same_worker_count_as_existing_p1 = workers == int(prior_p1.get("W", -1))
+    passed = bool(physical and physical > 2 and pw > 0 and workers >= 1
+                  and same_worker_count_as_existing_p1)
+    metrics = base._stage_metrics("P0", started, len(results), inference, 1, worker_memory,
+                                 {"probe_frames": 100, "probe_checkpoint_step": 200_000,
+                                  "probe_rule": "R1", "probe_candidate_count": COUNT})
+    result = {**metrics, "P_main_bytes": main_pss, "P_w_bytes": pw,
+              "physical_cores": physical, "W": workers, "memory_cap_bytes": cap,
+              "formula": "min(physical_cores-2, floor((0.70*MemoryMax-P_main)/P_w))",
+              "P_main_after": ["GRAPH EMA actors 200k/250k/300k", "300k critic modules",
+                               "GPU observation index", "graph A"],
+              "probe_condition": "R1, GRAPH 200k, N=32", "probe_frames": 100,
+              "probe_checkpoint_steps": list(STEPS), "existing_p1_W": int(prior_p1["W"]),
+              "same_worker_count_as_existing_p1": same_worker_count_as_existing_p1,
+              "passed": passed}
+    _write(OUT / "p0.json", result)
+    print(json.dumps(result, indent=2, sort_keys=True), flush=True)
+    del agents, support
+    if not passed:
+        raise RuntimeError(f"P0 failed or W differs from existing P1: {result}")
     return result
 
 

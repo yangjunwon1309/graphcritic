@@ -412,11 +412,18 @@ def _worker_main(worker_id, task_queue, messages, reply_queue, setting_name: str
     try:
         from third_party.dqc.utils.robomimic import make_robomimic_env
         env = make_robomimic_env(s["task"], seed=0, dataset_type="mh", dataset_path=str(s["dataset"]))
+        adapter_horizon = int(env.max_episode_length)
+        # QC's pinned robomimic adapter defaults Can to 300, while the
+        # v2.1 seed-zero evaluation protocol and this experiment specify 400.
+        # The wrapper uses this field directly in step() to apply its horizon.
+        if s["task"] == "can" and adapter_horizon == 300 and int(s["horizon"]) == 400:
+            env.max_episode_length = int(s["horizon"])
         horizon = int(env.max_episode_length)
         if horizon != int(s["horizon"]):
-            raise RuntimeError(f"{s['label']} env horizon={horizon}, expected {s['horizon']}")
+            raise RuntimeError(f"{s['label']} env horizon={horizon}, expected {s['horizon']} (adapter={adapter_horizon})")
         action_dim = int(env.action_space.shape[0])
-        messages.put(("ready", worker_id, {"horizon": horizon, "action_dim": action_dim,
+        messages.put(("ready", worker_id, {"adapter_horizon": adapter_horizon,
+                                           "horizon": horizon, "action_dim": action_dim,
                                            "observation": _flatten_obs(env.reset(options={"seed": 0})[0]).shape}))
         request_counter = 0
         while True:
@@ -1069,6 +1076,9 @@ def stage_p0(name: str) -> dict:
     result = {"setting": name, "label": s["label"], "P_main_bytes": main_pss,
               "P_w_bytes": worker_pss, "worker_max_rss_bytes_record_only": worker_rss,
               "physical_cores": physical, "W": workers, "memory_cap_bytes": cap,
+              "requested_horizon": int(s["horizon"]),
+              "adapter_horizon": sorted({int(row["adapter_horizon"]) for row in pool.worker_init.values()}),
+              "effective_horizon": sorted({int(row["horizon"]) for row in pool.worker_init.values()}),
               "formula": "min(physical_cores-2, floor((0.7*MemoryMax-P_main)/P_w))",
               "main_model_source": str(seed0_run / "params_300000.pkl"),
               "main_graph_search_loaded": True, "probe_worker_count": 2,

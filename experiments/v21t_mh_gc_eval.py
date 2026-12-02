@@ -588,7 +588,7 @@ def _run_g2() -> dict:
             same_set = bool(np.array_equal(np.sort(gpu_idx[row_idx]), np.sort(cpu_idx[row_idx])))
             same_dists = bool(np.allclose(np.sort(gpu_dist[row_idx]), np.sort(cpu_dist[row_idx]),
                                           rtol=1e-10, atol=1e-12))
-            passed_rows.append(same_set or same_dists)
+            passed_rows.append(same_set)
         passed = bool(all(passed_rows))
         all_passed = all_passed and passed
         summaries[mode] = {"queries": int(len(rows)), "seed": 0,

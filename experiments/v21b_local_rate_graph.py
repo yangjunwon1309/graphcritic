@@ -39,6 +39,9 @@ EPS = np.asarray([.003, math.radians(3), .002, .003, math.radians(3), .003], dty
 COMPONENTS = ("eef_position", "eef_rotation", "gripper_opening", "object_position",
               "object_rotation", "eef_relative_object_position")
 FAIL_ORDER = (3, 5, 4, 2, 0, 1)
+# Quality labels used in diagnostics. WO keeps its existing defaults; WB can
+# report worse/better without changing graph construction or cost behavior.
+QUALITY_SKILLS = ("worse", "okay")
 
 
 def _out(task: str) -> Path:
@@ -329,7 +332,12 @@ def _scan_edges(task: str, graph: dict, graph_dir: Path, watch: RSSWatch,
     first_fail = np.zeros(component_count, dtype=np.int64)
     tested_by_demo_relation = np.zeros(2, dtype=np.int64)  # same-demo, cross-demo
     accepted_by_relation = np.zeros(2, dtype=np.int64)
-    accepted_quality = {"worse-worse": 0, "worse-okay": 0, "okay-okay": 0}
+    low_quality, high_quality = QUALITY_SKILLS
+    accepted_quality = {
+        f"{low_quality}-{low_quality}": 0,
+        f"{low_quality}-{high_quality}": 0,
+        f"{high_quality}-{high_quality}": 0,
+    }
     accepted_motion = {"stationary-stationary": 0, "stationary-moving": 0, "moving-moving": 0}
     limiter = np.zeros(component_count, dtype=np.int64)
     rho_values = []
@@ -377,10 +385,11 @@ def _scan_edges(task: str, graph: dict, graph_dir: Path, watch: RSSWatch,
             for a, b, skill_a, skill_b in zip(ui, vi, node_skill[ui], node_skill[vi]):
                 if demos[a] == demos[b]: accepted_by_relation[0] += 1
                 else: accepted_by_relation[1] += 1
-                names = ("worse" if skill_a == SKILL_ID["worse"] else "okay",
-                         "worse" if skill_b == SKILL_ID["worse"] else "okay")
-                quality_pair = ("worse-worse" if names == ("worse", "worse") else
-                                "okay-okay" if names == ("okay", "okay") else "worse-okay")
+                names = (low_quality if skill_a == SKILL_ID[low_quality] else high_quality,
+                         low_quality if skill_b == SKILL_ID[low_quality] else high_quality)
+                quality_pair = (f"{low_quality}-{low_quality}" if names == (low_quality, low_quality) else
+                                f"{high_quality}-{high_quality}" if names == (high_quality, high_quality) else
+                                f"{low_quality}-{high_quality}")
                 accepted_quality[quality_pair] += 1
             if include_motion_stats and component_spec is None:
                 static_i = delta[ui, 3] < EPS[3]
@@ -684,7 +693,7 @@ def _weights_and_targets(task: str, data, geom: np.ndarray, graph: dict, node_co
         selected = np.asarray(weights)[actor_rows]
         total, total2 = float(selected.sum()), float(np.square(selected.astype(np.float64)).sum())
         by_quality = {}
-        for skill in ("worse", "okay"):
+        for skill in QUALITY_SKILLS:
             demo_mask = np.asarray([data.demo_skill[int(d)] == SKILL_ID[skill] for d in data.source_demo])
             vals = np.asarray(weights)[actor_rows & demo_mask]
             by_quality[skill] = {"rows":int(len(vals)),"sum":float(vals.sum()),
@@ -743,7 +752,8 @@ def _summarize_graph(task: str, data, graph, graph_edges, gsr_edges, node_cost, 
     shorten = c0[node_rows] - node_cost
     shorter = shorten > 1e-8
     by_quality = {}
-    for name, sid in (("worse", SKILL_ID["worse"]),("okay",SKILL_ID["okay"])):
+    for name in QUALITY_SKILLS:
+        sid = SKILL_ID[name]
         sel=(node_skill==sid)
         vals=shorten[sel & shorter]
         ids=np.flatnonzero(np.asarray(data.demo_skill)==sid)

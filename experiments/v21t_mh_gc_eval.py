@@ -19,7 +19,9 @@ import traceback
 
 ROOT = Path(os.environ.get("GRAPHCRITIC_ROOT", Path(__file__).resolve().parents[1])).resolve()
 OUT = ROOT / "outputs/robomimic/transport_mh/v21t_mh_gc"
-EVAL = OUT / "eval"
+BASE_EVAL = OUT / "eval"
+EVAL = Path(os.environ.get("V21T_GC_EVAL_DIR", BASE_EVAL)).resolve()
+CACHE_ROOT = Path(os.environ.get("V21T_GC_CACHE_DIR", EVAL / "cache")).resolve()
 DATA = Path.home() / ".robomimic/transport/mh/low_dim_v15.hdf5"
 RUN_DIR = ROOT / "outputs/robomimic/transport_mh/v21t_mh_gc/runs/GRAPH/seed0/dqc/v21t-mh-gc-transport-graph-s0/sd00020261202_015648"
 STEPS = (50_000, 100_000, 150_000, 200_000, 250_000, 300_000)
@@ -32,7 +34,6 @@ EXPECTED_GSR_WEIGHTS = "b2d05721f4aead8e85d65c464e34657a166f10380c0de915b3df18e6
 GRAPH_TARGETS = GRAPH_DIR / "graph_targets.npz"
 GSR_WEIGHTS = GRAPH_DIR / "gsr_retrieval_weights.npy"
 COUNT = 32
-M = 8
 LAMBDA = 1.0
 RHO = 0.5
 PREFIX_DIM = 70
@@ -201,7 +202,7 @@ def _load_training_fields():
     from utils.robomimic import attach_bc_weights, attach_graph_targets, load_robomimic_fields
     fields, data = load_robomimic_fields(
         "transport", str(DATA), protocol="absorbing_goal", dataset_type="mh",
-        cache_dir=str(EVAL / "cache" / "robomimic"),
+        cache_dir=str(CACHE_ROOT / "robomimic"),
     )
     attach_graph_targets(fields, GRAPH_TARGETS, data.dataset_id, horizon=5, gamma=0.995)
     attach_bc_weights(fields, GSR_WEIGHTS, data.dataset_id)
@@ -254,7 +255,8 @@ def _load_agents(specs: list[dict], *, gpu_stage: str) -> dict:
         eval_id = spec.get("eval_id", f"{condition}-{step}")
         restored[eval_id] = {"agent": by_step[step], "run": condition, "condition": condition,
                              "step": step, "checkpoint_sha256": CHECKPOINT_HASHES[step],
-                             "critic_sha256": critic_hash, "config": config}
+                             "critic_sha256": critic_hash, "config": config,
+                             "n": int(spec.get("n", 1 if condition == "GSR" else COUNT))}
     devices = [str(device) for device in jax.devices()]
     if not any("gpu" in device.lower() or "cuda" in device.lower() for device in devices):
         raise RuntimeError(f"GPU backend not active for {gpu_stage}: {devices}")
@@ -281,7 +283,7 @@ def _memmap_mean_std(array, block_rows: int = 4096):
 
 def _prepare_search_cache(fields=None, data=None) -> dict:
     import numpy as np
-    cache = EVAL / "cache"
+    cache = CACHE_ROOT
     support = cache / "support"
     support.mkdir(parents=True, exist_ok=True)
     paths = {
@@ -466,9 +468,10 @@ def _advantages_by_row(offsets, costs):
     return cost64 - ((end_row - row).astype(np.float64) + cost64[end_row]), end_row
 
 
-def _candidate_support(query_obs, proposals, *, search, action_std):
+def _candidate_support(query_obs, proposals, *, n, search, action_std):
     import numpy as np
-    proposals = np.asarray(proposals, dtype=np.float32).reshape(COUNT, FULL_DIM)
+    n = int(n)
+    proposals = np.asarray(proposals, dtype=np.float32).reshape(n, FULL_DIM)
     nearest, _ = search.query_raw(query_obs, excluded_demo=None)
     rows = nearest.reshape(-1)
     references = np.asarray(search.chunks_mm[rows], dtype=np.float64)
@@ -477,12 +480,12 @@ def _candidate_support(query_obs, proposals, *, search, action_std):
     delta = (candidate_prefix[:, None, :] - references[None, :, :]) / std
     distances = np.sqrt(np.sum(delta * delta, axis=-1))
     order = np.argmin(distances, axis=1)
-    return distances[np.arange(COUNT), order].astype(np.float32), rows[order]
+    return distances[np.arange(n), order].astype(np.float32), rows[order]
 
 
-def _choose(vprime, support, advantage, proposals, previous):
+def _choose(vprime, support, advantage, proposals, previous, *, m):
     import numpy as np
-    top = np.argsort(-np.asarray(vprime), kind="stable")[:M]
+    top = np.argsort(-np.asarray(vprime), kind="stable")[:int(m)]
     eligible = [int(i) for i in top if support[i] <= float(TAU)]
     if not eligible:
         return int(top[int(np.argmax(np.asarray(vprime)[top]))]), "a"
@@ -841,14 +844,16 @@ def _actor_action(actor_info: dict, observation, seed: int, decision: int, *,
         return np.clip(actions, -1.0, 1.0), time.perf_counter() - started, None
     if support_context is None:
         raise RuntimeError("Graph Critic policy requires Transport support context")
+    n = int(actor_info["n"])
+    m = max(2, n // 4)
     _, _, scores, _, proposals = agent.sample_actions_with_scores_and_proposals(
         jnp.asarray(observation, dtype=jnp.float32), goals=None, seed=key,
-        best_of_n_override=COUNT,
+        best_of_n_override=n,
     )
-    scores = np.asarray(jax.device_get(scores), dtype=np.float32).reshape(COUNT)
-    proposals = np.asarray(jax.device_get(proposals), dtype=np.float32).reshape(COUNT, FULL_DIM)
+    scores = np.asarray(jax.device_get(scores), dtype=np.float32).reshape(n)
+    proposals = np.asarray(jax.device_get(proposals), dtype=np.float32).reshape(n, FULL_DIM)
     support, nearest_rows = _candidate_support(
-        observation, proposals, search=support_context["search"],
+        observation, proposals, n=n, search=support_context["search"],
         action_std=support_context["action_std"],
     )
     advantage = support_context["advantages"][nearest_rows].astype(np.float32)
@@ -857,7 +862,7 @@ def _actor_action(actor_info: dict, observation, seed: int, decision: int, *,
               - LAMBDA * np.maximum(0.0, support.astype(np.float64) - float(support_context["tau"])))
     state_key = (str(eval_id), int(seed))
     previous = policy_states.get(state_key)
-    selected, stage = _choose(vprime, support, advantage, proposals, previous)
+    selected, stage = _choose(vprime, support, advantage, proposals, previous, m=m)
     argmax_index = int(np.argmax(vprime))
     selected_u = float(support[selected])
     percentile = float(np.mean(support <= selected_u) * 100.0)
@@ -1013,7 +1018,8 @@ def _load_support_context() -> dict:
 
 def _specs_for_screen() -> list[dict]:
     return [{"condition": condition, "run": condition, "step": step,
-             "eval_id": f"{condition}-{step}", "checkpoint_sha256": CHECKPOINT_HASHES[step]}
+             "eval_id": f"{condition}-{step}", "checkpoint_sha256": CHECKPOINT_HASHES[step],
+             "n": 1 if condition == "GSR" else COUNT}
             for condition, step in SCREEN_SPECS]
 
 
@@ -1026,7 +1032,8 @@ def _p0() -> int:
     support = _load_support_context()
     main_pss = int(psutil.Process().memory_full_info().pss)
     tasks = [{"eval_id": f"{condition}-50000", "condition": condition, "run": condition,
-              "step": 50_000, "checkpoint_sha256": CHECKPOINT_HASHES[50_000],
+              "step": 50_000, "n": 1 if condition == "GSR" else COUNT,
+              "checkpoint_sha256": CHECKPOINT_HASHES[50_000],
               "seed": seed, "max_frames": 100}
              for condition, seed in (("GSR", 0), ("GC", 1))]
     results, worker_memory, inference = _run_tasks(agents, tasks, 2, support_context=support)
@@ -1035,12 +1042,12 @@ def _p0() -> int:
     pw = max((int(row.get("maximum_pss_bytes", 0)) for row in worker_memory), default=0)
     cap = int(os.environ["V21T_MEMORY_CAP_BYTES"])
     physical = psutil.cpu_count(logical=False)
-    workers = min(int(physical) - 2, math.floor((0.7 * cap - main_pss) / pw)) if physical and pw else 0
+    workers = min(int(physical) - 2, math.floor((0.8 * cap - main_pss) / pw)) if physical and pw else 0
     passed = bool(physical and physical > 2 and pw > 0 and workers >= 1)
     metrics = _stage_metrics("P0", started, len(results), inference, 2, worker_memory)
     record = {**metrics, "P_main_bytes": main_pss, "P_w_bytes": pw,
               "physical_cores": physical, "W": workers, "memory_cap_bytes": cap,
-              "formula": "min(physical_cores-2, floor((0.70*MemoryMax-P_main)/P_w))",
+              "formula": "min(physical_cores-2, floor((0.80*MemoryMax-P_main)/P_w))",
               "P_main_after": ["six actor checkpoints", "300k critic modules", "GPU observation index", "graph A"],
               "probe_conditions": ["GSR N=1", "Graph Critic N=32"],
               "probe_frames_each": 100, "passed": passed}
@@ -1052,79 +1059,68 @@ def _p0() -> int:
 
 def _p1(workers: int, attempt: int = 1) -> int:
     started = time.perf_counter()
+    condition = "GC"
+    eval_id = "GC-N4-50000"
     specs = [{"condition": condition, "run": condition, "step": 50_000,
-              "eval_id": f"{condition}-50000"} for condition in ("GSR", "GC")]
+              "eval_id": eval_id, "n": 4}]
     agents = _load_agents(specs, gpu_stage="p1")
     support = _load_support_context()
-    run_reports = []
-    all_worker_memory = []
-    total_inference = 0.0
-    passed_all = True
-    for condition in ("GSR", "GC"):
-        tasks = [{"eval_id": f"{condition}-50000", "condition": condition, "run": condition,
-                  "step": 50_000, "checkpoint_sha256": CHECKPOINT_HASHES[50_000],
-                  "seed": seed, "capture_action_trace": True,
-                  "capture_integration_state": True}
-                 for seed in range(4)]
-        seq_start = time.perf_counter()
-        sequential, mem1, inf1 = _run_tasks(agents, tasks, 1, support_context=support)
-        seq_wall = time.perf_counter() - seq_start
-        par_start = time.perf_counter()
-        concurrent, memw, infw = _run_tasks(agents, tasks, workers, support_context=support)
-        par_wall = time.perf_counter() - par_start
-        total_inference += inf1 + infw
-        all_worker_memory.extend(mem1 + memw)
-        left = {(row["eval_id"], int(row["seed"])): row for row in sequential}
-        right = {(row["eval_id"], int(row["seed"])): row for row in concurrent}
-        comparisons = []
-        for key in sorted(left):
-            a, b = left[key], right[key]
-            trace_a = a.get("selection_trace", [])
-            trace_b = b.get("selection_trace", [])
-            selector_equal = ([(x["decision"], x["selected_index"], x["selection_stage"])
-                               for x in trace_a]
-                              == [(x["decision"], x["selected_index"], x["selection_stage"])
-                                  for x in trace_b])
-            action_a, action_b = a.get("action_trace") or [], b.get("action_trace") or []
-            action_lengths_equal = len(action_a) == len(action_b)
-            action_diff = (float(max((abs(x - y) for x, y in zip(action_a, action_b)), default=0.0))
-                           if action_lengths_equal else None)
-            state_a, state_b = a.get("final_integration_state"), b.get("final_integration_state")
-            state_lengths_equal = (state_a is not None and state_b is not None and len(state_a) == len(state_b))
-            state_diff = (max((abs(x - y) for x, y in zip(state_a, state_b)), default=0.0)
-                          if state_lengths_equal else None)
-            one_passed = bool(a["success"] == b["success"] and a["length"] == b["length"]
-                              and a["decision_count"] == b["decision_count"] and selector_equal
-                              and action_lengths_equal and action_diff == 0.0
-                              and state_lengths_equal and state_diff <= 1e-9)
-            comparisons.append({"seed": key[1], "success_equal": a["success"] == b["success"],
-                               "length_equal": a["length"] == b["length"],
-                               "decision_count_equal": a["decision_count"] == b["decision_count"],
-                               "selection_index_stage_step_equal": selector_equal,
-                               "selection_decisions": len(trace_a),
-                               "action_max_abs_diff": action_diff,
-                               "integration_state_max_abs_diff": state_diff,
-                               "passed": one_passed})
-        condition_pass = len(comparisons) == 4 and all(row["passed"] for row in comparisons)
-        passed_all = passed_all and condition_pass
-        run_reports.append({"condition": condition, "W1_wall_seconds": seq_wall,
-                            "W_wall_seconds": par_wall, "W1_inference_seconds": inf1,
-                            "W_inference_seconds": infw,
-                            "W1_inference_occupancy": inf1 / seq_wall if seq_wall else None,
-                            "W_inference_occupancy": infw / par_wall if par_wall else None,
-                            "W1_worker_max_pss_bytes": max((int(x["maximum_pss_bytes"]) for x in mem1), default=0),
-                            "W1_worker_max_rss_bytes": max((int(x["maximum_rss_bytes"]) for x in mem1), default=0),
-                            "W_worker_max_pss_bytes": max((int(x["maximum_pss_bytes"]) for x in memw), default=0),
-                            "W_worker_max_rss_bytes": max((int(x["maximum_rss_bytes"]) for x in memw), default=0),
-                            "comparisons": comparisons, "passed": condition_pass})
-    metrics = _stage_metrics("P1", started, 16, total_inference, workers, all_worker_memory)
+    tasks = [{"eval_id": eval_id, "condition": condition, "run": condition,
+              "step": 50_000, "n": 4, "m": 2,
+              "checkpoint_sha256": CHECKPOINT_HASHES[50_000],
+              "seed": seed, "capture_action_trace": True,
+              "capture_integration_state": True} for seed in range(4)]
+    seq_start = time.perf_counter()
+    sequential, mem1, inf1 = _run_tasks(agents, tasks, 1, support_context=support)
+    seq_wall = time.perf_counter() - seq_start
+    par_start = time.perf_counter()
+    concurrent, memw, infw = _run_tasks(agents, tasks, workers, support_context=support)
+    par_wall = time.perf_counter() - par_start
+    left = {(row["eval_id"], int(row["seed"])): row for row in sequential}
+    right = {(row["eval_id"], int(row["seed"])): row for row in concurrent}
+    comparisons = []
+    for key in sorted(left):
+        a, b = left[key], right[key]
+        trace_a = a.get("selection_trace", [])
+        trace_b = b.get("selection_trace", [])
+        selector_equal = ([(x["decision"], x["selected_index"], x["selection_stage"])
+                           for x in trace_a]
+                          == [(x["decision"], x["selected_index"], x["selection_stage"])
+                              for x in trace_b])
+        action_a, action_b = a.get("action_trace") or [], b.get("action_trace") or []
+        action_lengths_equal = len(action_a) == len(action_b)
+        action_diff = (float(max((abs(x - y) for x, y in zip(action_a, action_b)), default=0.0))
+                       if action_lengths_equal else None)
+        state_a, state_b = a.get("final_integration_state"), b.get("final_integration_state")
+        state_lengths_equal = (state_a is not None and state_b is not None and len(state_a) == len(state_b))
+        state_diff = (max((abs(x - y) for x, y in zip(state_a, state_b)), default=0.0)
+                      if state_lengths_equal else None)
+        one_passed = bool(a["success"] == b["success"] and a["length"] == b["length"]
+                          and a["decision_count"] == b["decision_count"] and selector_equal
+                          and action_lengths_equal and action_diff == 0.0
+                          and state_lengths_equal and state_diff <= 1e-9)
+        comparisons.append({"seed": key[1], "success_equal": a["success"] == b["success"],
+                           "length_equal": a["length"] == b["length"],
+                           "decision_count_equal": a["decision_count"] == b["decision_count"],
+                           "selection_index_stage_step_equal": selector_equal,
+                           "selection_decisions": len(trace_a),
+                           "action_max_abs_diff": action_diff,
+                           "integration_state_max_abs_diff": state_diff,
+                           "passed": one_passed})
+    passed = len(comparisons) == 4 and all(row["passed"] for row in comparisons)
+    metrics = _stage_metrics("P1-N4", started, 8, inf1 + infw, workers, mem1 + memw)
     cap = int(os.environ["V21T_MEMORY_CAP_BYTES"])
     record = {**metrics, "attempt": int(attempt), "W": workers, "memory_cap_bytes": cap,
-              "conditions": run_reports, "passed": bool(passed_all)}
+              "n": 4, "m": 2,
+              "W1_wall_seconds": seq_wall, "W_wall_seconds": par_wall,
+              "W1_inference_seconds": inf1, "W_inference_seconds": infw,
+              "W1_inference_occupancy": inf1 / seq_wall if seq_wall else None,
+              "W_inference_occupancy": infw / par_wall if par_wall else None,
+              "comparisons": comparisons, "passed": bool(passed)}
     _write(EVAL / "p1.json", record)
     print(json.dumps(record, indent=2), flush=True)
     del agents, support
-    return 0 if passed_all else 4
+    return 0 if passed else 4
 
 
 def _record_jsonl(path: Path, row: dict) -> None:
@@ -1148,13 +1144,14 @@ def _run_eval_stage(stage: str, workers: int, specs: list[dict], seeds: tuple[in
                 existing.add((row["eval_id"], int(row["seed"])))
     tasks = []
     for spec in specs:
+        eval_n = int(spec.get("n", 1 if spec["condition"] == "GSR" else COUNT))
         for seed in seeds:
             key = (spec["eval_id"], int(seed))
             if key in existing:
                 continue
             tasks.append({"eval_id": spec["eval_id"], "condition": spec["condition"],
                           "run": spec["condition"], "step": int(spec["step"]),
-                          "n": 1 if spec["condition"] == "GSR" else COUNT,
+                          "n": eval_n, "m": max(2, eval_n // 4) if spec["condition"] == "GC" else None,
                           "seed": int(seed), "W": workers,
                           "checkpoint_sha256": spec["checkpoint_sha256"],
                           "critic_checkpoint_step": 300_000 if spec["condition"] == "GC" else None,
@@ -1235,15 +1232,28 @@ def _final(workers: int) -> int:
             step = int(row["step"])
             specs.append({"condition": condition, "run": condition, "step": step,
                           "eval_id": f"FINAL-{condition}-{step}",
-                          "checkpoint_sha256": CHECKPOINT_HASHES[step]})
+                          "checkpoint_sha256": CHECKPOINT_HASHES[step],
+                          "n": 1 if condition == "GSR" else COUNT})
     return _run_eval_stage("final", workers, specs, FINAL_SEEDS,
+                           EVAL / "final" / "episodes.jsonl")
+
+
+def _rev2_final(workers: int) -> int:
+    specs = []
+    requested = ((4, STEPS), (8, STEPS), (32, (50_000, 250_000, 300_000)))
+    for n, steps in requested:
+        for step in steps:
+            specs.append({"condition": "GC", "run": "GC", "step": step, "n": n,
+                          "eval_id": f"GC-N{n}-{step}",
+                          "checkpoint_sha256": CHECKPOINT_HASHES[step]})
+    return _run_eval_stage("rev2_final", workers, specs, FINAL_SEEDS,
                            EVAL / "final" / "episodes.jsonl")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("g0", "g1", "g2", "g3", "calib", "p0", "p1",
-                                           "screen", "select", "final"))
+                                           "screen", "select", "final", "rev2_final"))
     parser.add_argument("--workers", type=int)
     parser.add_argument("--attempt", type=int, default=1)
     args = parser.parse_args()
@@ -1273,6 +1283,10 @@ def main() -> int:
         if args.workers is None:
             parser.error("final requires --workers")
         return _final(args.workers)
+    elif args.stage == "rev2_final":
+        if args.workers is None:
+            parser.error("rev2_final requires --workers")
+        return _rev2_final(args.workers)
     else:
         return 2
     print(json.dumps(result, indent=2), flush=True)

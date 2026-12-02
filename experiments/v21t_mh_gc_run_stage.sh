@@ -4,12 +4,14 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT=${GRAPHCRITIC_ROOT:-$(cd -- "$SCRIPT_DIR/.." && pwd)}
 PY=$ROOT/.pixi/envs/bench/bin/python
-OUT=$ROOT/outputs/robomimic/transport_mh/v21t_mh_gc/eval
+BASE_EVAL=$ROOT/outputs/robomimic/transport_mh/v21t_mh_gc/eval
+EVAL_DIR=${V21T_GC_EVAL_DIR:-$BASE_EVAL}
+CACHE_DIR=${V21T_GC_CACHE_DIR:-$BASE_EVAL/cache}
 WATCH=$ROOT/experiments/v21t_mh_gc_watch_pss.py
 MEMORY=$ROOT/experiments/v21t_mh_gc_memory.py
 EVAL_SCRIPT=$ROOT/experiments/v21t_mh_gc_eval.py
 
-usage() { echo "usage: $0 {g0|g1|g2|g3|calib|p0|p1|screen|select|final}" >&2; exit 2; }
+usage() { echo "usage: $0 {g0|g1|g2|g3|calib|p0|p1|screen|select|final|rev2_final}" >&2; exit 2; }
 [[ $# -ge 1 ]] || usage
 STAGE=$1; shift
 
@@ -42,17 +44,17 @@ PY
 run_scope() {
   local scope_name=$1 eval_stage=$2 gpu=$3; shift 3
   assert_clean
-  mkdir -p "$OUT/logs"
+  mkdir -p "$EVAL_DIR/logs"
   for REPO in "$ROOT" "$ROOT/third_party/qc" "$ROOT/third_party/fql" "$ROOT/third_party/dqc"; do
     git -C "$REPO" status -sb
-  done > "$OUT/logs/${scope_name}.clean-start.txt"
-  free -b > "$OUT/logs/${scope_name}.free-before.txt"
+  done > "$EVAL_DIR/logs/${scope_name}.clean-start.txt"
+  free -b > "$EVAL_DIR/logs/${scope_name}.free-before.txt"
   local cap
-  cap=$("$PY" "$MEMORY" --record "$OUT/logs/memory_caps.jsonl" --print-cap)
-  local abort="$OUT/logs/${scope_name}.memory-abort.json"
-  local metrics="$OUT/logs/${scope_name}.memory.json"
-  local time_log="$OUT/logs/${scope_name}.time-v.txt"
-  local gpu_log="$OUT/logs/${scope_name}.gpu-before.csv"
+  cap=$("$PY" "$MEMORY" --record "$EVAL_DIR/logs/memory_caps.jsonl" --print-cap)
+  local abort="$EVAL_DIR/logs/${scope_name}.memory-abort.json"
+  local metrics="$EVAL_DIR/logs/${scope_name}.memory.json"
+  local time_log="$EVAL_DIR/logs/${scope_name}.time-v.txt"
+  local gpu_log="$EVAL_DIR/logs/${scope_name}.gpu-before.csv"
   if [[ $gpu == 1 ]]; then
     nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv > "$gpu_log"
     if [[ $(tail -n +2 "$gpu_log" | sed '/^[[:space:]]*$/d' | wc -l) -ne 0 ]]; then
@@ -67,23 +69,23 @@ run_scope() {
   systemd-run --user --scope -p "MemoryMax=${cap}B" \
     env XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_PLATFORMS=cuda MUJOCO_GL=egl \
     GRAPHCRITIC_ROOT="$ROOT" PYTHONPATH="$ROOT:$ROOT/third_party/dqc:$ROOT/third_party/qc:$ROOT/third_party/fql" \
-    V21T_MEMORY_CAP_BYTES="$cap" \
+    V21T_MEMORY_CAP_BYTES="$cap" V21T_GC_EVAL_DIR="$EVAL_DIR" V21T_GC_CACHE_DIR="$CACHE_DIR" \
     "$PY" "$WATCH" --stage "$scope_name" --memory-cap-bytes "$cap" \
       --abort-json "$abort" --metrics-json "$metrics" -- \
       /usr/bin/time -v env XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_PLATFORMS=cuda MUJOCO_GL=egl \
         GRAPHCRITIC_ROOT="$ROOT" PYTHONPATH="$ROOT:$ROOT/third_party/dqc:$ROOT/third_party/qc:$ROOT/third_party/fql" \
-        V21T_MEMORY_CAP_BYTES="$cap" \
+        V21T_MEMORY_CAP_BYTES="$cap" V21T_GC_EVAL_DIR="$EVAL_DIR" V21T_GC_CACHE_DIR="$CACHE_DIR" \
         "$PY" "$EVAL_SCRIPT" "$eval_stage" "$@" \
     > "$time_log" 2>&1
   local status=$?
   set -e
-  printf '%s\n' "$status" > "$OUT/logs/${scope_name}.exit-code"
+  printf '%s\n' "$status" > "$EVAL_DIR/logs/${scope_name}.exit-code"
   if [[ $status -ne 0 ]]; then cat "$time_log" >&2; return "$status"; fi
   local resource_target=""
   case "$eval_stage" in
-    p0) resource_target="$OUT/p0.json" ;;
-    p1) resource_target="$OUT/p1.json" ;;
-    screen|final) resource_target="$OUT/$eval_stage/resources.json" ;;
+    p0) resource_target="$EVAL_DIR/p0.json" ;;
+    p1) resource_target="$EVAL_DIR/p1.json" ;;
+    screen|final|rev2_final) resource_target="$EVAL_DIR/$eval_stage/resources.json" ;;
   esac
   if [[ -n $resource_target && -f $resource_target ]]; then
     "$PY" - "$metrics" "$resource_target" <<'PY'
@@ -102,44 +104,44 @@ PY
 case "$STAGE" in
   g0) run_scope g0 g0 0 ;;
   g1)
-    require_passed "$OUT/g0.json"
+    require_passed "$EVAL_DIR/g0.json"
     run_scope g1 g1 1
-    require_passed "$OUT/g1.json"
+    require_passed "$EVAL_DIR/g1.json"
     ;;
   g2)
-    require_passed "$OUT/g1.json"
+    require_passed "$EVAL_DIR/g1.json"
     run_scope g2 g2 1
-    require_passed "$OUT/g2.json"
+    require_passed "$EVAL_DIR/g2.json"
     ;;
   g3)
-    require_passed "$OUT/g2.json"
+    require_passed "$EVAL_DIR/g2.json"
     run_scope g3 g3 0
-    require_passed "$OUT/g3.json"
+    require_passed "$EVAL_DIR/g3.json"
     ;;
   calib)
-    require_passed "$OUT/g3.json"
+    require_passed "$EVAL_DIR/g3.json"
     run_scope calib calib 1
-    require_passed "$OUT/calib.json"
+    require_passed "$EVAL_DIR/calib.json"
     ;;
   p0)
-    for gate in g0 g1 g2 g3 calib; do require_passed "$OUT/$gate.json"; done
+    for gate in g0 g1 g2 g3 calib; do require_passed "$EVAL_DIR/$gate.json"; done
     run_scope p0 p0 1
-    require_passed "$OUT/p0.json"
+    require_passed "$EVAL_DIR/p0.json"
     ;;
   p1)
-    require_passed "$OUT/p0.json"
-    W=$("$PY" - "$OUT/p0.json" <<'PY'
+    require_passed "$EVAL_DIR/p0.json"
+    W=$("$PY" - "$EVAL_DIR/p0.json" <<'PY'
 import json,sys
 print(int(json.load(open(sys.argv[1]))["W"]))
 PY
 )
     [[ $W -ge 1 ]] || { echo "P0 selected invalid W=$W" >&2; exit 4; }
     run_scope p1 p1 1 --workers "$W"
-    require_passed "$OUT/p1.json"
+    require_passed "$EVAL_DIR/p1.json"
     ;;
   screen)
-    require_passed "$OUT/p1.json"
-    W=$("$PY" - "$OUT/p0.json" <<'PY'
+    require_passed "$EVAL_DIR/p1.json"
+    W=$("$PY" - "$EVAL_DIR/p0.json" <<'PY'
 import json,sys
 print(int(json.load(open(sys.argv[1]))["W"]))
 PY
@@ -147,18 +149,28 @@ PY
     run_scope screen screen 1 --workers "$W"
     ;;
   select)
-    [[ -f "$OUT/screen/resources.json" ]] || { echo "screen stage output missing" >&2; exit 4; }
+    [[ -f "$EVAL_DIR/screen/resources.json" ]] || { echo "screen stage output missing" >&2; exit 4; }
     run_scope select select 0
     ;;
   final)
-    require_passed "$OUT/p1.json"
-    [[ -f "$OUT/screen/selection.json" ]] || { echo "screen selection missing" >&2; exit 4; }
-    W=$("$PY" - "$OUT/p0.json" <<'PY'
+    require_passed "$EVAL_DIR/p1.json"
+    [[ -f "$EVAL_DIR/screen/selection.json" ]] || { echo "screen selection missing" >&2; exit 4; }
+    W=$("$PY" - "$EVAL_DIR/p0.json" <<'PY'
 import json,sys
 print(int(json.load(open(sys.argv[1]))["W"]))
 PY
 )
     run_scope final final 1 --workers "$W"
+    ;;
+  rev2_final)
+    for gate in g0 g1 g2 g3 calib p0 p1; do require_passed "$EVAL_DIR/$gate.json"; done
+    W=$("$PY" - "$EVAL_DIR/p0.json" <<'PY'
+import json,sys
+print(int(json.load(open(sys.argv[1]))["W"]))
+PY
+)
+    [[ $W -ge 1 ]] || { echo "P0 selected invalid W=$W" >&2; exit 4; }
+    run_scope rev2_final rev2_final 1 --workers "$W"
     ;;
   *) usage ;;
 esac

@@ -5,10 +5,8 @@ platforms = ["linux-64"]
 
 [dependencies]
 python = "3.11.*"
-numpy = "1.26.*"
-h5py = "3.11.*"
 
 [pypi-dependencies]
-minari = { version = "*", extras = ["hf"] }
+minari = { version = "*", extras = ["hdf5", "hf"] }
 gymnasium-robotics = "*"
 mujoco = "*"

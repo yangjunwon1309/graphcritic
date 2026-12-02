@@ -149,6 +149,23 @@ def resource_rows():
     return result
 
 
+def retry_resource_rows():
+    result = []
+    for name in ("g0", "build", "e0"):
+        base = OUT / "logs" / "intermediate" / f"{name}_attempt1"
+        metrics_path = base / f"{name}.memory.json"
+        if not metrics_path.is_file():
+            continue
+        watch = read(metrics_path)
+        elapsed, timerc = time_v(base / f"{name}.time-v.txt")
+        result.append({"stage": f"{name} attempt 1", "memory_max_bytes": watch.get("memory_cap_bytes"),
+                       "wall_seconds": elapsed_seconds(elapsed),
+                       "max_process_tree_pss_bytes": watch.get("max_process_tree_pss_bytes"),
+                       "max_process_tree_rss_bytes": watch.get("max_process_tree_rss_bytes_record_only"),
+                       "exit_code": watch.get("exit_code", timerc)})
+    return result
+
+
 def main():
     import numpy as np
     g0 = read(TRAIN / "g0.json")
@@ -175,7 +192,7 @@ def main():
               "## 1. 동기화와 게이트", "",
               "| 항목 | 값 |", "|---|---:|",
               f"| 브랜치 | `{g0['repositories']['root']['branch']}` |",
-              f"| root HEAD | `{g0['repositories']['root']['head']}` |",
+              f"| G0 root HEAD | `{g0['repositories']['root']['head']}` |",
               f"| QC HEAD | `{g0['submodule_pointers']['third_party/qc']['head']}` |",
               f"| FQL HEAD | `{g0['submodule_pointers']['third_party/fql']['head']}` |",
               f"| DQC HEAD | `{g0['submodule_pointers']['third_party/dqc']['head']}` |",
@@ -257,26 +274,42 @@ def main():
         report.append("| " + " | ".join(fmt(row.get(key)) for key in (
             "stage", "memory_max_bytes", "W", "wall_seconds", "episodes_per_second", "inference_occupancy",
             "max_process_tree_pss_bytes", "max_process_tree_rss_bytes", "max_worker_pss_bytes", "exit_code")) + " |")
-    implementation = subprocess.check_output(["git", "-C", str(ROOT), "log", "-1", "--format=%H %s"], text=True).strip()
+    retries = retry_resource_rows()
+    if retries:
+        report += ["", "### 보존된 재시도 stage", "",
+                   "| Stage | MemoryMax bytes | Wall seconds | Max PSS bytes | Max RSS bytes (기록) | Exit code |",
+                   "|---|---:|---:|---:|---:|---:|"]
+        for row in retries:
+            report.append("| " + " | ".join(fmt(row.get(key)) for key in (
+                "stage", "memory_max_bytes", "wall_seconds", "max_process_tree_pss_bytes",
+                "max_process_tree_rss_bytes", "exit_code")) + " |")
+    code_head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    root_commits = subprocess.check_output(
+        ["git", "-C", str(ROOT), "log", "--reverse", "--format=%H%x09%s", "origin/quasi_develop..HEAD"],
+        text=True).splitlines()
     qc_status = subprocess.check_output(["git", "-C", str(ROOT / "third_party/qc"), "status", "--short"], text=True).strip()
     fql_status = subprocess.check_output(["git", "-C", str(ROOT / "third_party/fql"), "status", "--short"], text=True).strip()
     dqc_status = subprocess.check_output(["git", "-C", str(ROOT / "third_party/dqc"), "status", "--short"], text=True).strip()
     report += ["", "## 9. 산출물과 커밋", "",
                f"| 산출물 | `{OUT.relative_to(ROOT)}` |",
-               f"| 구현 커밋 | `{implementation}` |",
+               f"| 코드 HEAD (보고서 생성 시점) | `{code_head}` |",
                f"| QC 변경 | {'변경 없음' if not qc_status else qc_status} |",
                f"| FQL 변경 | {'변경 없음' if not fql_status else fql_status} |",
                f"| DQC 변경 | {'변경 없음' if not dqc_status else dqc_status} |",
+               "", "### Root 커밋 목록 (보고서 커밋 전)", "",
+               "| Hash | 제목 |", "|---|---|"]
+    for line in root_commits:
+        commit_hash, subject = line.split("\t", 1)
+        report.append(f"| `{commit_hash}` | {subject} |")
+    report += ["", "보고서 파일은 아래 root push 명령의 커밋으로 추가됩니다. 커밋 후 명령의 `git log` 출력에 표시됩니다.",
                "", "## push 명령", "",
-               "submodule은 변경 없음입니다. 사용자가 요청한 저장소 순서로 상태·커밋 목록을 확인하고 push할 수 있습니다.", "",
+               "submodule 커밋: QC 변경 없음, FQL 변경 없음, DQC 변경 없음. Root 커밋은 위 표와 보고서 커밋입니다.", "",
                "```bash",
                "cd /home/yjw/graphcritic/third_party/qc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic",
                "cd /home/yjw/graphcritic/third_party/fql && git status -sb && git log --oneline origin/master..HEAD && git push origin master",
                "cd /home/yjw/graphcritic/third_party/dqc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic",
                "cd /home/yjw/graphcritic && git status -sb && git log --oneline origin/quasi_develop..HEAD && git push -u origin v2.1k",
-               "```", "",
-               f"push 대상 commit (구현 HEAD): `{implementation}`", "",
-               "QC: 변경 없음. FQL: 변경 없음. DQC: 변경 없음.", ""]
+               "```", ""]
     REPORT.parent.mkdir(parents=True, exist_ok=True)
     REPORT.write_text("\n".join(report), encoding="utf-8")
     print(str(REPORT))

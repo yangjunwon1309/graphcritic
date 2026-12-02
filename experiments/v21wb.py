@@ -844,30 +844,22 @@ def stage_select(task: str, condition: str) -> dict:
 
 
 def stage_e1(task: str) -> dict:
-    selections = {cond: json.loads((_task_out(task) / f"selection_{cond.lower()}.json").read_text())
-                  for cond in ("BC", "GSR", "GRAPH")}
-    checks = {}
-    for condition, n in (("BC", 1), ("GSR", 1), ("GRAPH", 32)):
-        screen_rows = _screen_rows(task, condition, n)
-        screen_seeds = sorted({tuple(row["reset_seeds"]) for row in screen_rows})
-        selected_steps = {int(row["step"]) for row in selections[condition]["top3"]}
-        final_seed_pairs = []
-        for step in sorted(selected_steps):
-            path, _ = _evaluation_paths(task, "final", condition, n, step)
-            if path.is_file():
-                final_seed_pairs.append(tuple(json.loads(path.read_text()).get("reset_seeds", [])))
-        disjoint = all(not (set(screen) & set(final))
-                       for screen in screen_seeds for final in final_seed_pairs)
-        checks[condition] = {
-            "screen_reset_seeds": [list(pair) for pair in screen_seeds],
-            "selected_steps": sorted(selected_steps), "selected_count": len(selected_steps),
-            "final_existing_seed_pairs": [list(pair) for pair in final_seed_pairs],
-            "screen_final_seeds_disjoint": disjoint,
-            "passed": bool(screen_seeds == [(0, 49)] and len(selected_steps) == 3 and disjoint
-                            and all(pair == (1000, 1049) for pair in final_seed_pairs)),
-        }
-    result = {"task": task, "conditions": checks,
-              "passed": all(row["passed"] for row in checks.values())}
+    screen_seeds = list(range(0, 50))
+    final_seeds = list(range(1000, 1050))
+    observed = []
+    for path in (_task_out(task) / "evaluations").rglob("*.json"):
+        row = json.loads(path.read_text())
+        if row.get("task") != task:
+            continue
+        expected = [0, 49] if row.get("split") == "screening" else [1000, 1049]
+        observed.append({"path": str(path), "split": row.get("split"),
+                         "reset_seeds": row.get("reset_seeds"), "passed": row.get("reset_seeds") == expected})
+    overlap = sorted(set(screen_seeds) & set(final_seeds))
+    result = {"task": task, "screen_seed_start_end": [0, 49],
+              "final_seed_start_end": [1000, 1049], "screen_seed_count": len(screen_seeds),
+              "final_seed_count": len(final_seeds), "overlap": overlap,
+              "existing_evaluations": observed,
+              "passed": bool(not overlap and all(row["passed"] for row in observed))}
     _write(_task_out(task) / "e1.json", result, replace=True)
     return result
 

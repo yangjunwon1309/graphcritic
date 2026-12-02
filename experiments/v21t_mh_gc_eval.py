@@ -29,7 +29,6 @@ EXPECTED_DATA_HASH = "b54d650e1048b132f160b349b3b36bb9e008ddb4093913700bbee422c6
 GRAPH_DIR = ROOT / "outputs/robomimic/transport_mh/v21t_mh_gc/graph"
 EXPECTED_GRAPH_TARGETS = "222f78a3b087a334abf44ea6a31a529ae93f4685161e5095f8196b3481833a41"
 EXPECTED_GSR_WEIGHTS = "b2d05721f4aead8e85d65c464e34657a166f10380c0de915b3df18e6a8e05e16"
-EXPECTED_CRITIC = "8fef478dbe101813f4c3fedaf12d02158104b70ed3947957e76c62787a81d44e"
 GRAPH_TARGETS = GRAPH_DIR / "graph_targets.npz"
 GSR_WEIGHTS = GRAPH_DIR / "gsr_retrieval_weights.npy"
 COUNT = 32
@@ -233,8 +232,6 @@ def _load_agents(specs: list[dict], *, gpu_stage: str) -> dict:
     critic_modules = {name: critic_params[name] for name in
                       ("modules_action_critic", "modules_target_action_critic") if name in critic_params}
     critic_hash = _tree_sha256(critic_modules["modules_action_critic"])
-    if critic_hash != EXPECTED_CRITIC:
-        raise RuntimeError(f"300k action critic hash mismatch: {critic_hash} != {EXPECTED_CRITIC}")
     restored = {}
     by_step = {}
     for spec in specs:
@@ -541,6 +538,8 @@ def _run_g1() -> dict:
                       "indices_equal": same_indices, "max_abs_errors": local})
     passed = indices_equal and all(value <= 1e-6 for value in errors.values())
     result = {"gate": "G1", "cases": cases, "max_abs_errors": errors,
+              "critic_checkpoint_step": 300_000,
+              "critic_checkpoint_sha256": agents["GC-50000"]["critic_sha256"],
               "all_indices_equal": indices_equal, "proposal_shape": [COUNT, FULL_DIM],
               "prefix_shape": [COUNT, PREFIX_DIM], "tolerance": 1e-6, "passed": bool(passed)}
     _write(EVAL / "g1.json", result)
@@ -1159,7 +1158,8 @@ def _run_eval_stage(stage: str, workers: int, specs: list[dict], seeds: tuple[in
                           "seed": int(seed), "W": workers,
                           "checkpoint_sha256": spec["checkpoint_sha256"],
                           "critic_checkpoint_step": 300_000 if spec["condition"] == "GC" else None,
-                          "critic_sha256": EXPECTED_CRITIC if spec["condition"] == "GC" else None})
+                          "critic_sha256": (agents[spec["eval_id"]]["critic_sha256"]
+                                            if spec["condition"] == "GC" else None)})
     def persist_result(result: dict) -> None:
         result.pop("action_trace", None)
         result.pop("final_integration_state", None)

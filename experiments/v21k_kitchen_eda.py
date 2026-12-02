@@ -525,7 +525,10 @@ def _component_spec():
         qpos_indices = np.asarray(OBS_ELEMENT_INDICES[name], dtype=np.int64)
         object_scales.append(np.asarray([qpos_eps[int(idx)] for idx in qpos_indices], dtype=np.float64))
     names = ["robot_arm_joints", "gripper", *OBJECTS[:-1], "kettle_position", "kettle_rotation"]
-    eps = np.asarray([DEG3, 0.002, 1.0, 1.0, 1.0, 0.003, 1.0, 1.0, 0.003, DEG3], dtype=np.float64)
+    # The six joint groups above use per-joint threshold-normalized distances,
+    # so their radius floor is one normalized unit. Kettle position remains in
+    # meters and kettle rotation remains in radians.
+    eps = np.asarray([DEG3, 0.002, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.003, DEG3], dtype=np.float64)
     return {
         "slices": slices,
         "names": names,

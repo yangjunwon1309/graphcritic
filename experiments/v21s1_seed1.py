@@ -1054,8 +1054,10 @@ def stage_p0(name: str) -> dict:
     fields, data = _load_fields(name, attach_graph=True, attach_weights=True)
     graph_flags = _load_flags(s["flags_graph"])
     graph_ctx = _make_template(graph_flags, fields)
-    seed0_run = s["seed0_graph_dir"]
-    seed0_actor = _restore(seed0_run, graph_ctx["template"], 300_000)
+    # P0 is a resource estimate, so use the seed-zero flags to initialize the
+    # same model shape. Seed-zero checkpoints are not required experiment input.
+    jax.block_until_ready(graph_ctx["template"].network.params)
+    jax.block_until_ready(graph_ctx["template"].ema_actor_params)
     support = _load_support(name, data)
     main_pss = int(psutil.Process().memory_full_info().pss)
     cap = int(os.environ["V21S1_MEMORY_CAP_BYTES"])
@@ -1080,14 +1082,14 @@ def stage_p0(name: str) -> dict:
               "adapter_horizon": sorted({int(row["adapter_horizon"]) for row in pool.worker_init.values()}),
               "effective_horizon": sorted({int(row["horizon"]) for row in pool.worker_init.values()}),
               "formula": "min(physical_cores-2, floor((0.7*MemoryMax-P_main)/P_w))",
-              "main_model_source": str(seed0_run / "params_300000.pkl"),
+              "main_model_source": "initialized agent from seed-zero GRAPH flags",
               "main_graph_search_loaded": True, "probe_worker_count": 2,
               "worker_init": pool.worker_init, "worker_memory": worker_memory,
               "jax_devices": devices, "gpu_snapshot_after_restore": gpu_rows,
               "wall_seconds": wall, "exit_code": 0,
               "passed": bool(physical and physical > 2 and worker_pss > 0 and workers >= 1)}
     _write(_gate_path(name, "p0"), result)
-    del seed0_actor, support, fields, data, graph_ctx
+    del support, fields, data, graph_ctx
     gc.collect(); jax.clear_caches()
     print(json.dumps(result, indent=2), flush=True)
     if not result["passed"]: raise RuntimeError(f"{name} P0 could not select W>=1")

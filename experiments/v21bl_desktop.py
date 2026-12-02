@@ -231,7 +231,10 @@ def stage_b0(task: str, method: str) -> dict:
         from utils.robomimic import load_robomimic_fields
 
         task_name = task
-        fields, data = load_robomimic_fields(task_name, str(data_path), protocol="absorbing_goal", dataset_type="mh")
+        fields, data = load_robomimic_fields(
+            task_name, str(data_path), protocol="absorbing_goal", dataset_type="mh",
+            cache_dir=str(task_out(task) / "data" / "cache"),
+        )
         offsets_equal = np.array_equal(np.asarray(data.demo_offsets), flat["demo_offsets"])
         row_equal = len(data.actions) == len(flat["actions"])
         obs_error = float(np.max(np.abs(np.asarray(data.observations) - flat["observations"])))

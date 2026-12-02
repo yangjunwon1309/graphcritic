@@ -1,0 +1,12 @@
+[workspace]
+name = "graphcritic-kitchen-eda"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+python = "3.11.*"
+
+[pypi-dependencies]
+minari = "*"
+gymnasium-robotics = "*"
+mujoco = "*"

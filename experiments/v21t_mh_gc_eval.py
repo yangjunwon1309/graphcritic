@@ -669,7 +669,7 @@ def _run_calibration() -> dict:
               "observation_dim": OBS_DIM, "active_dimensions": metadata["active_observation_dims"],
               "excluded_dimensions": metadata["excluded_observation_dims"],
               "action_chunk_std": metadata["action_chunk_std"],
-              "search": "GPU float32 top 64; float64 exact refinement to nearest 16; same demo excluded",
+              "search": "GPU float32 top 512; float64 exact refinement to nearest 16; same demo excluded",
               "self_u_path": str(u_path)}
     _write(EVAL / "calib.json", result)
     if not result["passed"]:

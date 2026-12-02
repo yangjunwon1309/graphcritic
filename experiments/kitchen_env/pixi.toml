@@ -8,6 +8,7 @@ python = "3.11.*"
 numpy = "1.26.*"
 
 [pypi-dependencies]
+h5py = "==3.11.*"
 minari = { version = "*", extras = ["hdf5", "hf"] }
 gymnasium-robotics = "*"
 mujoco = "*"

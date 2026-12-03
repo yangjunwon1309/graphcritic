@@ -777,16 +777,39 @@ def eval_stage(task: str, critic: str, step: int, out: Path) -> dict:
 
 
 def summary(out: Path) -> dict:
-    results = {"tasks": {}, "a1_path": str(out / "a1_training_logs.json"), "gates_path": str(out / "gates.json")}
+    gates = json.loads((out / "gates.json").read_text())
+    results = {"tasks": {}, "a1_path": str(out / "a1_training_logs.json"),
+               "gates_path": str(out / "gates.json"), "task_gates": {}}
     for task in ("square", "can"):
         task_results = {}
         for critic in (("G", "D", "Q") if task == "square" else ("G", "D")):
             rows = []
             for step in _select_top3(_run_dir(task, "GRAPH")):
                 path = TASK_OUT[task] / "evaluations" / critic / f"actor_{int(step['step']):06d}_n32.json"
-                rows.append(json.loads(path.read_text()) if path.is_file() else {"checkpoint_step": step["step"], "missing": True})
+                if not path.is_file():
+                    rows.append({"checkpoint_step": step["step"], "missing": True})
+                    continue
+                record = json.loads(path.read_text())
+                matches_protocol = (record.get("episodes") == 50
+                                    and record.get("reset_seed_start") == 1000
+                                    and record.get("critic_checkpoint_step") == 300_000
+                                    and record.get("n") == 32)
+                if matches_protocol:
+                    rows.append(record)
+                else:
+                    rows.append({"checkpoint_step": step["step"], "missing": True,
+                                 "nonmatching_existing_record": {
+                                     "path": str(path), "episodes": record.get("episodes"),
+                                     "reset_seed_start": record.get("reset_seed_start"),
+                                     "critic_checkpoint_step": record.get("critic_checkpoint_step"),
+                                     "n": record.get("n")}})
             task_results[critic] = rows
         results[task] = task_results
+        task_gates = {"G0": bool(gates.get("tasks", {}).get(task, {}).get("passed", False)),
+                      "E0a": gates.get("E0a", {}).get(task, {}).get("passed")}
+        if task_gates["E0a"] is False:
+            task_gates["D_Q_blocked_by_E0a"] = True
+        results["task_gates"][task] = task_gates
     _write(out / "summary.json", results)
     return results
 

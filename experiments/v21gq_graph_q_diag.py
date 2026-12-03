@@ -437,7 +437,7 @@ def make_report(data):
   m=OUT/"logs"/f"{stage}.memory.json"; r=json.loads(m.read_text()) if m.exists() else {}; tv=OUT/"logs"/f"{stage}.time-v.txt"; wall="NA"
   if tv.exists():
    for ln in tv.read_text(errors="ignore").splitlines():
-    if "Elapsed (wall clock) time" in ln: wall=ln.split(":",1)[-1].strip()
+    if "Elapsed (wall clock) time" in ln: wall=ln.rsplit(": ",1)[-1].strip()
   lines.append(f"| {stage} | {r.get('memory_cap_bytes','NA')} | {wall} | {r.get('max_process_tree_pss_bytes','NA')} | {r.get('max_process_tree_rss_bytes_record_only','NA')} | {r.get('exit_code','NA')} | {'yes' if stage=='score' else 'no'} |")
  commits=subprocess.check_output(["git","log","--format=%h %s","origin/quasi_develop..HEAD"],cwd=ROOT,text=True).splitlines()
  lines += ["","## 4. 산출물·커밋","","- 산출물: `outputs/robomimic/square_mh/v21oc/graph_q/`","- 수정 저장소: 루트","- QC, FQL, DQC: 변경 없음","- 보고서 커밋 제목: `Report v2.1gq graph-Q diagnosis`","","## push 명령","","- QC: 변경 없음","- FQL: 변경 없음","- DQC: 변경 없음","- 루트 push 대상(보고서 커밋 전):",*['  - `'+c+'`' for c in commits],"- 보고서 커밋은 이 목록 뒤에 추가됨(현재 HEAD)","- 명령:","```bash","cd /home/yjw/graphcritic && git status -sb && git log --oneline origin/quasi_develop..HEAD && git push -u origin v2.1oc","```"]

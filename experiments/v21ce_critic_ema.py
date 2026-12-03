@@ -1278,15 +1278,16 @@ def stage_verify_train(name: str, condition: str) -> dict:
         if baseline.get(key) != flags.get(key) and key not in allowed and key != "agent":
             unexpected[key] = {"source": baseline.get(key), "new": flags.get(key)}
     agent_unexpected = {}
+    expected_agent_changes = {"critic_lr_schedule", "critic_ema"}
     for key in sorted(set(baseline.get("agent", {})) | set(flags.get("agent", {}))):
-        if baseline.get("agent", {}).get(key) != flags.get("agent", {}).get(key):
+        if (baseline.get("agent", {}).get(key) != flags.get("agent", {}).get(key)
+                and key not in expected_agent_changes):
             agent_unexpected[key] = {"source": baseline.get("agent", {}).get(key),
                                      "new": flags.get("agent", {}).get(key)}
     diffs = {key: {"source": baseline.get(key), "new": flags.get(key)}
              for key in sorted(set(baseline) | set(flags)) if baseline.get(key) != flags.get(key)}
     agent_changes = {key for key in set(baseline.get("agent", {})) | set(flags.get("agent", {}))
                      if baseline.get("agent", {}).get(key) != flags.get("agent", {}).get(key)}
-    expected_agent_changes = {"critic_lr_schedule", "critic_ema"}
     pass_no_eval = (flags.get("eval_interval") == 0 and flags.get("eval_episodes") == 0
                     and flags.get("video_episodes") == 0 and len(eval_lines) <= 1)
     # DQC saves one header-only eval.csv before training, so allow zero or one nonempty line.

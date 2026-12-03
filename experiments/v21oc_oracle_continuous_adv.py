@@ -386,8 +386,9 @@ class _LightRobomimicWrapper:
         self.episode_return = 0.0
         self.episode_length = 0
         self.n_episodes = 0
-        self.action_space = Box(low=np.full(raw_env.action_dimension, -1.0),
-                                high=np.full(raw_env.action_dimension, 1.0), dtype=np.float64)
+        action_dim = int(raw_env.action_spec[0].shape[0])
+        self.action_space = Box(low=np.full(action_dim, -1.0),
+                                high=np.full(action_dim, 1.0), dtype=np.float64)
 
     def seed(self, seed=None):
         import numpy as np

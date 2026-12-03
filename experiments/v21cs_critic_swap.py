@@ -1037,14 +1037,17 @@ def revision1_summary(out: Path) -> dict:
                       "DQC_TD_own_actor_v21bl_d": {"success_rate": 0.2466666667, "success_episode_length_p50": 270.0, "cells": 3},
                       "QC_own_actor_v21bl_d": {"success_rate": 0.0333333333, "success_episode_length_p50": 215.0, "cells": 3},
                       "FQL_own_actor_v21bl_d": {"success_rate": 0.02, "success_episode_length_p50": 276.75, "cells": 3},
-                      "This_run_G": table["G"]["mean_success_rate"],
-                      "This_run_D": table["D"]["mean_success_rate"],
-                      "This_run_Q": table["Q"]["mean_success_rate"],
+                      "This_run_G": {"success_rate": table["G"]["mean_success_rate"],
+                                     "success_episode_length_p50": table["G"]["mean_success_episode_length_p50"],
+                                     "cells": table["G"]["valid_cells"]},
+                      "This_run_D": {"success_rate": table["D"]["mean_success_rate"],
+                                     "success_episode_length_p50": table["D"]["mean_success_episode_length_p50"],
+                                     "cells": table["D"]["valid_cells"]},
+                      "This_run_Q": {"success_rate": table["Q"]["mean_success_rate"],
+                                     "success_episode_length_p50": table["Q"]["mean_success_episode_length_p50"],
+                                     "cells": table["Q"]["valid_cells"]},
                   },
               }}
-    for critic in ("G", "D", "Q"):
-        result["comparison_table"]["Square"][f"This_run_{critic}_length_p50"] = table[critic]["mean_success_episode_length_p50"]
-        result["comparison_table"]["Square"][f"This_run_{critic}_cells"] = table[critic]["valid_cells"]
     _write(out / "summary.json", result)
     return result
 

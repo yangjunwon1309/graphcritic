@@ -423,7 +423,7 @@ def _qc_context(task: str, step: int = 300_000):
 def _qc_score_candidates(ctx, observations, candidates):
     import jax
     import jax.numpy as jnp
-    agent = ctx["agent"]
+    agent = ctx["agent"] if isinstance(ctx, dict) else ctx
     obs = jnp.asarray(observations, dtype=jnp.float32)
     acts = jnp.asarray(candidates, dtype=jnp.float32)
     if obs.ndim == 1:

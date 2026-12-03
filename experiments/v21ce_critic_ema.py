@@ -1374,6 +1374,8 @@ def stage_g4(name: str) -> dict:
     actor_context = _make_template(old_flags, fields)
     critic_agent = _restore(graph_run, critic_context["template"], 300_000)
     critic_hash = _tree_sha256(critic_agent.network.params["modules_target_action_critic"])
+    critic_raw_hash = _tree_sha256(critic_agent.network.params["modules_action_critic"])
+    critic_ema_differs_from_raw = critic_hash != critic_raw_hash
     critic_file = graph_run / "params_300000.pkl"
     train_record = json.loads((setting_out(name) / "runs/GRAPH" / f"seed{RUN_SEED}" / "train_record.json").read_text())
     expected_file_hash = train_record["checkpoint_sha256"]["300000"]
@@ -1411,6 +1413,8 @@ def stage_g4(name: str) -> dict:
               "critic_checkpoint": str(critic_file), "critic_checkpoint_sha256": _sha256(critic_file),
               "expected_critic_checkpoint_sha256": expected_file_hash,
               "critic_ema_tree_sha256": critic_hash, "training_critic_ema_tree_sha256": expected_tree_hash,
+              "critic_raw_tree_sha256": critic_raw_hash,
+              "critic_ema_differs_from_raw": critic_ema_differs_from_raw,
               "actor_checkpoint_sha256": actor_hashes,
               "expected_actor_checkpoint_sha256": {str(k): v for k, v in EXPECTED_OLD_ACTORS.items()},
               "actor_ema_leaf_counts": actor_ema_leaf_counts,
@@ -1419,6 +1423,7 @@ def stage_g4(name: str) -> dict:
               "passed": bool(len(loader_obs) == len(search_obs) == len(costs)
                              and row_error == 0.0 and _sha256(critic_file) == expected_file_hash
                              and critic_hash == expected_tree_hash
+                             and critic_ema_differs_from_raw
                              and all(actor_hashes[str(step)] == EXPECTED_OLD_ACTORS[step] for step in EXPECTED_OLD_ACTORS)
                              and all(value == 0.0 for value in actor_ema_max_diffs.values())
                              and all(value["old"] == value["new"] for value in actor_ema_leaf_counts.values())

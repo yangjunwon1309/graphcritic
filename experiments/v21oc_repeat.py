@@ -15,7 +15,7 @@ ROOT = base.ROOT
 OUT = base.OUT
 DEST = OUT / "diag_repeat"
 TARGET_T = (0, 50, 100, 150)
-REPEATS = (1, 2, 3)
+REPEATS = (1,)
 WORKERS = 10
 EXPECTED_CRITIC = "3b0b264947a1c333c0b71b650563d4b9eae7ce097c2b6e6b97ff24d38185feaa"
 
@@ -245,41 +245,36 @@ def _summarize(targeted: list[dict], r0: dict, repeats: list[dict]) -> dict:
     result = {"target_decisions": len(targeted), "candidate_count": base.N,
               "repeat_indices": list(REPEATS), "by_group": {}}
     for name, decisions in groups.items():
-        distribution = [0, 0, 0, 0, 0]
-        r0_good_runs, r0_bad_runs, all_runs = [], [], []
-        tied_best_means, all_candidates_means = [], []
+        candidate_distribution = [0, 0, 0]
+        best_candidate_distribution = [0, 0, 0]
+        r0_good_runs, r0_bad_runs, all_r1_runs = [], [], []
         rule_means = {key: [] for key in ("existing_rule", "continuous_advantage", "argmax_vprime",
                                           "critic_argmax", "candidate_mean")}
         for decision in decisions:
             seed, idx = int(decision["seed"]), int(decision["decision"])
             original = [bool(x["success"]) for x in r0[(seed, idx)]]
-            repeated = {r: repeat_by_key[(seed, idx, r)]["candidate_success"] for r in REPEATS}
+            repeated = repeat_by_key[(seed, idx, 1)]["candidate_success"]
             for i in range(base.N):
-                successes = [original[i], bool(repeated[1][i]), bool(repeated[2][i]), bool(repeated[3][i])]
-                distribution[sum(successes)] += 1
-                all_runs.extend(successes[1:])
-                (r0_good_runs if original[i] else r0_bad_runs).extend(successes[1:])
-            scores01 = np.asarray(original, dtype=np.int8) + np.asarray(repeated[1], dtype=np.int8)
-            tied = np.flatnonzero(scores01 == np.max(scores01))
-            tied_best_means.append(float(np.mean([repeated[r][int(i)] for i in tied for r in (2, 3)])))
-            all_candidates_means.append(float(np.mean([repeated[r][i] for i in range(base.N) for r in (2, 3)])))
+                count = int(original[i]) + int(bool(repeated[i]))
+                candidate_distribution[count] += 1
+                all_r1_runs.append(bool(repeated[i]))
+                (r0_good_runs if original[i] else r0_bad_runs).append(bool(repeated[i]))
+            best_candidate_distribution[max(
+                int(original[i]) + int(bool(repeated[i])) for i in range(base.N))] += 1
             for rule, candidate in selections[(seed, idx)].items():
-                rule_means[rule].append(float(np.mean([original[candidate], repeated[1][candidate],
-                                                        repeated[2][candidate], repeated[3][candidate]])))
-            rule_means["candidate_mean"].append(float(np.mean(
-                [original[i] for i in range(base.N)] +
-                [repeated[r][i] for r in REPEATS for i in range(base.N)])))
+                rule_means[rule].append(0.5 * (int(original[candidate]) + int(bool(repeated[candidate]))))
+            rule_means["candidate_mean"].append(float(np.mean([
+                0.5 * (int(original[i]) + int(bool(repeated[i]))) for i in range(base.N)])))
         result["by_group"][name] = {
             "decision_count": len(decisions), "candidate_count": len(decisions) * base.N,
-            "success_count_distribution_0_to_4": distribution,
+            "candidate_success_count_distribution_0_to_2": candidate_distribution,
+            "decision_best_candidate_success_count_distribution_0_to_2": best_candidate_distribution,
             "consistency": {
-                "r0_success_candidates_r1_to_r3_success_rate": float(np.mean(r0_good_runs)) if r0_good_runs else None,
-                "r0_failure_candidates_r1_to_r3_success_rate": float(np.mean(r0_bad_runs)) if r0_bad_runs else None,
-                "all_candidates_r1_to_r3_success_rate": float(np.mean(all_runs)) if all_runs else None,
+                "r0_success_candidates_r1_success_rate": float(np.mean(r0_good_runs)) if r0_good_runs else None,
+                "r0_failure_candidates_r1_success_rate": float(np.mean(r0_bad_runs)) if r0_bad_runs else None,
+                "all_candidates_r1_success_rate": float(np.mean(all_r1_runs)) if all_r1_runs else None,
             },
-            "split_choice_r2_r3_success_rate_mean_by_decision": float(np.mean(tied_best_means)) if tied_best_means else None,
-            "all_32_r2_r3_success_rate_mean_by_decision": float(np.mean(all_candidates_means)) if all_candidates_means else None,
-            "rule_selected_four_repeat_success_rate_mean": {
+            "rule_selected_two_run_success_rate_mean": {
                 key: float(np.mean(values)) if values else None for key, values in rule_means.items()
             },
         }
@@ -321,13 +316,13 @@ def stage_repeat() -> None:
     gc.collect()
     summary = _summarize(targeted, r0, records)
     base._json_write(DEST / "summary.json", summary)
-    metrics = base._stage_metrics("repeat", started, len(results), len(tasks), inference, wall,
+    metrics = base._stage_metrics("repeat-r1", started, len(results), len(tasks), inference, wall,
                                   memory, WORKERS)
     metrics.update({"rollouts_per_second": len(results) / wall if wall else None,
-                    "expected_rollouts": 11136, "completed_this_run": len(results),
+                    "expected_rollouts": 3712, "completed_this_run": len(results),
                     "total_completed_rollouts": len(required) * base.N,
                     "worker_formula": formula})
-    base._json_write(DEST / "logs/repeat.core_resources.json", metrics)
+    base._json_write(DEST / "logs/repeat-r1.core_resources.json", metrics)
     print(json.dumps({"summary": summary, "resources": metrics}, indent=2), flush=True)
     jax.clear_caches()
 
@@ -336,7 +331,7 @@ def main() -> int:
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("stage", choices=("r0-replay", "repeat"))
+    parser.add_argument("stage", choices=("r0-replay", "repeat-r1"))
     stage = parser.parse_args().stage
     if stage == "r0-replay":
         stage_r0_replay()

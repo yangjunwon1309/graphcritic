@@ -10,12 +10,12 @@ MEMORY=$ROOT/experiments/v21oc_memory.py
 OUT=$ROOT/outputs/robomimic/square_mh/v21oc/diag_repeat
 
 if [[ $# -ne 2 ]]; then
-  echo "usage: $0 {r0-replay|repeat} gpu" >&2
+  echo "usage: $0 {r0-replay|repeat-r1} gpu" >&2
   exit 2
 fi
 STAGE=$1
 GPU=$2
-[[ "$STAGE" == r0-replay || "$STAGE" == repeat ]] || { echo "invalid stage" >&2; exit 2; }
+[[ "$STAGE" == r0-replay || "$STAGE" == repeat-r1 ]] || { echo "invalid stage" >&2; exit 2; }
 [[ "$GPU" == gpu ]] || { echo "v2.1oc-r stages require GPU actor inference" >&2; exit 2; }
 
 for REPO in "$ROOT" "$ROOT/third_party/qc" "$ROOT/third_party/fql" "$ROOT/third_party/dqc"; do

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """v2.1gq offline counterfactual graph-Q diagnosis."""
 from __future__ import annotations
-import gc, hashlib, json, math, multiprocessing as mp, os, sys, time
+import gc, hashlib, json, math, multiprocessing as mp, os, subprocess, sys, time
 from pathlib import Path
 import numpy as np
 import v21oc_oracle_continuous_adv as base
@@ -423,7 +423,13 @@ def tables():
  jw(OUT/"tables.json",data); make_report(data)
 def render_report(): make_report(json.loads((OUT/"tables.json").read_text()))
 def make_report(data):
- k=json.loads((OUT/"cache/kappa.json").read_text()); prep=json.loads((OUT/"prepare_summary.json").read_text()); lines=["# Graph Critic v2.1gq — 반사실 그래프 Q 진단","","## 1. 입력·설정","","- 브랜치: `v2.1oc`","- subset SHA-256: `52be627d2294b28e8137a4d2996db83b0b51164a690b0971bc4647b26bffd515`","- cost_steps SHA-256: `f5a9b9ebae77be817cd798911048eeeb83c250f052793bce93d6ae457d6ce9e5`","- 결정 수: 116; 후보 수: 32; r 반복: 0, 1","- κ1: `"+str(k["kappa_d1"])+"`; κ2: `"+str(k["kappa_d2"])+"`","- s2 행 수: open `"+str(prep["s2_rows"]["open"])+"`; closed `"+str(prep["s2_rows"]["closed"])+"`; total `48765`","","## 2. D1–D8 수치"]
+ k=json.loads((OUT/"cache/kappa.json").read_text()); prep=json.loads((OUT/"prepare_summary.json").read_text())
+ input_paths={"search_metadata":META,"baseline_decisions":base.OUT/"diag/baseline_100k/decisions.jsonl","oracle_decisions_r0":base.OUT/"diag/oracle/decisions.jsonl","repeat_decisions_r1":base.OUT/"diag_repeat/repeats/decisions.jsonl","bridge_edges":base.GRAPH/"component_edges_upper.npy"}
+ input_lines=[f"- {name} SHA-256: `{base._sha256(path)}`" for name,path in input_paths.items() if Path(path).is_file()]
+ candidate_files=sorted((base.OUT/"diag/oracle/episodes").glob("seed_*.jsonl")); ch=hashlib.sha256()
+ for path in candidate_files: ch.update(path.name.encode()); ch.update(base._sha256(path).encode())
+ input_lines.append(f"- oracle candidate episode-log aggregate SHA-256: `{ch.hexdigest()}` ({len(candidate_files)} files)")
+ lines=["# Graph Critic v2.1gq — 반사실 그래프 Q 진단","","## 1. 입력·설정","","- 브랜치: `v2.1oc`","- subset SHA-256: `52be627d2294b28e8137a4d2996db83b0b51164a690b0971bc4647b26bffd515`","- cost_steps SHA-256: `f5a9b9ebae77be817cd798911048eeeb83c250f052793bce93d6ae457d6ce9e5`",*input_lines,"- 결정 수: 116; 후보 수: 32; r 반복: 0, 1","- κ1: `"+str(k["kappa_d1"])+"`; κ2: `"+str(k["kappa_d2"])+"`","- s2 행 수: open `"+str(prep["s2_rows"]["open"])+"`; closed `"+str(prep["s2_rows"]["closed"])+"`; total `48765`","","## 2. D1–D8 수치"]
  for name in ("D1","D2_mean_r0_r1","D2_r1_only_upper_bound","D3","D4","D5","D6","D7","D8"):
   title={"D2_mean_r0_r1":"D2 — y=(r0+r1)/2","D2_r1_only_upper_bound":"D2 — y=r1 only, r0-success-status 상한 행"}.get(name,name); lines += ["","### "+title,"","```json",json.dumps(data[name],indent=2,ensure_ascii=False,allow_nan=False),"```"]
  lines += ["","## 3. 단계별 자원","","| 단계 | MemoryMax bytes | wall time | 최대 PSS bytes | 최대 RSS bytes | 종료 코드 | GPU |","|---|---:|---:|---:|---:|---:|---|"]
@@ -433,7 +439,8 @@ def make_report(data):
    for ln in tv.read_text(errors="ignore").splitlines():
     if "Elapsed (wall clock) time" in ln: wall=ln.split(":",1)[-1].strip()
   lines.append(f"| {stage} | {r.get('memory_cap_bytes','NA')} | {wall} | {r.get('max_process_tree_pss_bytes','NA')} | {r.get('max_process_tree_rss_bytes_record_only','NA')} | {r.get('exit_code','NA')} | {'yes' if stage=='score' else 'no'} |")
- lines += ["","## 4. 산출물·커밋","","- 산출물: `outputs/robomimic/square_mh/v21oc/graph_q/`","- 수정 저장소: 루트","- QC, FQL, DQC: 변경 없음","","## push 명령","","- QC: 변경 없음","- FQL: 변경 없음","- DQC: 변경 없음","- 루트 commit 목록은 최종 커밋 후 기입","- 명령:","```bash","cd /home/yjw/graphcritic && git status -sb && git log --oneline origin/quasi_develop..HEAD && git push -u origin v2.1oc","```"]
+ commits=subprocess.check_output(["git","log","--format=%h %s","origin/quasi_develop..HEAD"],cwd=ROOT,text=True).splitlines()
+ lines += ["","## 4. 산출물·커밋","","- 산출물: `outputs/robomimic/square_mh/v21oc/graph_q/`","- 수정 저장소: 루트","- QC, FQL, DQC: 변경 없음","- 보고서 커밋 제목: `Report v2.1gq graph-Q diagnosis`","","## push 명령","","- QC: 변경 없음","- FQL: 변경 없음","- DQC: 변경 없음","- 루트 push 대상(보고서 커밋 전):",*['  - `'+c+'`' for c in commits],"- 보고서 커밋은 이 목록 뒤에 추가됨(현재 HEAD)","- 명령:","```bash","cd /home/yjw/graphcritic && git status -sb && git log --oneline origin/quasi_develop..HEAD && git push -u origin v2.1oc","```"]
  p=ROOT/"docs/reports/v2.1gq_graph_q_diag.md"; p.parent.mkdir(parents=True,exist_ok=True); p.write_text("\n".join(lines)+"\n")
 def main():
  cmd=sys.argv[1] if len(sys.argv)>1 else ""

@@ -880,7 +880,8 @@ def stage_g0(name: str) -> dict:
                                    and existing_train_flags.get("video_episodes") == 0),
         "training_graph_paths": (existing_train_flags.get("graph_targets") == str(input_paths["graph_targets"])
                                  and existing_train_flags.get("bc_weights") == str(input_paths["gsr_weights"])),
-        "command_top_level_diff": set(command_record["all_changes"]) == set(command_record["allowed_change_keys"]),
+        "command_top_level_diff": (set(command_record["all_changes"]) - {"agent"}
+                                   == set(command_record["allowed_change_keys"])),
         "command_agent_diff": set(command_record["agent_changes"]) == {"critic_lr_schedule", "critic_ema"},
         "command_seed_unchanged": existing_train_flags.get("seed") == 2,
     }

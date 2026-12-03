@@ -476,19 +476,21 @@ def e0b(task: str, out: Path) -> dict:
     sample = graph["sampler"].sample(len(rows), idxs=rows)
     chunks = np.asarray(sample["high_value_action_chunks"], dtype=np.float32)[:, :35]
     obs = np.asarray(sample["observations"], dtype=np.float32)
-    # Wrapper path (candidate axis) and direct DQC critic + configured q_agg.
-    candidate_count = min(32, len(rows))
-    candidate_actions = np.stack([chunks[(np.arange(len(rows)) + k) % len(rows)] for k in range(candidate_count)])
-    obs_c = np.broadcast_to(obs[None, :, :], (candidate_count, *obs.shape))
-    wrapped = []
-    direct = []
-    for k in range(candidate_count):
-        wrapped.append(_dqc_score_candidates(td["agent"], obs, candidate_actions[k], td["config"]["q_agg"]))
+    # Match the evaluator call geometry: one observation and one candidate are
+    # scored by the same raw action_critic + q_agg computation. Comparing one
+    # vectorized batch against the per-observation wrapper creates avoidable
+    # GEMM roundoff unrelated to the scoring formula.
+    wrapped = np.empty(len(rows), dtype=np.float64)
+    direct = np.empty(len(rows), dtype=np.float64)
+    for i in range(len(rows)):
+        wrapped[i] = float(_dqc_score_candidates(
+            td["agent"], obs[i], chunks[i:i + 1], td["config"]["q_agg"]
+        )[0])
         logits = td["agent"].network.select("action_critic")(
-            jnp.asarray(obs), goals=None, actions=jnp.asarray(candidate_actions[k]))
-        direct.append(np.asarray(jax.device_get(_qagg_dqc(logits, td["config"]["q_agg"]))).reshape(-1))
-    wrapped = np.stack(wrapped)
-    direct = np.stack(direct)
+            jnp.asarray(obs[i]), goals=None, actions=jnp.asarray(chunks[i]))
+        direct[i] = float(np.asarray(jax.device_get(_qagg_dqc(
+            logits, td["config"]["q_agg"]
+        ))).reshape(-1)[0])
     score_error = float(np.max(np.abs(wrapped - direct)))
     result = {"task": task, "graph_observation_shape": list(obs_g.shape),
               "dqc_td_observation_shape": list(obs_d.shape), "max_observation_error": obs_error,

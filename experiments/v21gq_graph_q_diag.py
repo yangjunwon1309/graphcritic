@@ -260,7 +260,7 @@ def d4a_s1_validation(x,acts,meta,offsets,demo,ends):
 
 def _env_worker_init(): _init_env()
 def stage_s0():
- target=readjl(OUT/"target_decisions.json"); s0_run(target)
+ target=json.loads((OUT/"target_decisions.json").read_text()); s0_run(target)
 def stage_score(): score_all()
 
 def _rank_rows(values,low=False):

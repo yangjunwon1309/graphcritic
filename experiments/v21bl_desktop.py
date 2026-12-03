@@ -245,6 +245,13 @@ def stage_b0(task: str, method: str) -> dict:
         sampler = CSingleDataset(dataset, cfg, robomimic_absorbing_goals=True)
         row = int(dataset.valid_idxs[0])
         batch = sampler.sample(20, idxs=np.asarray([row] * 20, dtype=np.int64))
+        actor_action_dim = int(cfg.get("actor_action_dim", cfg["ac_action_dim"]))
+        actor_horizon = actor_action_dim // int(data.actions.shape[-1])
+        target_prefix = np.asarray(batch["high_value_action_chunks"])[0, :actor_action_dim].reshape(
+            actor_horizon, int(data.actions.shape[-1]))
+        expected_prefix = np.asarray(data.actions)[row:row + actor_horizon]
+        mask_horizon = int(np.asarray(batch["actor_action_valids"]).shape[-1])
+        target_prefix_error = float(np.max(np.abs(target_prefix - expected_prefix)))
         agent = DQCAgent.create(0, batch, cfg)
         obs = np.asarray(batch["observations"], dtype=np.float32)
         key = jax.random.PRNGKey(0)
@@ -263,12 +270,16 @@ def stage_b0(task: str, method: str) -> dict:
                        "critic_mode": "td", "graph_targets_read": False,
                        "actor_prediction_shape": list(np.asarray(full).shape),
                        "executed_prefix_shape": list(np.asarray(out).shape),
+                       "actor_target_horizon": actor_horizon,
+                       "actor_valid_mask_horizon": mask_horizon,
+                       "actor_target_prefix_max_error": target_prefix_error,
                        "first_five_max_error": action_error,
                        "first_five_decisions_checked": 20,
                        "passed": bool(offsets_equal and row_equal and obs_error == 0.0
                                       and action_error_rows == 0.0 and action_error == 0.0
                                       and np.asarray(full).shape == (20, 16 * int(data.actions.shape[-1]))
                                       and np.asarray(out).shape == (20, 5 * int(data.actions.shape[-1]))
+                                      and mask_horizon >= actor_horizon and target_prefix_error == 0.0
                                       and not (task_out(task) / "graph" / "graph_targets.npz").exists())})
     else:
         from experiments.v21bl_eval_adapter import _prefer_repo
@@ -290,6 +301,154 @@ def stage_b0(task: str, method: str) -> dict:
     _write(path, result, replace=True)
     if not result["passed"]:
         raise RuntimeError(f"B0 failed for {task}/{method}")
+    return result
+
+
+def _smoke_training_command(task: str, method: str, save_dir: Path) -> list[str]:
+    py = str(ROOT / ".pixi/envs/bench/bin/python")
+    dqc = ROOT / "third_party/dqc"
+    dataset = (Path.home() / ".robomimic/transport/mh/low_dim_v15.hdf5"
+               if task == "transport" else
+               ROOT / f"outputs/robomimic/{task}_mh/v21/data/gsr_subset.hdf5")
+    if method == "dqc_td":
+        return [
+            py, str(dqc / "main.py"), f"--run_group=v21bl-smoke-{task}-dqc-td-s0", "--seed=0",
+            f"--env_name={task}-mh-low_dim", "--task_mode=robomimic", "--robomimic_task=" + task,
+            "--robomimic_dataset_type=mh", f"--robomimic_dataset_path={dataset}",
+            f"--robomimic_cache_dir={save_dir.parent.parent / 'data/cache'}",
+            "--robomimic_protocol=absorbing_goal", "--offline_steps=20", "--log_interval=20",
+            "--eval_interval=0", "--save_interval=20", "--eval_episodes=0", "--video_episodes=0",
+            "--report_success_episode_length_p50=False", "--critic_mode=td", "--best_of_n_eval_values=1",
+            f"--agent={dqc / 'agents/dqc.py'}", "--agent.actor_type=adaln_zero",
+            "--agent.actor_pred_horizon=16", "--agent.policy_chunk_size=5", "--agent.backup_horizon=25",
+            "--agent.use_chunk_critic=True", "--agent.graph_target_level=chunk",
+            "--agent.actor_hidden_dims=512,512,512,512", "--agent.actor_layer_norm=True",
+            "--agent.value_hidden_dims=512,512,512,512", "--agent.layer_norm=True",
+            "--agent.batch_size=256", "--agent.lr=0.0003",
+            "--agent.actor_lr_schedule=warmup_cosine_500_300000", "--agent.discount=0.995",
+            "--agent.flow_steps=10", "--agent.best_of_n=32", "--agent.bc_weight_mode=none",
+            "--agent.distill_method=expectile", "--agent.kappa_d=0.5",
+            "--agent.implicit_backup_type=quantile", "--agent.kappa_b=0.9",
+            f"--save_dir={save_dir / 'run'}",
+        ]
+    if method not in ("qc", "fql"):
+        raise ValueError(method)
+    h, actor, chunk, alpha = (5, "best-of-n", "True", 100) if method == "qc" else (
+        1, "distill-ddpg", "False", 10000)
+    qc_train = ROOT / "experiments/v21bl_qc_train.py"
+    return [
+        py, str(qc_train), task, method, str(dataset), str(save_dir / "run"),
+        f"--run_group=v21bl-smoke-{task}-{method}-s0", "--seed=0",
+        f"--env_name={task}-mh-low_dim", "--offline_steps=20", "--online_steps=0",
+        "--log_interval=20", "--eval_interval=0", "--save_interval=20", "--eval_episodes=0",
+        "--video_episodes=0", "--discount=0.99", f"--horizon_length={h}",
+        f"--agent={ROOT / 'third_party/qc/agents/acfql.py'}", "--agent.agent_name=acfql",
+        "--agent.lr=0.0003", "--agent.batch_size=256", "--agent.actor_hidden_dims=512,512,512,512",
+        "--agent.value_hidden_dims=512,512,512,512", "--agent.layer_norm=True",
+        "--agent.actor_layer_norm=False", "--agent.discount=0.99", "--agent.tau=0.005",
+        "--agent.q_agg=mean", f"--agent.alpha={alpha}", "--agent.num_qs=2", "--agent.flow_steps=10",
+        "--agent.normalize_q_loss=False", f"--agent.horizon_length={h}",
+        f"--agent.action_chunking={chunk}", f"--agent.actor_type={actor}",
+        "--agent.actor_num_samples=32", "--agent.critic_mode=td", "--agent.bc_weight_mode=none",
+        "--agent.bc_only=False", "--agent.graph_target_unit=steps", "--agent.graph_target_kind=regret",
+        "--agent.graph_target_gamma=0.99", "--agent.use_fourier_features=False",
+        "--agent.fourier_feature_dim=64", "--agent.weight_decay=0.0",
+    ]
+
+
+def _smoke_loss_values(run_dir: Path) -> dict:
+    import csv
+    values = {}
+    for path in sorted(run_dir.glob("*.csv")):
+        if path.name.startswith("eval"):
+            continue
+        with path.open(newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        for row in reversed(rows):
+            row_values = {}
+            for key, raw in row.items():
+                if "loss" not in key.lower() or raw in (None, ""):
+                    continue
+                try:
+                    row_values[f"{path.name}:{key}"] = float(raw)
+                except ValueError:
+                    continue
+            if row_values:
+                values.update(row_values)
+                break
+    return values
+
+
+def stage_smoke(task: str, method: str) -> dict:
+    import jax
+    from experiments.v21bl_eval_adapter import restore_agent, make_env
+
+    if task not in TASKS or method not in METHODS:
+        raise ValueError((task, method))
+    smoke_root = OUT / "smoke" / task / method
+    if (smoke_root / "smoke.json").exists() or (smoke_root / "runs").exists():
+        raise FileExistsError(f"refusing to overwrite smoke artifacts: {smoke_root}")
+    run_base = smoke_root / "runs" / "seed0"
+    run_base.parent.mkdir(parents=True, exist_ok=True)
+    command = _smoke_training_command(task, method, run_base)
+    subprocess.run(command, cwd=ROOT, check=True)
+
+    flag_paths = sorted(run_base.rglob("flags.json"))
+    if len(flag_paths) != 1:
+        raise RuntimeError(f"expected one smoke flags file, found {flag_paths}")
+    run_dir = flag_paths[0].parent
+    flags = json.loads(flag_paths[0].read_text())
+    checkpoint = run_dir / "params_20.pkl"
+    if not checkpoint.is_file():
+        raise FileNotFoundError(checkpoint)
+
+    loss_values = _smoke_loss_values(run_dir)
+    finite_losses = bool(loss_values) and all(np.isfinite(value) for value in loss_values.values())
+    has_actor_loss = any("actor" in name.lower() for name in loss_values)
+    has_critic_loss = any("critic" in name.lower() for name in loss_values)
+
+    restored = restore_agent(task, method, 20, run_dir_override=run_dir,
+                             cache_dir_override=smoke_root / "data/cache")
+    env, horizon = make_env(task)
+    try:
+        observation, _ = env.reset(options={"seed": 0})
+        np.random.seed(0)
+        rng, key = jax.random.split(jax.random.PRNGKey(np.random.randint(0, 2**32)))
+        action = np.asarray(restored["adapter"].sample_actions(
+            observations=np.asarray(observation), goals=None, seed=key))
+    finally:
+        env.close()
+    action_shape = list(action.shape)
+    action_dim = 14 if task == "transport" else 7
+    expected_chunk = 1 if method == "fql" else 5
+    evaluation_path = run_dir / "eval.csv"
+    evaluation_rows = (max(0, len(evaluation_path.read_text().splitlines()) - 1)
+                       if evaluation_path.is_file() and evaluation_path.read_text().strip() else 0)
+    effective_flags_path = run_dir / "v21bl_effective_flags.json"
+    effective_flags = json.loads(effective_flags_path.read_text()) if effective_flags_path.is_file() else {}
+    data_path = (Path(flags.get("robomimic_dataset_path", effective_flags.get("dataset_path", "")))
+                 if method == "dqc_td" else Path(effective_flags.get("dataset_path", "")))
+    result = {
+        "task": task, "method": method, "flags_path": str(flag_paths[0]), "flags": flags,
+        "run_dir": str(run_dir), "checkpoint": str(checkpoint), "checkpoint_sha256": _sha(checkpoint),
+        "offline_steps": int(flags.get("offline_steps", -1)),
+        "save_interval": int(flags.get("save_interval", -1)),
+        "evaluation_rows": evaluation_rows, "loss_values": loss_values,
+        "finite_losses": finite_losses, "has_actor_loss": has_actor_loss,
+        "has_critic_loss": has_critic_loss, "restored_checkpoint_step": 20,
+        "adapter_calls": restored["adapter"].decision_count, "action_shape": action_shape,
+        "action_size": int(action.size), "expected_action_size": expected_chunk * action_dim,
+        "horizon": horizon, "dataset_path": str(data_path),
+        "passed": bool(flags.get("offline_steps") == 20 and flags.get("save_interval") == 20
+                       and flags.get("eval_interval") == 0 and flags.get("eval_episodes") == 0
+                       and evaluation_rows == 0 and finite_losses and has_actor_loss and has_critic_loss
+                       and restored["adapter"].decision_count == 1
+                       and action.size == expected_chunk * action_dim and horizon == (800 if task == "transport" else 400)
+                       and data_path == restored["data_path"]),
+    }
+    _write(smoke_root / "smoke.json", result)
+    if not result["passed"]:
+        raise RuntimeError(f"S0 smoke failed for {task}/{method}")
     return result
 
 
@@ -430,7 +589,7 @@ def stage_summary_all() -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("g0", "a-eval", "a-summary", "b0", "train-record",
+    parser.add_argument("stage", choices=("g0", "a-eval", "a-summary", "b0", "smoke", "train-record",
                                            "eval", "select", "e0", "summary-task", "summary"))
     parser.add_argument("--task", choices=TASKS)
     parser.add_argument("--method", choices=METHODS)
@@ -442,6 +601,7 @@ def main() -> int:
     elif args.stage == "a-eval": result = stage_a_eval(args.task, args.step)
     elif args.stage == "a-summary": result = stage_a_summary()
     elif args.stage == "b0": result = stage_b0(args.task, args.method)
+    elif args.stage == "smoke": result = stage_smoke(args.task, args.method)
     elif args.stage == "train-record": result = stage_train_record(args.task, args.method)
     elif args.stage == "eval": result = stage_evaluate(args.task, args.method, args.split, args.step, episodes=args.episodes)
     elif args.stage == "select": result = stage_select(args.task, args.method)

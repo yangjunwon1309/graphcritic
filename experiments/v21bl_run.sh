@@ -10,7 +10,7 @@ QC_TRAIN=$ROOT/experiments/v21bl_qc_train.py
 DQC=$ROOT/third_party/dqc
 
 usage() {
-  echo "usage: $0 g0 | a-eval TASK STEP | a-summary | b0 TASK METHOD | train TASK METHOD | train-record TASK METHOD | e0 can METHOD | eval TASK METHOD SPLIT STEP [EPISODES] | select TASK METHOD | summary-task TASK | summary" >&2
+  echo "usage: $0 g0 | a-eval TASK STEP | a-summary | b0 TASK METHOD | smoke TASK METHOD | train TASK METHOD | train-record TASK METHOD | e0 can METHOD | eval TASK METHOD SPLIT STEP [EPISODES] | select TASK METHOD | summary-task TASK | summary" >&2
 }
 
 if [[ $# -lt 1 ]]; then usage; exit 2; fi
@@ -61,6 +61,13 @@ case "$STAGE" in
     else
       usage; exit 2
     fi
+    ;;
+  smoke)
+    [[ $# == 2 ]] || { usage; exit 2; }
+    task=$1 method=$2 OUT=$ROOT/outputs/robomimic/v21bl/smoke/$1/$2
+    [[ $task == can || $task == square || $task == transport ]] || { usage; exit 2; }
+    [[ $method == dqc_td || $method == qc || $method == fql ]] || { usage; exit 2; }
+    run_gpu "smoke-${task}-${method}" "$OUT" "$PY" "$PROTO" smoke --task "$task" --method "$method"
     ;;
   train)
     [[ $# == 2 ]] || { usage; exit 2; }

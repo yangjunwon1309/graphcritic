@@ -130,14 +130,15 @@ class RolloutAdapter:
         raise ValueError(self.method)
 
 
-def restore_agent(task: str, method: str, step: int):
+def restore_agent(task: str, method: str, step: int, *, run_dir_override: Path | None = None,
+                  cache_dir_override: Path | None = None):
     """Restore one specified checkpoint, using its training run's config."""
     import flax
     from ml_collections import ConfigDict
 
     if method not in {"dqc_td", "qc", "fql"}:
         raise ValueError(method)
-    run_dir = run_directory(task, method)
+    run_dir = Path(run_dir_override) if run_dir_override is not None else run_directory(task, method)
     flags = json.loads((run_dir / "flags.json").read_text())
     data_path = hdf5_path(task)
 
@@ -150,7 +151,8 @@ def restore_agent(task: str, method: str, step: int):
 
         task_name, dataset_type, _ = TASK_ENV[task]
         fields, data = load_robomimic_fields(
-            task_name, str(data_path), protocol="absorbing_goal", dataset_type=dataset_type)
+            task_name, str(data_path), protocol="absorbing_goal", dataset_type=dataset_type,
+            cache_dir=str(cache_dir_override or (ROOT / f"outputs/robomimic/{task}_mh/v21bl/data/cache")))
         config = ConfigDict(flags["agent"])
         config.critic_mode = flags["critic_mode"]
         config["bc_weight_mode"] = config.get("bc_weight_mode", "none")

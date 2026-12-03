@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 
 import numpy as np
+from graphcritic.envs.robomimic import load_robomimic_task
 
 ROOT = Path(__file__).resolve().parents[1]
 GRAPH_DIR = ROOT / "outputs/robomimic/square_mh/v21b/graph"
@@ -25,14 +26,16 @@ def _summary(values):
 
 
 def prepare() -> dict:
-    from experiments.v21_gsr_composition import _load_data
     from experiments.v21b_local_rate_graph import _component_distances
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     edge_path = GRAPH_DIR / "component_edges_upper.npy"
     if not edge_path.is_file():
         raise FileNotFoundError(f"saved component edge list missing: {edge_path}")
-    data, _ = _load_data("square")
+    data = load_robomimic_task(
+        "square", "mh", ROOT / "outputs/robomimic/square_mh/v21/data/gsr_subset.hdf5",
+        cache_dir=ROOT / "outputs/robomimic/square_mh/v21er/cache/subset",
+    )
     rows = np.load(GRAPH_DIR / "node_rows.npy", mmap_mode="r", allow_pickle=False)
     node_demos = np.load(GRAPH_DIR / "node_demos.npy", mmap_mode="r", allow_pickle=False)
     components = np.load(GRAPH_DIR / "components.npy", mmap_mode="r", allow_pickle=False)
@@ -153,8 +156,8 @@ def prepare() -> dict:
 
 def check_e0() -> dict:
     from graphcritic.envs.robomimic import make_dqc_absorbing_goal_arrays
-    from experiments.v21_gsr_composition import _load_data
     from experiments.v21b_local_rate_graph import _graph_costs, _row_costs
+    from graphcritic.envs.robomimic import load_robomimic_task
 
     if not (GATE_DIR / "g0.json").is_file() or not json.loads((GATE_DIR / "g0.json").read_text()).get("passed"):
         raise RuntimeError("G0 must pass before E0")
@@ -169,7 +172,10 @@ def check_e0() -> dict:
         heldout_own = np.asarray(pairs["heldout_own_labels"], dtype=np.float32)
         all_labels = np.concatenate((train_labels, heldout_labels))
         all_own = np.concatenate((train_own, heldout_own))
-    data, _ = _load_data("square")
+    data = load_robomimic_task(
+        "square", "mh", ROOT / "outputs/robomimic/square_mh/v21/data/gsr_subset.hdf5",
+        cache_dir=ROOT / "outputs/robomimic/square_mh/v21er/cache/subset",
+    )
     node_rows = np.load(GRAPH_DIR / "node_rows.npy", mmap_mode="r", allow_pickle=False)
     node_demos = np.load(GRAPH_DIR / "node_demos.npy", mmap_mode="r", allow_pickle=False)
     node_frames = np.asarray(node_rows, dtype=np.int64) - np.asarray(data.demo_offsets, dtype=np.int64)[node_demos]

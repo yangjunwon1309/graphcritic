@@ -184,10 +184,10 @@ def _score_gpu(points,metric,costs,x_gpu,inv_gpu,kappa,agg,device):
 def _make_q_kernels():
     import jax
     import jax.numpy as jnp
-    def d1hard(q,x,c,k):
+    def d1hard(q,x,inv,c,k):
         d2=jnp.sum(q*q,axis=1)[:,None]+jnp.sum(x*x,axis=1)[None,:]-2.0*(q@x.T)
         return jnp.min(jnp.sqrt(jnp.maximum(d2,0.0))*k+c[None,:],axis=1)
-    def d1soft(q,x,c,k):
+    def d1soft(q,x,inv,c,k):
         d2=jnp.sum(q*q,axis=1)[:,None]+jnp.sum(x*x,axis=1)[None,:]-2.0*(q@x.T)
         v=jnp.sqrt(jnp.maximum(d2,0.0))*k+c[None,:]
         return -jax.scipy.special.logsumexp(-BETA*v,axis=1)/BETA

@@ -407,7 +407,7 @@ def d8_table(labels,details):
  return out
 
 def tables():
- labels=np.load(OUT/"labels_mean.npy",mmap_mode="r",allow_pickle=False); r0=np.load(OUT/"labels_r0.npy",mmap_mode="r",allow_pickle=False); r1=np.load(OUT/"labels_r1.npy",mmap_mode="r",allow_pickle=False); details=readjl(OUT/"target_decisions.json")
+ labels=np.load(OUT/"labels_mean.npy",mmap_mode="r",allow_pickle=False); r0=np.load(OUT/"labels_r0.npy",mmap_mode="r",allow_pickle=False); r1=np.load(OUT/"labels_r1.npy",mmap_mode="r",allow_pickle=False); details=json.loads((OUT/"target_decisions.json").read_text())
  data={"D1":d1_table(r0,r1,details),"D2_mean_r0_r1":d2_table(labels,details),"D2_r1_only_upper_bound":d2_table(labels,details,True),"D3":d3_table(labels),"D4":d4_table(),"D5":d5_table(),"D6":d6_table(),"D7":d7_table(),"D8":d8_table(labels,details)}
  jw(OUT/"tables.json",data); make_report(data)
 def make_report(data):

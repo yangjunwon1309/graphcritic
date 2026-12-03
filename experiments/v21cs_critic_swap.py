@@ -279,7 +279,6 @@ def revision1_gate(out: Path) -> dict:
         return result
 
     task = _task_inputs("square")
-    graph_dir = Path(task["graph_run_dir"])
     dqc_dir = Path(task["dqc_td_run_dir"])
     qc_dir = Path(task["qc_run_dir"])
     expected_actor_steps = [50_000, 100_000, 200_000]
@@ -287,9 +286,14 @@ def revision1_gate(out: Path) -> dict:
                            if task["graph_actor_checkpoints"][str(step)]["exists"]]
     expected_top3 = [int(row["step"]) for row in task["top3"]]
     critic_hashes = {
-        "graph": _sha(graph_dir / "params_300000.pkl"),
-        "dqc_td": _sha(dqc_dir / "params_300000.pkl"),
-        "qc": _sha(qc_dir / "params_300000.pkl"),
+        "graph_parameter_tree": task["graph_critic_300k"]["v21e_recorded_parameter_tree_sha256"][0],
+        "dqc_td_checkpoint_file": _sha(dqc_dir / "params_300000.pkl"),
+        "qc_checkpoint_file": _sha(qc_dir / "params_300000.pkl"),
+    }
+    expected_critic_hashes = {
+        "graph_parameter_tree": REV1_CRITIC_FILE_SHA["graph"],
+        "dqc_td_checkpoint_file": REV1_CRITIC_FILE_SHA["dqc_td"],
+        "qc_checkpoint_file": REV1_CRITIC_FILE_SHA["qc"],
     }
     first_g = TASK_OUT["square"] / "evaluations/G/actor_050000_n32.json"
     first_g_npz = first_g.with_name(first_g.stem + "_decisions.npz")
@@ -307,7 +311,8 @@ def revision1_gate(out: Path) -> dict:
         task["subset"]["actual_sha256"] == EXPECTED_SUBSET_SHA["square"]
         and actor_steps_present == expected_actor_steps
         and expected_top3 == expected_actor_steps
-        and all(critic_hashes[key] == REV1_CRITIC_FILE_SHA[key] for key in critic_hashes)
+        and task["graph_critic_300k"]["recorded_tree_hash_matches"]
+        and critic_hashes == expected_critic_hashes
         and first_g_record.get("task") == "square" and first_g_record.get("critic") == "G"
         and first_g_record.get("checkpoint_step") == 50_000 and first_g_record.get("n") == 32
         and first_g_record.get("episodes") == 50 and first_g_record.get("reset_seed_start") == 1000
@@ -315,8 +320,8 @@ def revision1_gate(out: Path) -> dict:
     )
     square = {**task, "actor_steps_required": expected_actor_steps,
               "actor_steps_present": actor_steps_present, "actor_top3_steps": expected_top3,
-              "critic_checkpoint_file_sha256": critic_hashes,
-              "critic_checkpoint_file_sha256_expected": REV1_CRITIC_FILE_SHA,
+              "critic_hashes_observed": critic_hashes,
+              "critic_hashes_expected": expected_critic_hashes,
               "first_run_G_50k_result": str(first_g), "first_run_G_50k_decisions": str(first_g_npz),
               "first_run_G_50k_record_valid": bool(first_g_record.get("episodes") == 50
                   and first_g_record.get("reset_seed_start") == 1000 and first_g_record.get("n") == 32),

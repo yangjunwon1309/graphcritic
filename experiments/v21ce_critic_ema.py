@@ -246,7 +246,7 @@ def _training_command(name: str, condition: str) -> tuple[list[str], dict]:
         if baseline.get(key) != expected.get(key):
             changed[key] = {"seed1": baseline.get(key), "seed2": expected.get(key)}
     allowed = {"run_group", "robomimic_cache_dir", "save_dir"}
-    unexpected = sorted(set(changed) - allowed)
+    unexpected = sorted(set(changed) - allowed - {"agent"})
     expected_agent_changes = {"critic_lr_schedule", "critic_ema"} if condition == "GRAPH" else set()
     agent_changed = {key for key in set(baseline["agent"]) | set(agent)
                      if baseline["agent"].get(key) != agent.get(key)}

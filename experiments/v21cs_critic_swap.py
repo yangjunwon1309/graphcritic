@@ -314,7 +314,8 @@ def revision1_gate(out: Path) -> dict:
         and task["graph_critic_300k"]["recorded_tree_hash_matches"]
         and critic_hashes == expected_critic_hashes
         and first_g_record.get("task") == "square" and first_g_record.get("critic") == "G"
-        and first_g_record.get("checkpoint_step") == 50_000 and first_g_record.get("n") == 32
+        and first_g_record.get("actor_checkpoint_step", first_g_record.get("checkpoint_step")) == 50_000
+        and first_g_record.get("n") == 32
         and first_g_record.get("episodes") == 50 and first_g_record.get("reset_seed_start") == 1000
         and first_g_npz.is_file()
     )
@@ -323,7 +324,8 @@ def revision1_gate(out: Path) -> dict:
               "critic_hashes_observed": critic_hashes,
               "critic_hashes_expected": expected_critic_hashes,
               "first_run_G_50k_result": str(first_g), "first_run_G_50k_decisions": str(first_g_npz),
-              "first_run_G_50k_record_valid": bool(first_g_record.get("episodes") == 50
+              "first_run_G_50k_record_valid": bool(first_g_record.get("actor_checkpoint_step", first_g_record.get("checkpoint_step")) == 50_000
+                  and first_g_record.get("episodes") == 50
                   and first_g_record.get("reset_seed_start") == 1000 and first_g_record.get("n") == 32),
               "E0a_prime": e0aprime, "passed": task_passed}
     old_gates_path = OUT / "gates.json"
@@ -974,7 +976,8 @@ def revision1_summary(out: Path) -> dict:
                 path = out / "evaluations/square" / critic / f"actor_{step:06d}_n32.json"
             record = json.loads(path.read_text()) if path.is_file() else None
             valid = bool(record and record.get("task") == "square" and record.get("critic") == critic
-                         and record.get("checkpoint_step") == step and record.get("episodes") == 50
+                         and record.get("actor_checkpoint_step", record.get("checkpoint_step")) == step
+                         and record.get("episodes") == 50
                          and record.get("reset_seed_start") == 1000 and record.get("n") == 32
                          and record.get("critic_checkpoint_step") == 300_000)
             rows[critic].append({"checkpoint_step": step, "path": str(path),

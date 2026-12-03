@@ -754,7 +754,7 @@ def _stage_metrics(stage: str, started: float, expected: int, results: list[dict
             "wall_seconds": wall, "episodes_per_second": completed / wall if wall else None,
             "inference_seconds": inference, "inference_occupancy": inference / wall if wall else None,
             "worker_max_pss_bytes": max(pss, default=0), "worker_max_rss_bytes": max(rss, default=0),
-            "worker_memory": worker_memory, "memory_cap_bytes": int(os.environ.get("V21CE_MEMORY_CAP_BYTES", "0")),
+            "worker_memory": worker_memory, "memory_cap_bytes": int(os.environ.get("V21ER_MEMORY_CAP_BYTES", "0")),
             "exit_code": 0}
 
 
@@ -1606,7 +1606,7 @@ def stage_p0(name: str) -> dict:
     s = SETTINGS[name]
     source = ROOT / "outputs/robomimic/square_mh/v21s2/wo50/gates/p0.json"
     prior = json.loads(source.read_text())
-    cap = int(os.environ["V21CE_MEMORY_CAP_BYTES"])
+    cap = int(os.environ["V21ER_MEMORY_CAP_BYTES"])
     p_main = int(prior["P_main_bytes"])
     p_worker = int(prior["P_w_bytes"])
     physical = psutil.cpu_count(logical=False)

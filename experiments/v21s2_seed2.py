@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Graph Critic v2.1s1 seed-1 training and parallel evaluation stages."""
+"""Graph Critic v2.1s2 seed-2 training and parallel evaluation stages."""
 from __future__ import annotations
 
 import argparse
@@ -24,35 +24,14 @@ sys.path[:0] = [str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"),
 STEPS = (50_000, 100_000, 150_000, 200_000, 250_000, 300_000)
 SCREEN_SEEDS = tuple(range(50))
 FINAL_SEEDS = tuple(range(1000, 1050))
+RUN_SEED = 2
+OUTPUT_VERSION = "v21s2"
+OUTPUT_ROOT = ROOT / "outputs/robomimic"
 EXPECTED_DATA = {
-    "can_wo20": "8881aa3eb474f2ad9cf7976182eb5d9c8573a3ac23c10910c5874ba65a3f42b8",
-    "can_wb20": "a0ec63d1340d1f3ce26d93c64e290b1b04e30058ec7569c94fa74e6085e9d6cd",
     "square_wo50": "52be627d2294b28e8137a4d2996db83b0b51164a690b0971bc4647b26bffd515",
-    "square_wb50": "0698b340e057f8df6f1fbd5fc87486f9da44bc9ba86bfa0347055a9806f5065b",
     "transport_mh300": "b54d650e1048b132f160b349b3b36bb9e008ddb4093913700bbee422c6ae4347",
 }
 SETTINGS = {
-    "can_wo20": {
-        "label": "Can WO20", "task": "can", "variant": "wo20", "env": "can-mh-low_dim",
-        "dataset": ROOT / "outputs/robomimic/can_mh/v21/data/gsr_subset.hdf5", "horizon": 400,
-        "graph": ROOT / "outputs/robomimic/can_mh/v21b/graph",
-        "search_meta": ROOT / "outputs/robomimic/v21e/selection_ood_diag/subset_memmap/can/metadata.json",
-        "tau": 6.2821239471,
-        "flags_bc": ROOT / "outputs/robomimic/can_mh/v21e/runs/BC/seed0/dqc/v21e-can-bc-s0/sd00020261201_003608/flags.json",
-        "flags_graph": ROOT / "outputs/robomimic/can_mh/v21e/runs/GRAPH/seed0/dqc/v21e-can-graph-s0/sd00020261201_011211/flags.json",
-        "flags_gsr": ROOT / "outputs/robomimic/can_mh/v21b/runs/GSR/seed0/dqc/v21b-can-gsr-s0/sd00020261130_005355/flags.json",
-        "seed0_graph_dir": ROOT / "outputs/robomimic/can_mh/v21e/runs/GRAPH/seed0/dqc/v21e-can-graph-s0/sd00020261201_011211",
-    },
-    "can_wb20": {
-        "label": "Can WB20", "task": "can", "variant": "wb20", "env": "can-mh-low_dim",
-        "dataset": ROOT / "outputs/robomimic/can_mh/v21wb/data/wb_subset.hdf5", "horizon": 400,
-        "graph": ROOT / "outputs/robomimic/can_mh/v21wb/graph",
-        "search_meta": ROOT / "outputs/robomimic/v21wb/subset_memmap/can/metadata.json",
-        "tau_file": ROOT / "outputs/robomimic/v21wb/calib_can.json",
-        "flags_bc": ROOT / "outputs/robomimic/can_mh/v21wb/runs/BC/seed0/dqc/v21wb-can-bc-s0/sd00020261202_163646/flags.json",
-        "flags_graph": ROOT / "outputs/robomimic/can_mh/v21wb/runs/GRAPH/seed0/dqc/v21wb-can-graph-s0/sd00020261202_171639/flags.json",
-        "seed0_graph_dir": ROOT / "outputs/robomimic/can_mh/v21wb/runs/GRAPH/seed0/dqc/v21wb-can-graph-s0/sd00020261202_171639",
-    },
     "square_wo50": {
         "label": "Square WO50", "task": "square", "variant": "wo50", "env": "square-mh-low_dim",
         "dataset": ROOT / "outputs/robomimic/square_mh/v21/data/gsr_subset.hdf5", "horizon": 400,
@@ -63,16 +42,6 @@ SETTINGS = {
         "flags_graph": ROOT / "outputs/robomimic/square_mh/v21e/runs/GRAPH/seed0/dqc/v21e-square-graph-s0/sd00020261201_024542/flags.json",
         "flags_gsr": ROOT / "outputs/robomimic/square_mh/v21b/runs/GSR/seed0/dqc/v21b-square-gsr-s0/sd00020261130_023645/flags.json",
         "seed0_graph_dir": ROOT / "outputs/robomimic/square_mh/v21e/runs/GRAPH/seed0/dqc/v21e-square-graph-s0/sd00020261201_024542",
-    },
-    "square_wb50": {
-        "label": "Square WB50", "task": "square", "variant": "wb50", "env": "square-mh-low_dim",
-        "dataset": ROOT / "outputs/robomimic/square_mh/v21wb/data/wb_subset.hdf5", "horizon": 400,
-        "graph": ROOT / "outputs/robomimic/square_mh/v21wb/graph",
-        "search_meta": ROOT / "outputs/robomimic/v21wb/subset_memmap/square/metadata.json",
-        "tau_file": ROOT / "outputs/robomimic/v21wb/calib_square.json",
-        "flags_bc": ROOT / "outputs/robomimic/square_mh/v21wb/runs/BC/seed0/dqc/v21wb-square-bc-s0/sd00020261202_192835/flags.json",
-        "flags_graph": ROOT / "outputs/robomimic/square_mh/v21wb/runs/GRAPH/seed0/dqc/v21wb-square-graph-s0/sd00020261202_194604/flags.json",
-        "seed0_graph_dir": ROOT / "outputs/robomimic/square_mh/v21wb/runs/GRAPH/seed0/dqc/v21wb-square-graph-s0/sd00020261202_194604",
     },
     "transport_mh300": {
         "label": "Transport MH 300", "task": "transport", "variant": "mh300", "env": "transport-mh-low_dim",
@@ -90,7 +59,7 @@ SETTINGS = {
 def setting_out(name: str) -> Path:
     s = SETTINGS[name]
     parent = "transport_mh" if s["task"] == "transport" else f"{s['task']}_mh"
-    return ROOT / f"outputs/robomimic/{parent}/v21s1/{s['variant']}"
+    return OUTPUT_ROOT / f"{parent}/{OUTPUT_VERSION}/{s['variant']}"
 
 
 def _write(path: Path, value, *, replace: bool = True) -> None:
@@ -146,17 +115,31 @@ def _seed0_flags_path(name: str, condition: str) -> Path:
     return SETTINGS[name]["flags_bc" if condition == "BC" else "flags_graph"]
 
 
-def _seed1_run_root(name: str, condition: str) -> Path:
-    return setting_out(name) / "runs" / condition / "seed1"
+def _seed_run_root(name: str, condition: str, seed: int = RUN_SEED) -> Path:
+    if int(seed) == 1:
+        s = SETTINGS[name]
+        parent = "transport_mh" if s["task"] == "transport" else f"{s['task']}_mh"
+        return ROOT / f"outputs/robomimic/{parent}/v21s1/{s['variant']}/runs/{condition}/seed1"
+    return setting_out(name) / "runs" / condition / f"seed{int(seed)}"
 
 
-def _run_dir(name: str, condition: str, seed: int = 1) -> Path:
-    if seed == 0:
-        return SETTINGS[name]["seed0_graph_dir"] if condition == "GRAPH" else _seed0_flags_path(name, "BC").parent
-    root = _seed1_run_root(name, condition)
+def _seed_flags_path(name: str, condition: str, seed: int) -> Path:
+    if int(seed) == 0:
+        return _seed0_flags_path(name, condition)
+    root = _seed_run_root(name, condition, seed)
     matches = sorted(root.rglob("flags.json")) if root.exists() else []
     if len(matches) != 1:
-        raise FileNotFoundError(f"expected one {condition} seed1 flags.json under {root}, found {len(matches)}")
+        raise FileNotFoundError(f"expected one {condition} seed{seed} flags.json under {root}, found {len(matches)}")
+    return matches[0]
+
+
+def _run_dir(name: str, condition: str, seed: int = RUN_SEED) -> Path:
+    if seed == 0:
+        return SETTINGS[name]["seed0_graph_dir"] if condition == "GRAPH" else _seed0_flags_path(name, "BC").parent
+    root = _seed_run_root(name, condition, seed)
+    matches = sorted(root.rglob("flags.json")) if root.exists() else []
+    if len(matches) != 1:
+        raise FileNotFoundError(f"expected one {condition} seed{seed} flags.json under {root}, found {len(matches)}")
     return matches[0].parent
 
 
@@ -164,17 +147,17 @@ def _load_flags(path: Path) -> dict:
     return json.loads(path.read_text())
 
 
-def _resolve_training_paths(name: str, condition: str, seed0: dict) -> dict:
+def _resolve_training_paths(name: str, condition: str, baseline: dict) -> dict:
     s = SETTINGS[name]
     out = setting_out(name)
     graph = s["graph"]
     cache = out / "cache" / "robomimic"
     result = {
-        "seed": 1,
+        "seed": RUN_SEED,
         "robomimic_dataset_path": str(s["dataset"]),
         "robomimic_cache_dir": str(cache),
-        "save_dir": str(_seed1_run_root(name, condition)),
-        "run_group": f"v21s1-{s['variant']}-{condition.lower()}-seed1",
+        "save_dir": str(_seed_run_root(name, condition)),
+        "run_group": f"v21s2-{s['variant']}-{condition.lower()}-seed{RUN_SEED}",
     }
     if condition == "GRAPH":
         result["graph_targets"] = str(graph / "graph_targets.npz")
@@ -194,29 +177,30 @@ def _config_cli_value(value):
 
 def _training_command(name: str, condition: str) -> tuple[list[str], dict]:
     s = SETTINGS[name]
-    seed0_path = _seed0_flags_path(name, condition)
-    seed0 = _load_flags(seed0_path)
-    overrides = _resolve_training_paths(name, condition, seed0)
-    agent = dict(seed0["agent"])
+    baseline_path = _seed_flags_path(name, condition, 1)
+    baseline = _load_flags(baseline_path)
+    overrides = _resolve_training_paths(name, condition, baseline)
+    agent = dict(baseline["agent"])
     if condition == "GRAPH":
-        agent["bc_weight_mode"] = "external"
-    # The seed-zero WO flags evaluated while training; seed one is explicitly train-only.
+        if agent.get("bc_weight_mode") != "external":
+            raise RuntimeError(f"seed1 GRAPH flags must use external weights: {baseline_path}")
+    # Preserve seed-one training flags; change only the seed and output paths.
     top = {
-        "run_group": overrides["run_group"], "seed": 1,
-        "env_name": seed0["env_name"], "task_mode": "robomimic",
-        "critic_mode": seed0["critic_mode"],
-        "robomimic_task": s["task"], "robomimic_dataset_type": seed0["robomimic_dataset_type"],
+        "run_group": overrides["run_group"], "seed": RUN_SEED,
+        "env_name": baseline["env_name"], "task_mode": "robomimic",
+        "critic_mode": baseline["critic_mode"],
+        "robomimic_task": s["task"], "robomimic_dataset_type": baseline["robomimic_dataset_type"],
         "robomimic_dataset_path": overrides["robomimic_dataset_path"],
         "robomimic_cache_dir": overrides["robomimic_cache_dir"],
-        "robomimic_protocol": seed0["robomimic_protocol"],
+        "robomimic_protocol": baseline["robomimic_protocol"],
         "graph_targets": overrides.get("graph_targets"),
         "bc_weights": overrides.get("bc_weights"),
-        "offline_steps": seed0["offline_steps"], "log_interval": seed0["log_interval"],
-        "eval_interval": 0, "save_interval": seed0["save_interval"],
-        "eval_episodes": 0, "video_episodes": 0,
-        "report_success_episode_length_p50": False,
-        "action_chunk_eval_sizes": seed0.get("action_chunk_eval_sizes", "0"),
-        "best_of_n_eval_values": seed0.get("best_of_n_eval_values", "0"),
+        "offline_steps": baseline["offline_steps"], "log_interval": baseline["log_interval"],
+        "eval_interval": baseline["eval_interval"], "save_interval": baseline["save_interval"],
+        "eval_episodes": baseline["eval_episodes"], "video_episodes": baseline["video_episodes"],
+        "report_success_episode_length_p50": baseline.get("report_success_episode_length_p50", False),
+        "action_chunk_eval_sizes": baseline.get("action_chunk_eval_sizes", "0"),
+        "best_of_n_eval_values": baseline.get("best_of_n_eval_values", "0"),
         "save_dir": overrides["save_dir"],
     }
     command = [str(ROOT / ".pixi/envs/bench/bin/python"), str(ROOT / "third_party/dqc/main.py")]
@@ -228,23 +212,25 @@ def _training_command(name: str, condition: str) -> tuple[list[str], dict]:
         rendered = _config_cli_value(value)
         if rendered is not None:
             command.append(f"--agent.{key}={rendered}")
-    expected = dict(seed0)
+    expected = dict(baseline)
     expected.update(top)
     expected["agent"] = agent
-    if condition == "GRAPH":
-        expected["agent"]["bc_weight_mode"] = "external"
     changed = {}
-    for key in sorted(set(seed0) | set(expected)):
-        if seed0.get(key) != expected.get(key):
-            changed[key] = {"seed0": seed0.get(key), "seed1": expected.get(key)}
-    # Include the nested optimizer mode as an explicit allowed change.
-    allowed = {"seed", "run_group", "robomimic_dataset_path", "robomimic_cache_dir", "graph_targets",
-               "bc_weights", "save_dir", "eval_interval", "eval_episodes", "video_episodes",
-               "report_success_episode_length_p50", "agent"}
-    return command, {"seed0_flags": str(seed0_path), "seed1_overrides": overrides,
+    for key in sorted(set(baseline) | set(expected)):
+        if baseline.get(key) != expected.get(key):
+            changed[key] = {"seed1": baseline.get(key), "seed2": expected.get(key)}
+    allowed = {"seed", "run_group", "robomimic_cache_dir", "save_dir"}
+    unexpected = sorted(set(changed) - allowed)
+    if unexpected:
+        raise RuntimeError(f"seed2 flags changed outside seed/output paths: {unexpected}")
+    evaluation_disabled = (baseline.get("eval_interval") == 0
+                           and baseline.get("eval_episodes") == 0
+                           and baseline.get("video_episodes") == 0)
+    return command, {"seed1_flags": str(baseline_path), "seed2_overrides": overrides,
                      "all_changes": changed, "allowed_change_keys": sorted(allowed),
-                     "training_evaluation_disabled": True, "seed0_eval_interval": seed0["eval_interval"],
-                     "seed1_eval_interval": 0, "command": command}
+                     "training_evaluation_disabled": evaluation_disabled,
+                     "seed1_eval_interval": baseline["eval_interval"],
+                     "seed2_eval_interval": baseline["eval_interval"], "command": command}
 
 
 def _load_fields(name: str, *, cache_dir: Path | None = None, attach_graph: bool = True,
@@ -355,7 +341,7 @@ def _support_context(name: str, offsets) -> dict:
     costs = np.load(s["graph"] / "cost_steps.npy", mmap_mode="r", allow_pickle=False)
     advantages, _ = _advantages_by_row(offsets, costs)
     if s["task"] == "transport":
-        import v21s1_transport_eval_helpers as transport
+        import v21s2_transport_eval_helpers as transport
         # Metadata already points to local /home/yjw files for this input.
         search = transport._GpuSearch(metadata)
         action_std = np.asarray(metadata["action_chunk_std"], dtype=np.float64)
@@ -556,7 +542,7 @@ class _WorkerPool:
         self.replies = [ctx.Queue() for _ in range(self.workers)]
         self.processes = [ctx.Process(target=_worker_main,
             args=(wid, self.task_queue, self.messages, self.replies[wid], setting_name),
-            name=f"v21s1-{setting_name}-env-{wid}") for wid in range(self.workers)]
+            name=f"v21s2-{setting_name}-env-{wid}") for wid in range(self.workers)]
         self.worker_memory = [{"worker_id": wid, "maximum_pss_bytes": 0, "maximum_rss_bytes": 0}
                               for wid in range(self.workers)]
         for process in self.processes: process.start()
@@ -637,15 +623,15 @@ def _load_setting_context(name: str, *, seed: int, graph_template: bool = True):
     import numpy as np
     s = SETTINGS[name]
     fields, data = _load_fields(name, attach_graph=True, attach_weights=True)
-    graph_flags = _load_flags(s["flags_graph"])
-    bc_flags = _load_flags(s["flags_bc"])
+    graph_flags = _load_flags(_seed_flags_path(name, "GRAPH", seed))
+    bc_flags = _load_flags(_seed_flags_path(name, "BC", seed))
     graph_ctx = _make_template(graph_flags, fields) if graph_template else None
     bc_ctx = _make_template(bc_flags, fields)
     return {"fields": fields, "data": data, "graph": graph_ctx, "bc": bc_ctx}
 
 
 def _load_actor_for_eval(name: str, condition: str, step: int, context: dict,
-                         *, run_seed: int = 1, need_critic: bool = False,
+                         *, run_seed: int = RUN_SEED, need_critic: bool = False,
                          n: int | None = None):
     import jax
     s = SETTINGS[name]
@@ -707,7 +693,7 @@ def _stage_metrics(stage: str, started: float, expected: int, results: list[dict
             "wall_seconds": wall, "episodes_per_second": completed / wall if wall else None,
             "inference_seconds": inference, "inference_occupancy": inference / wall if wall else None,
             "worker_max_pss_bytes": max(pss, default=0), "worker_max_rss_bytes": max(rss, default=0),
-            "worker_memory": worker_memory, "memory_cap_bytes": int(os.environ.get("V21S1_MEMORY_CAP_BYTES", "0")),
+            "worker_memory": worker_memory, "memory_cap_bytes": int(os.environ.get("V21S2_MEMORY_CAP_BYTES", "0")),
             "exit_code": 0}
 
 
@@ -736,7 +722,7 @@ def _evaluate_specs(name: str, stage: str, specs: list[dict], seeds: tuple[int, 
     existing = {(row["eval_id"], int(row["seed"])) for row in existing_rows}
     expected_keys = {(spec["eval_id"], int(seed)) for spec in specs for seed in seeds}
     _reconcile_decisions(decision_path, existing)
-    context = _load_setting_context(name, seed=1)
+    context = _load_setting_context(name, seed=RUN_SEED)
     support = _load_support(name, context["data"])
     pool = _WorkerPool(name, workers)
     all_results, inference = [], 0.0
@@ -753,7 +739,7 @@ def _evaluate_specs(name: str, stage: str, specs: list[dict], seeds: tuple[int, 
                               "checkpoint_sha256": None, "critic_checkpoint_step": 300000 if spec["condition"] == "GC" else None})
             if not tasks: continue
             info = _load_actor_for_eval(name, spec["condition"], spec["step"], context,
-                                        run_seed=1, need_critic=spec["condition"] == "GC",
+                                        run_seed=RUN_SEED, need_critic=spec["condition"] == "GC",
                                         n=int(spec["n"]))
             if info["n"] != int(spec["n"]):
                 raise RuntimeError(f"{eval_id} actor proposal count={info['n']}, expected {spec['n']}")
@@ -827,17 +813,31 @@ def stage_b0(name: str) -> dict:
     from ml_collections import ConfigDict
     from agents import agents
 
-    if not json.loads((ROOT / "outputs/robomimic/v21s1/gates/g0.json").read_text()).get("passed"):
-        raise RuntimeError("global G0 is missing or failed")
+    if not json.loads((setting_out(name) / "gates/g0.json").read_text()).get("passed"):
+        raise RuntimeError("v2.1s2 G0 is missing or failed")
     s = SETTINGS[name]
     fields, data = _load_fields(name, attach_graph=True, attach_weights=True)
     external = s["graph"] / "gsr_retrieval_weights.npy"
-    graph_flags = _load_flags(s["flags_graph"])
-    # v2.1s1 requires explicit external weights, including WO settings whose seed-zero flags used gsr.
-    graph_flags = json.loads(json.dumps(graph_flags))
-    graph_flags["agent"]["bc_weight_mode"] = "external"
-    graph_flags["bc_weights"] = str(external)
-    bc_flags = _load_flags(s["flags_bc"])
+    graph_flags = _load_flags(_seed_flags_path(name, "GRAPH", 1))
+    bc_flags = _load_flags(_seed_flags_path(name, "BC", 1))
+    training_argument_gates = {}
+    for condition in ("BC", "GRAPH"):
+        _, command_record = _training_command(name, condition)
+        changed = command_record["all_changes"]
+        training_argument_gates[condition] = {
+            "seed1_flags": command_record["seed1_flags"],
+            "seed1_flags_sha256": _sha256(Path(command_record["seed1_flags"])),
+            "changed_keys": sorted(changed),
+            "changes": changed,
+            "allowed_change_keys": command_record["allowed_change_keys"],
+            "training_evaluation_disabled": command_record["training_evaluation_disabled"],
+            "passed": (not (set(changed) - set(command_record["allowed_change_keys"]))
+                       and command_record["training_evaluation_disabled"]),
+        }
+    if not all(row["passed"] for row in training_argument_gates.values()):
+        raise RuntimeError(f"seed2 training arguments differ outside seed/output paths: {training_argument_gates}")
+    if graph_flags["agent"].get("bc_weight_mode") != "external" or graph_flags.get("bc_weights") != str(external):
+        raise RuntimeError("seed-one GRAPH flags do not point to the expected external weights")
     weight_gate = _first_batch_weights(name, fields, data, external)
     if not weight_gate["passed"]:
         raise RuntimeError(f"{s['label']} external weight gate failed: {weight_gate}")
@@ -852,7 +852,7 @@ def stage_b0(name: str) -> dict:
         sampler = CSingleDataset(dataset, config, robomimic_absorbing_goals=True)
         probe_idxs = np.asarray([int(dataset.valid_idxs[0])], dtype=np.int64)
         example = sampler.sample(1, idxs=probe_idxs)
-        agent = agents[config["agent_name"]].create(1, example, config)
+        agent = agents[config["agent_name"]].create(RUN_SEED, example, config)
         obs = jnp.asarray(example["observations"][0], dtype=jnp.float32)
         action_dim = int(config["action_dim"])
         prefix_dim = int(config["policy_chunk_size"]) * action_dim
@@ -898,8 +898,11 @@ def stage_b0(name: str) -> dict:
         actor_ctx.append((agent, dataset, sampler))
         del config, example, obs
         gc.collect(); jax.clear_caches()
-    result = {"setting": name, "label": s["label"], "weight_gate": weight_gate,
-              "actor_gates": actor_gates, "passed": weight_gate["passed"] and all(x["passed"] for x in actor_gates.values())}
+    result = {"setting": name, "label": s["label"], "training_argument_gates": training_argument_gates,
+              "weight_gate": weight_gate,
+              "actor_gates": actor_gates,
+              "passed": (all(row["passed"] for row in training_argument_gates.values())
+                         and weight_gate["passed"] and all(x["passed"] for x in actor_gates.values()))}
     _write(_gate_path(name, "b0"), result)
     del actor_ctx, fields, data
     gc.collect(); jax.clear_caches()
@@ -911,17 +914,17 @@ def stage_train(name: str, condition: str) -> dict:
     _require_gate(name, "b0")
     import jax
     out = setting_out(name)
-    root = _seed1_run_root(name, condition)
+    root = _seed_run_root(name, condition)
     if root.exists() and any(root.iterdir()):
-        raise FileExistsError(f"seed1 training output already exists; refusing overwrite: {root}")
+        raise FileExistsError(f"seed2 training output already exists; refusing overwrite: {root}")
     command, record = _training_command(name, condition)
     record.update({"setting": name, "condition": condition, "expected_output_root": str(root),
-                   "source_flags_sha256": _sha256(_seed0_flags_path(name, condition)),
+                   "source_flags_sha256": _sha256(_seed_flags_path(name, condition, 1)),
                    "training_wall_started_unix": time.time()})
-    _write(out / "runs" / condition / "seed1_command.json", record)
+    _write(out / "runs" / condition / f"seed{RUN_SEED}_command.json", record)
     print(json.dumps({"stage": "train", "setting": name, "condition": condition,
-                      "run_group": record["seed1_overrides"]["run_group"],
-                      "seed": 1, "eval_interval": 0, "offline_steps": 300000,
+                      "run_group": record["seed2_overrides"]["run_group"],
+                      "seed": RUN_SEED, "eval_interval": record["seed2_eval_interval"], "offline_steps": 300000,
                       "command": command}, indent=2), flush=True)
     started = time.perf_counter()
     env = os.environ.copy()
@@ -931,22 +934,23 @@ def stage_train(name: str, condition: str) -> dict:
     completed = subprocess.run(command, cwd=ROOT, env=env, check=False)
     wall = time.perf_counter() - started
     if completed.returncode:
-        raise RuntimeError(f"DQC {condition} seed1 training exited {completed.returncode}")
+        raise RuntimeError(f"DQC {condition} seed2 training exited {completed.returncode}")
     record["training_wall_seconds"] = wall
     record["training_exit_code"] = int(completed.returncode)
     record["training_wall_finished_unix"] = time.time()
-    _write(out / "runs" / condition / "seed1_command.json", record)
+    _write(out / "runs" / condition / f"seed{RUN_SEED}_command.json", record)
     jax.clear_caches()
     return {"setting": name, "condition": condition, "wall_seconds": wall,
-            "exit_code": int(completed.returncode), "command_record": str(out / "runs" / condition / "seed1_command.json")}
+            "exit_code": int(completed.returncode),
+            "command_record": str(out / "runs" / condition / f"seed{RUN_SEED}_command.json")}
 
 
 def stage_verify_train(name: str, condition: str) -> dict:
     s = SETTINGS[name]
-    run_dir = _run_dir(name, condition, 1)
+    run_dir = _run_dir(name, condition, RUN_SEED)
     flags = _load_flags(run_dir / "flags.json")
-    command_record = json.loads((setting_out(name) / "runs" / condition / "seed1_command.json").read_text())
-    seed0 = _load_flags(_seed0_flags_path(name, condition))
+    command_record = json.loads((setting_out(name) / "runs" / condition / f"seed{RUN_SEED}_command.json").read_text())
+    baseline = _load_flags(_seed_flags_path(name, condition, 1))
     checkpoint_hashes = {}
     checkpoint_sizes = {}
     for step in STEPS:
@@ -957,29 +961,25 @@ def stage_verify_train(name: str, condition: str) -> dict:
     eval_csv = run_dir / "eval.csv"
     eval_lines = [line for line in eval_csv.read_text(errors="replace").splitlines() if line.strip()] if eval_csv.is_file() else []
     unexpected = {}
-    allowed = {"seed", "run_group", "robomimic_dataset_path", "robomimic_cache_dir", "graph_targets",
-               "bc_weights", "save_dir", "eval_interval", "eval_episodes", "video_episodes",
-               "report_success_episode_length_p50"}
-    for key in sorted(set(seed0) | set(flags)):
-        if seed0.get(key) != flags.get(key) and key not in allowed and key != "agent":
-            unexpected[key] = {"seed0": seed0.get(key), "seed1": flags.get(key)}
+    allowed = {"seed", "run_group", "robomimic_cache_dir", "save_dir"}
+    for key in sorted(set(baseline) | set(flags)):
+        if baseline.get(key) != flags.get(key) and key not in allowed and key != "agent":
+            unexpected[key] = {"seed1": baseline.get(key), "seed2": flags.get(key)}
     agent_unexpected = {}
-    for key in sorted(set(seed0.get("agent", {})) | set(flags.get("agent", {}))):
-        if seed0.get("agent", {}).get(key) != flags.get("agent", {}).get(key):
-            allowed_agent = {"bc_weight_mode"} if condition == "GRAPH" else set()
-            if key not in allowed_agent:
-                agent_unexpected[key] = {"seed0": seed0.get("agent", {}).get(key),
-                                         "seed1": flags.get("agent", {}).get(key)}
-    diffs = {key: {"seed0": seed0.get(key), "seed1": flags.get(key)}
-             for key in sorted(set(seed0) | set(flags)) if seed0.get(key) != flags.get(key)}
+    for key in sorted(set(baseline.get("agent", {})) | set(flags.get("agent", {}))):
+        if baseline.get("agent", {}).get(key) != flags.get("agent", {}).get(key):
+            agent_unexpected[key] = {"seed1": baseline.get("agent", {}).get(key),
+                                     "seed2": flags.get("agent", {}).get(key)}
+    diffs = {key: {"seed1": baseline.get(key), "seed2": flags.get(key)}
+             for key in sorted(set(baseline) | set(flags)) if baseline.get(key) != flags.get(key)}
     pass_no_eval = (flags.get("eval_interval") == 0 and flags.get("eval_episodes") == 0
                     and flags.get("video_episodes") == 0 and len(eval_lines) <= 1)
     # DQC saves one header-only eval.csv before training, so allow zero or one nonempty line.
     train_csv = run_dir / "train.csv"
     train_rows = sum(1 for _ in train_csv.open(errors="replace")) - 1 if train_csv.is_file() else 0
     result = {"setting": name, "condition": condition, "run_dir": str(run_dir),
-              "flags_path": str(run_dir / "flags.json"), "seed0_flags": str(_seed0_flags_path(name, condition)),
-              "seed0_seed1_differences": diffs, "unexpected_top_level_differences": unexpected,
+              "flags_path": str(run_dir / "flags.json"), "seed1_flags": str(_seed_flags_path(name, condition, 1)),
+              "seed1_seed2_differences": diffs, "unexpected_top_level_differences": unexpected,
               "unexpected_agent_differences": agent_unexpected,
               "training_seed": flags.get("seed"), "offline_steps": flags.get("offline_steps"),
               "eval_interval": flags.get("eval_interval"), "eval_csv_nonempty_lines": len(eval_lines),
@@ -987,12 +987,12 @@ def stage_verify_train(name: str, condition: str) -> dict:
               "checkpoint_sha256": checkpoint_hashes, "checkpoint_bytes": checkpoint_sizes,
               "training_wall_seconds": command_record.get("training_wall_seconds"),
               "changed_arguments": command_record.get("all_changes"),
-              "passed": bool(flags.get("seed") == 1 and flags.get("offline_steps") == 300000
+              "passed": bool(flags.get("seed") == RUN_SEED and flags.get("offline_steps") == 300000
                              and pass_no_eval and not unexpected and not agent_unexpected
                              and set(checkpoint_hashes) == {str(x) for x in STEPS})}
     _write(_gate_path(name, f"verify_train_{condition.lower()}"), result)
     # Stable record used by G4 and the report.
-    _write(setting_out(name) / "runs" / condition / "seed1" / "train_record.json", result)
+    _write(setting_out(name) / "runs" / condition / f"seed{RUN_SEED}" / "train_record.json", result)
     print(json.dumps(result, indent=2), flush=True)
     if not result["passed"]: raise RuntimeError(f"{name}/{condition}: training verification failed")
     return result
@@ -1017,13 +1017,13 @@ def stage_g4(name: str) -> dict:
     row_error = float(np.max(np.abs(np.asarray(search_obs, dtype=np.float64) - loader_obs.astype(np.float64))))
     graph_error = (float(np.max(np.abs(np.asarray(graph_obs, dtype=np.float64) - loader_obs.astype(np.float64))))
                    if graph_obs is not None and graph_obs.shape == loader_obs.shape else None)
-    graph_run = _run_dir(name, "GRAPH", 1)
+    graph_run = _run_dir(name, "GRAPH", RUN_SEED)
     graph_flags = _load_flags(graph_run / "flags.json")
     graph_context = _make_template(graph_flags, fields)
     critic_agent = _restore(graph_run, graph_context["template"], 300_000)
     critic_hash = _tree_sha256(critic_agent.network.params["modules_action_critic"])
     critic_file = graph_run / "params_300000.pkl"
-    train_record = json.loads((setting_out(name) / "runs/GRAPH/seed1/train_record.json").read_text())
+    train_record = json.loads((setting_out(name) / "runs/GRAPH" / f"seed{RUN_SEED}" / "train_record.json").read_text())
     expected_file_hash = train_record["checkpoint_sha256"]["300000"]
     expected_tree_hash = train_record.get("critic_tree_sha256")
     result = {"setting": name, "rows": int(len(loader_obs)), "search_rows": int(len(search_obs)),
@@ -1053,54 +1053,29 @@ def _gpu_devices():
 
 
 def stage_p0(name: str) -> dict:
-    import jax
+    """Choose W using the measured P_main and P_w from the v2.1s1 P0 stage."""
     import psutil
     s = SETTINGS[name]
-    started = time.perf_counter()
-    fields, data = _load_fields(name, attach_graph=True, attach_weights=True)
-    graph_flags = _load_flags(s["flags_graph"])
-    graph_ctx = _make_template(graph_flags, fields)
-    # P0 is a resource estimate, so use the seed-zero flags to initialize the
-    # same model shape. Seed-zero checkpoints are not required experiment input.
-    jax.block_until_ready(graph_ctx["template"].network.params)
-    jax.block_until_ready(graph_ctx["template"].ema_actor_params)
-    support = _load_support(name, data)
-    main_pss = int(psutil.Process().memory_full_info().pss)
-    cap = int(os.environ["V21S1_MEMORY_CAP_BYTES"])
-    gpu_rows = _gpu_devices()
-    devices = [str(x) for x in jax.devices()]
-    if not any("gpu" in x.lower() or "cuda" in x.lower() for x in devices):
-        raise RuntimeError(f"P0 JAX GPU backend is unavailable: {devices}")
-    pool = _WorkerPool(name, 2)
-    time.sleep(1.2)
-    worker_memory = pool.worker_memory
-    worker_pss = max((int(x["maximum_pss_bytes"]) for x in worker_memory), default=0)
-    worker_rss = max((int(x["maximum_rss_bytes"]) for x in worker_memory), default=0)
-    pool.close()
+    source = ROOT / f"outputs/robomimic/{s['task']}_mh/v21s1/{s['variant']}/gates/p0.json"
+    if s["task"] == "transport":
+        source = ROOT / "outputs/robomimic/transport_mh/v21s1/mh300/gates/p0.json"
+    prior = json.loads(source.read_text())
+    cap = int(os.environ["V21S2_MEMORY_CAP_BYTES"])
+    p_main = int(prior["P_main_bytes"])
+    p_worker = int(prior["P_w_bytes"])
     physical = psutil.cpu_count(logical=False)
-    w_raw = math.floor((0.7 * cap - main_pss) / worker_pss) if worker_pss else 0
+    w_raw = math.floor((0.7 * cap - p_main) / p_worker) if p_worker > 0 else 0
     workers = min(int(physical) - 2, w_raw) if physical and physical > 2 else 0
-    wall = time.perf_counter() - started
-    result = {"setting": name, "label": s["label"], "P_main_bytes": main_pss,
-              "P_w_bytes": worker_pss, "worker_max_rss_bytes_record_only": worker_rss,
+    result = {"setting": name, "label": s["label"], "source_measurement": str(source),
+              "source_seed": 1, "P_main_bytes": p_main, "P_w_bytes": p_worker,
+              "source_worker_rss_bytes_record_only": prior.get("worker_max_rss_bytes_record_only"),
               "physical_cores": physical, "W": workers, "memory_cap_bytes": cap,
-              "requested_horizon": int(s["horizon"]),
-              "adapter_horizon": sorted({int(row["adapter_horizon"]) for row in pool.worker_init.values()}),
-              "effective_horizon": sorted({int(row["horizon"]) for row in pool.worker_init.values()}),
               "formula": "min(physical_cores-2, floor((0.7*MemoryMax-P_main)/P_w))",
-              "main_model_source": "initialized agent from seed-zero GRAPH flags",
-              "main_graph_search_loaded": True, "probe_worker_count": 2,
-              "worker_init": pool.worker_init, "worker_memory": worker_memory,
-              "jax_devices": devices, "gpu_snapshot_after_restore": gpu_rows,
-              "wall_seconds": wall, "exit_code": 0,
-              "passed": bool(physical and physical > 2 and worker_pss > 0 and workers >= 1)}
+              "passed": bool(prior.get("passed") and physical and physical > 2 and workers >= 1)}
     _write(_gate_path(name, "p0"), result)
-    del support, fields, data, graph_ctx
-    gc.collect(); jax.clear_caches()
-    print(json.dumps(result, indent=2), flush=True)
-    if not result["passed"]: raise RuntimeError(f"{name} P0 could not select W>=1")
+    if not result["passed"]:
+        raise RuntimeError(f"{name} worker formula could not select W>=1: {result}")
     return result
-
 
 def _selection_spec_equal(a: dict, b: dict) -> bool:
     left = [(int(x["decision"]), int(x["frame_start"]), int(x["selected_index"]), str(x["stage"]))
@@ -1119,7 +1094,7 @@ def stage_p1(name: str) -> dict:
     p0 = _require_gate(name, "p0")
     started = time.perf_counter()
     fields, data = _load_fields(name, attach_graph=True, attach_weights=True)
-    context = _load_setting_context(name, seed=1)
+    context = _load_setting_context(name, seed=RUN_SEED)
     support = _load_support(name, data)
     info = _load_actor_for_eval(name, "GC", 50_000, context, need_critic=True)
     eval_id = "P1-GC-N32-50000"
@@ -1221,6 +1196,55 @@ def stage_select(name: str) -> dict:
             "top3_mean_success_rate": sum(x["success_rate"] for x in top3) / 3.0}
     selection["passed"] = True
     _write(setting_out(name) / "eval/screen/selection.json", selection)
+    if name == "square_wo50":
+        # The specification asks for a remaining-time estimate after the
+        # Square training and first screening stage, using v2.1s1 measurements.
+        out = setting_out(name)
+        screen_resources = json.loads((out / "eval/screen/resources.json").read_text())
+        square_train = {}
+        for condition in ("BC", "GRAPH"):
+            command_path = out / "runs" / condition / f"seed{RUN_SEED}_command.json"
+            square_train[condition] = json.loads(command_path.read_text())["training_wall_seconds"]
+        square_screen_rate = float(screen_resources["episodes_per_second"])
+        if square_screen_rate <= 0:
+            raise RuntimeError("Square screening did not produce a positive episode rate")
+        # Fixed references are the v2.1s1 report's measured stage walls.
+        reference = {
+            "square_select_seconds": 0.19,
+            "square_summary_seconds": 0.11,
+            "transport_bc_training_seconds": 578.23,
+            "transport_bc_verify_seconds": 0.27,
+            "transport_graph_training_seconds": 1366.66,
+            "transport_graph_verify_seconds": 0.87,
+            "transport_b0_seconds": 22.51,
+            "transport_g4_seconds": 8.42,
+            "transport_screen_seconds": 3058.99,
+            "transport_select_seconds": 0.18,
+            "transport_final_seconds": 1088.64,
+            "transport_summary_seconds": 0.17,
+        }
+        remaining = {
+            "square_final_750_episodes_seconds": 750.0 / square_screen_rate,
+            **reference,
+        }
+        remaining["total_seconds"] = sum(remaining.values())
+        intermediate = {
+            "setting": name,
+            "stage": "after_square_training_and_first_screening",
+            "square_training_wall_seconds": square_train,
+            "square_screening": {
+                "episodes": screen_resources["expected_episodes"],
+                "wall_seconds": screen_resources["wall_seconds"],
+                "episodes_per_second": square_screen_rate,
+            },
+            "remaining_time_estimate": {
+                "seconds": remaining,
+                "source": "v2.1s1 measured stage walls from docs/reports/v2.1s1_seed1.md; Square final projected at the v2.1s2 Square screening rate",
+                "total_seconds": remaining["total_seconds"],
+            },
+            "selection": selection,
+        }
+        _write(out / "intermediate_summary.json", intermediate)
     print(json.dumps(selection, indent=2), flush=True)
     return selection
 
@@ -1243,9 +1267,12 @@ def stage_final(name: str, workers: int) -> dict:
 def stage_setting_summary(name: str) -> dict:
     out = setting_out(name)
     selection = json.loads((out / "eval/screen/selection.json").read_text())
+    previous_summary_path = out / "intermediate_summary.json"
+    previous_summary = json.loads(previous_summary_path.read_text()) if previous_summary_path.is_file() else {}
     final_rows = _read_jsonl(out / "eval/final/episodes.jsonl")
     result = {"setting": name, "label": SETTINGS[name]["label"], "selection": selection,
-              "final_evaluations": {}}
+              "final_evaluations": {},
+              "remaining_time_estimate_after_square_screen": previous_summary.get("remaining_time_estimate")}
     for condition in ("BC", "GSR"):
         for row in selection["conditions"][condition]["top3"]:
             eval_id = _eval_spec(name, condition, int(row["step"]), 1)["eval_id"]
@@ -1265,13 +1292,29 @@ def stage_setting_summary(name: str) -> dict:
 
 
 def main() -> int:
+    global RUN_SEED, OUTPUT_ROOT
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("b0", "p0", "train", "verify-train", "g4", "p1",
                                            "screen", "select", "final", "summary"))
     parser.add_argument("--setting", choices=tuple(SETTINGS), required=True)
+    parser.add_argument("--seed", type=int, default=RUN_SEED)
+    parser.add_argument("--output-root", type=Path, default=OUTPUT_ROOT)
     parser.add_argument("--condition", choices=("BC", "GRAPH"))
     parser.add_argument("--workers", type=int)
     args = parser.parse_args()
+    if args.seed != 2:
+        parser.error("this v2.1s2 run requires --seed 2")
+    RUN_SEED = args.seed
+    OUTPUT_ROOT = args.output_root.expanduser().resolve()
+    expected_output_root = (ROOT / "outputs/robomimic").resolve()
+    if OUTPUT_ROOT != expected_output_root:
+        parser.error(f"--output-root must be {expected_output_root}")
+    if args.stage in ("screen", "final"):
+        worker_formula = stage_p0(args.setting)
+        if args.workers is not None and int(args.workers) != int(worker_formula["W"]):
+            parser.error(f"workers are fixed by the v2.1s1 P0 formula at W={worker_formula['W']}")
+        args.workers = int(worker_formula["W"])
+        _write(setting_out(args.setting) / "eval" / args.stage / "worker_formula.json", worker_formula)
     if args.stage == "b0": result = stage_b0(args.setting)
     elif args.stage == "p0": result = stage_p0(args.setting)
     elif args.stage == "train":
@@ -1283,11 +1326,11 @@ def main() -> int:
     elif args.stage == "g4": result = stage_g4(args.setting)
     elif args.stage == "p1": result = stage_p1(args.setting)
     elif args.stage == "screen":
-        if args.workers is None: parser.error("screen requires --workers")
+        if args.workers is None: parser.error("screen requires a worker formula")
         result = stage_screen(args.setting, args.workers)
     elif args.stage == "select": result = stage_select(args.setting)
     elif args.stage == "final":
-        if args.workers is None: parser.error("final requires --workers")
+        if args.workers is None: parser.error("final requires a worker formula")
         result = stage_final(args.setting, args.workers)
     elif args.stage == "summary": result = stage_setting_summary(args.setting)
     else: return 2

@@ -4,9 +4,9 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 ROOT=${GRAPHCRITIC_ROOT:-"$(cd -- "$SCRIPT_DIR/.." && pwd -P)"}
 PY=$ROOT/.pixi/envs/bench/bin/python
-CORE=$ROOT/experiments/v21s1_seed1.py
-WATCH=$ROOT/experiments/v21s1_watch_pss.py
-MEMORY=$ROOT/experiments/v21s1_memory.py
+CORE=$ROOT/experiments/v21s2_seed2.py
+WATCH=$ROOT/experiments/v21s2_watch_pss.py
+MEMORY=$ROOT/experiments/v21s2_memory.py
 if [[ $# -lt 3 ]]; then
   echo "usage: $0 STAGE SETTING {gpu|cpu} [stage args...]" >&2
   exit 2
@@ -16,11 +16,8 @@ SETTING=$2
 GPU=$3
 shift 3
 case "$SETTING" in
-  can_wo20) OUT=$ROOT/outputs/robomimic/can_mh/v21s1/wo20 ;;
-  can_wb20) OUT=$ROOT/outputs/robomimic/can_mh/v21s1/wb20 ;;
-  square_wo50) OUT=$ROOT/outputs/robomimic/square_mh/v21s1/wo50 ;;
-  square_wb50) OUT=$ROOT/outputs/robomimic/square_mh/v21s1/wb50 ;;
-  transport_mh300) OUT=$ROOT/outputs/robomimic/transport_mh/v21s1/mh300 ;;
+  square_wo50) OUT=$ROOT/outputs/robomimic/square_mh/v21s2/wo50 ;;
+  transport_mh300) OUT=$ROOT/outputs/robomimic/transport_mh/v21s2/mh300 ;;
   *) echo "unknown setting: $SETTING" >&2; exit 2 ;;
 esac
 [[ "$GPU" == gpu || "$GPU" == cpu ]] || { echo "GPU mode must be gpu or cpu" >&2; exit 2; }
@@ -32,7 +29,7 @@ for REPO in "$ROOT" "$ROOT/third_party/qc" "$ROOT/third_party/fql" "$ROOT/third_
     exit 3
   fi
 done
-[[ $(git -C "$ROOT" branch --show-current) == v2.1s1 ]] || { echo "root is not on v2.1s1" >&2; exit 3; }
+[[ $(git -C "$ROOT" branch --show-current) == v2.1s2 ]] || { echo "root is not on v2.1s2" >&2; exit 3; }
 [[ $(git -C "$ROOT/third_party/qc" rev-parse HEAD) == d2d62340b7dc3149f04a640870352f95ca5ab1e8 ]] || { echo "QC pin mismatch" >&2; exit 3; }
 [[ $(git -C "$ROOT/third_party/fql" rev-parse HEAD) == e8cd16eb490332924dfa2492097219f181765933 ]] || { echo "FQL pin mismatch" >&2; exit 3; }
 [[ $(git -C "$ROOT/third_party/dqc" rev-parse HEAD) == f9ba3c71e479cac163e34de3a9f69f19813de4fd ]] || { echo "DQC pin mismatch" >&2; exit 3; }
@@ -63,12 +60,13 @@ set +e
 systemd-run --user --scope -p "MemoryMax=${CAP}B" \
   env XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_PLATFORMS="$PLATFORMS" MUJOCO_GL=egl \
     GRAPHCRITIC_ROOT="$ROOT" PYTHONPATH="$ROOT:$ROOT/third_party/dqc:$ROOT/third_party/qc:$ROOT/third_party/fql:$ROOT/experiments" \
-    V21S1_MEMORY_CAP_BYTES="$CAP" GRAPHCRITIC_ROOT="$ROOT" \
+    V21S2_MEMORY_CAP_BYTES="$CAP" GRAPHCRITIC_ROOT="$ROOT" \
     "$PY" "$WATCH" --stage "${STAGE}-${SETTING}" --memory-cap-bytes "$CAP" \
       --abort-json "$ABORT" --metrics-json "$METRICS" -- \
       /usr/bin/time -v env XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_PLATFORMS="$PLATFORMS" MUJOCO_GL=egl \
         GRAPHCRITIC_ROOT="$ROOT" PYTHONPATH="$ROOT:$ROOT/third_party/dqc:$ROOT/third_party/qc:$ROOT/third_party/fql:$ROOT/experiments" \
-        V21S1_MEMORY_CAP_BYTES="$CAP" "$PY" "$CORE" "$STAGE" --setting "$SETTING" "$@" \
+        V21S2_MEMORY_CAP_BYTES="$CAP" "$PY" "$CORE" "$STAGE" --setting "$SETTING" \
+          --seed 2 --output-root "$ROOT/outputs/robomimic" "$@" \
   > "$TIME_LOG" 2>&1
 STATUS=$?
 set -e

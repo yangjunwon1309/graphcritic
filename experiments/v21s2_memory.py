@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record available host memory and calculate the v2.1t-mh-gc-eval stage cap."""
+"""Record available host memory and calculate the v2.1s2 stage cap."""
 
 from __future__ import annotations
 

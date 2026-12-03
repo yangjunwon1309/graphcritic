@@ -341,7 +341,7 @@ def d4_table():
  z=np.load(OUT/"cache/s2_phi12.npz"); out["s2_r2_by_dimension"]={"open":z["open_r2"].tolist(),"closed":z["closed_r2"].tolist()}; return out
 
 def d5_table():
- qmeta=np.load(OUT/"d5_meta.npy"); costs=np.load(base.GRAPH/"cost_steps.npy",mmap_mode="r",allow_pickle=False); node_rows=np.load(base.GRAPH/"node_rows.npy",mmap_mode="r",allow_pickle=False)
+ qmeta=np.load(OUT/"d5_meta.npy"); costs=np.load(base.GRAPH/"cost_steps.npy",mmap_mode="r",allow_pickle=False)
  node_demo=np.load(base.GRAPH/"node_demos.npy",mmap_mode="r",allow_pickle=False); m,paths,obs,acts,mu,sd,offsets=source(); qj=json.loads((ROOT/"outputs/robomimic/square_mh/v21/g0_selection.json").read_text()); quality={d:q for q,ds in qj["selected_demo_ids_by_quality"].items() for d in ds}; demo_names={i:n for i,n in enumerate(m["demo_order"])}
  row_demo=np.empty(N,np.int16)
  for i,(a,b) in enumerate(zip(offsets[:-1],offsets[1:])): row_demo[a:b]=i
@@ -354,8 +354,8 @@ def d5_table():
   for b in range(0,400,50):
    ix=np.asarray([i for i,(seed,t) in enumerate(qmeta) if status.get(int(seed),False)==result and b<=int(t)<b+50],np.int64); out["bins"][grp][f"{b}-{b+50}"]={}
    for d in (1,2):
-    vals=np.load(OUT/f"d5_d{d}_hard.npy",mmap_mode="r",allow_pickle=False)[ix]; dist=np.load(OUT/f"d5_d{d}_distance.npy",mmap_mode="r",allow_pickle=False)[ix]; win=np.load(OUT/f"d5_d{d}_argmin.npy",mmap_mode="r",allow_pickle=False)[ix]; node= node_rows[win]; cv=np.asarray(costs[node]); qfrac={"okay":[],"worse":[]}
-    for rr in node:
+    vals=np.load(OUT/f"d5_d{d}_hard.npy",mmap_mode="r",allow_pickle=False)[ix]; dist=np.load(OUT/f"d5_d{d}_distance.npy",mmap_mode="r",allow_pickle=False)[ix]; win=np.load(OUT/f"d5_d{d}_argmin.npy",mmap_mode="r",allow_pickle=False)[ix]; row=win; cv=np.asarray(costs[row]); qfrac={"okay":[],"worse":[]}
+    for rr in row:
      q=quality.get(demo_names[int(row_demo[int(rr)])],"unknown")
      if q in qfrac:qfrac[q].append(1)
     out["bins"][grp][f"{b}-{b+50}"][f"d{d}"]={"decision_count":int(len(ix)),"Cbar_mean":mean(vals),"Cbar_p50":pct(vals,50),"distance_term_share_mean":mean(dist/np.maximum(vals,1e-30)),"C_vstar_mean":mean(cv),"C_vstar_p50":pct(cv,50),"vstar_source_fraction":{"okay":len(qfrac["okay"])/max(1,len(ix)),"worse":len(qfrac["worse"])/max(1,len(ix))}}

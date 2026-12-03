@@ -245,14 +245,14 @@ def stage_b0(task: str, method: str) -> dict:
         sampler = CSingleDataset(dataset, cfg, robomimic_absorbing_goals=True)
         row = int(dataset.valid_idxs[0])
         batch = sampler.sample(20, idxs=np.asarray([row] * 20, dtype=np.int64))
-        actor_action_dim = int(cfg.get("actor_action_dim", cfg["ac_action_dim"]))
+        agent = DQCAgent.create(0, batch, cfg)
+        actor_action_dim = int(agent.config["actor_action_dim"])
         actor_horizon = actor_action_dim // int(data.actions.shape[-1])
         target_prefix = np.asarray(batch["high_value_action_chunks"])[0, :actor_action_dim].reshape(
             actor_horizon, int(data.actions.shape[-1]))
         expected_prefix = np.asarray(data.actions)[row:row + actor_horizon]
         mask_horizon = int(np.asarray(batch["actor_action_valids"]).shape[-1])
         target_prefix_error = float(np.max(np.abs(target_prefix - expected_prefix)))
-        agent = DQCAgent.create(0, batch, cfg)
         obs = np.asarray(batch["observations"], dtype=np.float32)
         key = jax.random.PRNGKey(0)
         out, _, _, _ = agent.sample_actions_with_scores(

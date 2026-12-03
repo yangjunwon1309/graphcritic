@@ -42,6 +42,17 @@ def _sha(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _tree_sha256(tree) -> str:
+    import jax
+    digest = hashlib.sha256()
+    for leaf in jax.tree_util.tree_leaves(tree):
+        value = np.ascontiguousarray(np.asarray(leaf))
+        digest.update(value.dtype.str.encode() + b"\0")
+        digest.update(json.dumps(list(value.shape), separators=(",", ":")).encode() + b"\0")
+        digest.update(memoryview(value).cast("B"))
+    return digest.hexdigest()
+
+
 def _git(path: Path, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
 
@@ -184,16 +195,21 @@ def _task_inputs(task: str) -> dict:
     has_critics = result["graph_critic_300k"]["exists"] and result["dqc_td_300k"]["exists"]
     if task == "square":
         has_critics = has_critics and result["qc_300k"]["exists"]
-    expected_graph_sha = {
+    expected_graph_tree_sha = {
         "can": "d6acadb290f87cd5c2e1f2bd4fbfe9578820a55e5e486fbde5b1c57927e7ce80",
         "square": "4af38cf4102c758d3743c42192b1dc36903ef09acaecc3ae79a3c579439efea3",
     }[task]
-    result["graph_critic_300k"]["expected_sha256"] = expected_graph_sha
-    result["graph_critic_300k"]["hash_matches_expected"] = result["graph_critic_300k"]["sha256"] == expected_graph_sha
+    existing_rows = json.loads(v2final.read_text())["runs"]["GRAPH"]["evaluations"]["32"]
+    recorded_hashes = sorted({str(row.get("critic_sha256")) for row in existing_rows})
+    recorded_steps = sorted({int(row.get("critic_checkpoint_step", -1)) for row in existing_rows})
+    result["graph_critic_300k"]["expected_parameter_tree_sha256"] = expected_graph_tree_sha
+    result["graph_critic_300k"]["v21e_recorded_parameter_tree_sha256"] = recorded_hashes
+    result["graph_critic_300k"]["v21e_recorded_critic_steps"] = recorded_steps
+    result["graph_critic_300k"]["recorded_tree_hash_matches"] = recorded_hashes == [expected_graph_tree_sha] and recorded_steps == [300_000]
     result["passed"] = bool(
         subset.is_file() and result["subset"]["actual_sha256"] == EXPECTED_SUBSET_SHA[task]
         and has_actor and has_critics and result["v21e_final_exists"]
-        and result["graph_critic_300k"]["hash_matches_expected"]
+        and result["graph_critic_300k"]["recorded_tree_hash_matches"]
         and result["graph_config_q_agg"] == "mean" and result["dqc_td_config_q_agg"] == "mean"
         and (task != "square" or result["qc_config_q_agg"] == "mean")
     )
@@ -326,12 +342,20 @@ def _copy_critic_from_300k(actor_ctx, task: str):
     actor_agent = actor_ctx["agent"]
     actor_params = flax.core.unfreeze(actor_agent.network.params)
     critic_params = flax.core.unfreeze(ctx300.network.params)
+    tree_hash = _tree_sha256(critic_params["modules_action_critic"])
+    expected_hash = {
+        "can": "d6acadb290f87cd5c2e1f2bd4fbfe9578820a55e5e486fbde5b1c57927e7ce80",
+        "square": "4af38cf4102c758d3743c42192b1dc36903ef09acaecc3ae79a3c579439efea3",
+    }[task]
+    if tree_hash != expected_hash:
+        raise ValueError(f"{task} restored GRAPH critic tree SHA256 {tree_hash} != {expected_hash}")
     for key in ("modules_action_critic", "modules_target_action_critic"):
         if key in critic_params:
             actor_params[key] = critic_params[key]
     if isinstance(actor_agent.network.params, flax.core.FrozenDict):
         actor_params = flax.core.freeze(actor_params)
     actor_agent = actor_agent.replace(network=actor_agent.network.replace(params=actor_params))
+    actor_ctx["critic_tree_sha256"] = tree_hash
     return actor_agent
 
 
@@ -689,6 +713,7 @@ def evaluate_one(task: str, critic: str, step: int, out: Path, *, episodes: int 
               "critic_run_dir": str(graph_ctx["run_dir"] if critic == "G" else d_ctx["run_dir"] if critic == "D" else q_ctx["run_dir"]),
               "critic_checkpoint_step": 300_000, "critic_checkpoint_path": str(critic_path),
               "critic_checkpoint_sha256": _sha(critic_path), "n": 32,
+              "graph_critic_parameter_tree_sha256": graph_ctx.get("critic_tree_sha256"),
               "reset_seed_start": int(seed_start), "reset_seeds": [seed_start, seed_start + episodes - 1],
               "episodes": int(episodes), "success_rate": float(metrics.get("success", 0.0)),
               "success_episode_length_p50": metrics.get("success_episode_length_p50"),

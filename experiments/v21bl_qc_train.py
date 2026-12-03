@@ -93,6 +93,10 @@ def main() -> int:
     parser.add_argument("save_dir")
     args, flags = parser.parse_known_args()
 
+    # Desktop baselines are offline experiments; QC's default wandb.init
+    # otherwise attempts an online login before any update is run.
+    os.environ["WANDB_MODE"] = "offline"
+
     from experiments.v21bl_eval_adapter import _prefer_repo
     _prefer_repo("qc")
     dataset_path = Path(args.dataset_path).expanduser().resolve()

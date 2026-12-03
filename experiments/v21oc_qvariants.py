@@ -171,8 +171,10 @@ def _collect_decisions(x,acts,meta,mean,std,support_chunks,offsets):
 _fit_model_cache={}
 
 def _score_gpu(points,metric,costs,x_gpu,inv_gpu,kappa,agg,device):
+    global _Q_KERNELS
     import jax
     import jax.numpy as jnp
+    if _Q_KERNELS is None: _Q_KERNELS=_make_q_kernels()
     q=jax.device_put(np.asarray(points,np.float64).reshape(-1,23),device)
     out=[]
     kernel=_Q_KERNELS[(metric,agg)]
@@ -200,7 +202,7 @@ def _make_q_kernels():
     return {(1,"hard"):jax.jit(d1hard),(1,"soft"):jax.jit(d1soft),
             (2,"hard"):jax.jit(d2hard),(2,"soft"):jax.jit(d2soft)}
 
-_Q_KERNELS=_make_q_kernels()
+_Q_KERNELS=None
 
 def _summary(outcome,choices,qvalues,decisions,kappas,model,records):
     groups={"overall":list(range(116))}; groups.update({str(t):[i for i,d in enumerate(decisions) if int(d["t"])==t] for t in TARGET_T})

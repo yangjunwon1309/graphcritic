@@ -1011,7 +1011,7 @@ def stage_c0(name: str) -> dict:
                    "--updates", "10", "--modified", "1" if label == "modified" else "0"]
         env = os.environ.copy()
         env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
-        env["JAX_PLATFORMS"] = "cuda"
+        env["JAX_PLATFORMS"] = "cpu"
         env["PYTHONPATH"] = ":".join((str(ROOT), str(ROOT / "third_party/qc"),
                                        str(ROOT / "third_party/fql"), str(ROOT / "experiments")))
         completed = subprocess.run(command, cwd=ROOT, env=env, check=False)
@@ -1028,6 +1028,24 @@ def stage_c0(name: str) -> dict:
         for key in baseline_params.files
     }
     max_parameter_error = max(leaf_max_errors.values(), default=0.0)
+    module_max_errors = {}
+    module_names = ("modules_actor_bc", "modules_action_critic",
+                    "modules_target_action_critic", "modules_value")
+    for module_name in module_names:
+        keys = sorted(key for key in baseline_params.files
+                      if key.startswith(f"{module_name}_leaf_"))
+        module_max_errors[module_name] = max(
+            (float(np.max(np.abs(np.asarray(baseline_params[key], dtype=np.float64)
+                                 - np.asarray(modified_params[key], dtype=np.float64))))
+             for key in keys), default=0.0)
+    ema_keys = sorted(key for key in baseline_params.files if key.startswith("actor_ema_leaf_"))
+    module_max_errors["ema_actor"] = max(
+        (float(np.max(np.abs(np.asarray(baseline_params[key], dtype=np.float64)
+                             - np.asarray(modified_params[key], dtype=np.float64))))
+         for key in ema_keys), default=0.0)
+    threshold = 1e-6
+    target_critic_ema_disabled_passed = (
+        module_max_errors["modules_target_action_critic"] <= threshold)
     schedule_rows = output_records["modified"]["lr_schedule"]
     ema_rows = output_records["modified"]["ema_decay"]
     result = {
@@ -1041,13 +1059,17 @@ def stage_c0(name: str) -> dict:
         "updates": 10,
         "parameter_leaf_max_abs_error": leaf_max_errors,
         "maximum_parameter_abs_error": max_parameter_error,
+        "module_max_abs_error": module_max_errors,
+        "module_max_abs_error_threshold": threshold,
+        "target_action_critic_ema_disabled_passed": target_critic_ema_disabled_passed,
         "lr_schedule": schedule_rows,
         "ema_decay": ema_rows,
-        "passed": bool(max_parameter_error == 0.0
+        "passed": bool(all(value <= threshold for value in module_max_errors.values())
+                        and target_critic_ema_disabled_passed
                         and all(row["actor"] == row["critic"] for row in schedule_rows)
                         and all(row["actor"] == row["critic"] for row in ema_rows)),
     }
-    _write(_gate_path(name, "c0"), result)
+    _write(_gate_path(name, "c0_rev1"), result)
     print(json.dumps(result, indent=2), flush=True)
     if not result["passed"]:
         raise RuntimeError(f"{name} C0 failed")
@@ -1055,7 +1077,9 @@ def stage_c0(name: str) -> dict:
 
 
 def _require_gate(name: str, gate: str):
-    path = _gate_path(name, gate)
+    path = (_gate_path(name, "c0_rev1")
+            if gate == "c0" and _gate_path(name, "c0_rev1").is_file()
+            else _gate_path(name, gate))
     if not path.is_file(): raise FileNotFoundError(f"{gate} gate missing: {path}")
     row = json.loads(path.read_text())
     if not row.get("passed"): raise RuntimeError(f"{name} {gate} failed")

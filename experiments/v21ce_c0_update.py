@@ -56,6 +56,13 @@ def main() -> int:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     saved = {f"network_leaf_{index:04d}": np.asarray(jax.device_get(leaf))
              for index, leaf in enumerate(leaves)}
+    module_leaf_counts = {}
+    for module_name in ("modules_actor_bc", "modules_action_critic",
+                        "modules_target_action_critic", "modules_value"):
+        module_leaves = jax.tree_util.tree_leaves(agent.network.params[module_name])
+        module_leaf_counts[module_name] = len(module_leaves)
+        saved.update({f"{module_name}_leaf_{index:04d}": np.asarray(jax.device_get(leaf))
+                      for index, leaf in enumerate(module_leaves)})
     saved.update({f"actor_ema_leaf_{index:04d}": np.asarray(jax.device_get(leaf))
                   for index, leaf in enumerate(actor_ema_leaves)})
     np.savez(args.output, **saved)
@@ -72,6 +79,7 @@ def main() -> int:
         "source_dqc_root": str(root), "seed": args.seed, "updates": args.updates,
         "modified_flags_explicitly_disabled": bool(args.modified),
         "losses": losses, "parameter_leaf_count": len(leaves),
+        "module_leaf_counts": module_leaf_counts,
         "actor_ema_leaf_count": len(actor_ema_leaves),
         "lr_schedule": lr_rows, "ema_decay": ema_rows,
     }

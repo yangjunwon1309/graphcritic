@@ -989,7 +989,7 @@ def stage_c0(name: str) -> dict:
     config["bc_weight_mode"] = flags["agent"].get("bc_weight_mode", "none")
     dataset = Dataset.create(**fields)
     sampler = CSingleDataset(dataset, config, robomimic_absorbing_goals=True)
-    indices = np.asarray(data.valid_idxs[:256], dtype=np.int64)
+    indices = np.asarray(dataset.valid_idxs[:256], dtype=np.int64)
     batch = sampler.sample(256, idxs=indices)
     batch_path = gate_dir / "same_batch.npz"
     batch_arrays = {key: np.asarray(value) for key, value in batch.items() if value is not None}

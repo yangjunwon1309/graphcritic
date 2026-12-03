@@ -171,29 +171,36 @@ def _collect_decisions(x,acts,meta,mean,std,support_chunks,offsets):
 _fit_model_cache={}
 
 def _score_gpu(points,metric,costs,x_gpu,inv_gpu,kappa,agg,device):
-    import torch
-    q=torch.as_tensor(np.asarray(points,np.float64).reshape(-1,23),dtype=torch.float64,device=device)
-    n=len(x_gpu); out=[]
-    xnorm=(x_gpu*x_gpu).sum(dim=1)
+    import jax
+    import jax.numpy as jnp
+    q=jax.device_put(np.asarray(points,np.float64).reshape(-1,23),device)
+    out=[]
+    kernel=_Q_KERNELS[(metric,agg)]
     for a in range(0,len(q),4):
-        qb=q[a:a+4]
-        if metric==1:
-            dist2=(qb*qb).sum(dim=1)[:,None]+xnorm[None,:]-2.0*(qb@x_gpu.T)
-            dist=torch.sqrt(torch.clamp(dist2,min=0.0))*kappa
-        else:
-            delta=qb[:,None,:]-x_gpu[None,:,:]
-            trans=torch.einsum("bni,nij->bnj",delta,inv_gpu)
-            qform=torch.sum(trans*delta,dim=-1)
-            dist=torch.sqrt(torch.clamp(qform,min=0.0))*kappa
-        vals=dist+costs[None,:]
-        if agg=="hard": score=torch.min(vals,dim=1).values
-        else: score=-torch.logsumexp(-BETA*vals,dim=1)/BETA
-        out.append(score.detach().cpu().numpy())
-        if metric==2:
-            del delta,trans,qform
-        else:
-            del dist2
+        value=kernel(q[a:a+4],x_gpu,inv_gpu,costs,jnp.asarray(kappa,dtype=jnp.float64))
+        out.append(np.asarray(jax.device_get(value),np.float64))
     return np.concatenate(out)
+
+def _make_q_kernels():
+    import jax
+    import jax.numpy as jnp
+    def d1hard(q,x,c,k):
+        d2=jnp.sum(q*q,axis=1)[:,None]+jnp.sum(x*x,axis=1)[None,:]-2.0*(q@x.T)
+        return jnp.min(jnp.sqrt(jnp.maximum(d2,0.0))*k+c[None,:],axis=1)
+    def d1soft(q,x,c,k):
+        d2=jnp.sum(q*q,axis=1)[:,None]+jnp.sum(x*x,axis=1)[None,:]-2.0*(q@x.T)
+        v=jnp.sqrt(jnp.maximum(d2,0.0))*k+c[None,:]
+        return -jax.scipy.special.logsumexp(-BETA*v,axis=1)/BETA
+    def d2values(q,x,inv,k):
+        delta=q[:,None,:]-x[None,:,:]
+        trans=jnp.einsum("bni,nij->bnj",delta,inv,optimize=True)
+        return jnp.sqrt(jnp.maximum(jnp.sum(trans*delta,axis=-1),0.0))*k
+    def d2hard(q,x,inv,c,k): return jnp.min(d2values(q,x,inv,k)+c[None,:],axis=1)
+    def d2soft(q,x,inv,c,k): return -jax.scipy.special.logsumexp(-BETA*(d2values(q,x,inv,k)+c[None,:]),axis=1)/BETA
+    return {(1,"hard"):jax.jit(d1hard),(1,"soft"):jax.jit(d1soft),
+            (2,"hard"):jax.jit(d2hard),(2,"soft"):jax.jit(d2soft)}
+
+_Q_KERNELS=_make_q_kernels()
 
 def _summary(outcome,choices,qvalues,decisions,kappas,model,records):
     groups={"overall":list(range(116))}; groups.update({str(t):[i for i,d in enumerate(decisions) if int(d["t"])==t] for t in TARGET_T})
@@ -236,13 +243,15 @@ def offline():
     dec,outcome,choices,scores,records=_collect_decisions(x,acts,meta,mean,std,acts,offsets)
     np.save(OUT/"candidate_success_count.npy",outcome); np.save(OUT/"baseline_choices.npy",choices)
     xgpu=None; invgpu=None; costs_gpu=None
-    import torch
-    if not torch.cuda.is_available(): raise RuntimeError("GPU is required for full-node Q evaluation")
-    device=torch.device("cuda:0"); torch.set_num_threads(4)
-    xgpu=torch.as_tensor(np.asarray(x),dtype=torch.float64,device=device)
-    invgpu=torch.as_tensor(np.asarray(inv),dtype=torch.float64,device=device)
+    import jax
+    jax.config.update("jax_enable_x64",True)
+    devices=jax.devices()
+    if not devices or devices[0].platform not in ("gpu","cuda"): raise RuntimeError(f"GPU is required for full-node Q evaluation: {devices}")
+    device=devices[0]
+    xgpu=jax.device_put(np.asarray(x),device)
+    invgpu=jax.device_put(np.asarray(inv),device)
     costs=np.load(base.GRAPH/"cost_steps.npy",mmap_mode="r",allow_pickle=False)
-    costs_gpu=torch.as_tensor(np.asarray(costs,np.float64),dtype=torch.float64,device=device)
+    costs_gpu=jax.device_put(np.asarray(costs,np.float64),device)
     qvalues={}
     for s in (1,2):
         points=np.asarray(np.load(OUT/f"candidate_s{s}.npy",mmap_mode="r",allow_pickle=False),np.float64).reshape(-1,23)
@@ -250,7 +259,7 @@ def offline():
             for agg in ("hard","soft"):
                 q=_score_gpu(points,d,costs_gpu,xgpu,invgpu,k,agg,device).reshape(116,32)
                 name=f"d{d}_s{s}_{agg}"; np.save(OUT/f"q_{name}.npy",q); qvalues[name]=q
-                del q; torch.cuda.empty_cache()
+                del q
     qsummary=_summary(outcome,choices,qvalues,dec,kappas,model,records)
     jwrite(OUT/"offline_summary.json",qsummary)
     jwrite(OUT/"offline_decisions.json",{"decisions":records,"winner":qsummary["online_winner"]})
@@ -259,7 +268,6 @@ def offline():
 
 def online(step:int):
     import jax
-    import torch
     summary=json.loads((OUT/"offline_summary.json").read_text()); winner=summary["online_winner"]; variant=winner["variant"]
     d,s,agg=variant.split("_"); metric=int(d[1]); successor=int(s[1]);
     qnodes=np.load(OUT/"cache/normalized_obs.npy",mmap_mode="r",allow_pickle=False)
@@ -269,10 +277,12 @@ def online(step:int):
     m=json.loads(META.read_text())
     modelz=np.load(OUT/"cache/s2_ridge.npz",allow_pickle=False)
     kap=np.load(OUT/"cache/kappa.npz",allow_pickle=False); k=float(kap[f"kappa_d{metric}"])
-    device=torch.device("cuda:0"); torch.set_num_threads(4)
-    xg=torch.as_tensor(np.asarray(qnodes),dtype=torch.float64,device=device)
-    ig=torch.as_tensor(np.asarray(inv),dtype=torch.float64,device=device)
-    cg=torch.as_tensor(np.asarray(costs,np.float64),dtype=torch.float64,device=device)
+    jax.config.update("jax_enable_x64",True)
+    devices=jax.devices(); device=devices[0]
+    if device.platform not in ("gpu","cuda"): raise RuntimeError(f"GPU required: {devices}")
+    xg=jax.device_put(np.asarray(qnodes),device)
+    ig=jax.device_put(np.asarray(inv),device)
+    cg=jax.device_put(np.asarray(costs,np.float64),device)
     original=base._candidate_record
     def q_record(actor_info,observation,seed,decision,eval_id,support,previous,*,continuous=False,project=True):
         q_started=time.perf_counter()
@@ -320,7 +330,7 @@ def online(step:int):
     summary_ep={"step":step,"variant":variant,"seed_count":len(rows),"success_count":sum(bool(r["success"]) for r in rows),"success_rate":float(np.mean([bool(r["success"]) for r in rows])),"length_p50":float(np.median([int(r["length"]) for r in rows])),"old_v21s2_rule_success_count":{100000:40,200000:32,300000:24}[step],"old_v21s2_rule_success_rate":{100000:0.8,200000:0.64,300000:0.48}[step],"old_three_checkpoint_average_success_count":32.0}
     jwrite(OUT/f"online/{variant}/step_{step}/summary.json",summary_ep)
     print(json.dumps(summary_ep,indent=2),flush=True)
-    del fields,data,context,support,actor; base._candidate_record=original; jax.clear_caches(); gc.collect(); torch.cuda.empty_cache()
+    del fields,data,context,support,actor; base._candidate_record=original; jax.clear_caches(); gc.collect()
 
 def main():
     if len(sys.argv)<2: raise SystemExit("usage: v21oc_qvariants.py offline|online STEP")

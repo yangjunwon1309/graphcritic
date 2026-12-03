@@ -18,6 +18,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "outputs/robomimic/v21cs"
+REV1_OUT = OUT / "revision1"
 TASK_OUT = {task: ROOT / f"outputs/robomimic/{task}_mh/v21cs" for task in ("can", "square")}
 STEPS = (50_000, 100_000, 150_000, 200_000, 250_000, 300_000)
 EXPECTED_SUBSET_SHA = {
@@ -25,6 +26,11 @@ EXPECTED_SUBSET_SHA = {
     "square": "52be627d2294b28e8137a4d2996db83b0b51164a690b0971bc4647b26bffd515",
 }
 EXPECTED_COMMITS = {"qc": "d2d6234", "fql": "e8cd16e", "dqc": "3e63971"}
+REV1_CRITIC_FILE_SHA = {
+    "graph": "4af38cf4102c758d3743c42192b1dc36903ef09acaecc3ae79a3c579439efea3",
+    "dqc_td": "bf7c315e10c606ba372369230b6304be0adb329dd34a82b5964603fd26cc54e6",
+    "qc": "2a9e28337a50274bc9c8ac359a7800a317baf2024ded9855b46c5053e9d53ff0",
+}
 
 
 def _write(path: Path, value: Any) -> None:
@@ -235,6 +241,100 @@ def gate(out: Path) -> dict:
                         "stopped": bool(bq_processes),
                         "progress": "No process, matching commit, or v21bq output directory found." if not bq_processes and not bq_dirs and not bq_commits else "Existing v2.1bq records preserved."},
               "passed": all(item["passed"] for item in tasks.values())}
+    _write(out / "gates.json", result)
+    return result
+
+
+def revision1_gate(out: Path) -> dict:
+    """Validate only the Square inputs required by the E0a-relaxed rerun."""
+    repos = {
+        "root": (ROOT, "quasi_develop", "c0bd34a"),
+        "qc": (ROOT / "third_party/qc", "graph-critic", "d2d6234"),
+        "fql": (ROOT / "third_party/fql", "", "e8cd16e"),
+        "dqc": (ROOT / "third_party/dqc", "graph-critic", "3e63971"),
+    }
+    start = {}
+    for name, (repo, branch_expected, commit_expected) in repos.items():
+        branch = _git(repo, "branch", "--show-current")
+        head = _git(repo, "rev-parse", "HEAD")
+        clean = not bool(_git(repo, "status", "--porcelain"))
+        ancestor = subprocess.run(
+            ["git", "-C", str(repo), "merge-base", "--is-ancestor", commit_expected, "HEAD"],
+            check=False,
+        ).returncode == 0
+        branch_ok = branch == branch_expected
+        pointer_match = name == "root" or _git(ROOT, "rev-parse", f"HEAD:third_party/{name}") == head
+        exact_head = name == "root" or head.startswith(commit_expected)
+        start[name] = {"branch": branch or "detached", "expected_branch": branch_expected or "detached",
+                       "head": head, "required_commit": commit_expected,
+                       "required_ancestor_present": ancestor, "exact_head_required": name != "root",
+                       "exact_head": exact_head, "clean": clean, "root_pointer_match": pointer_match,
+                       "passed": branch_ok and ancestor and clean and pointer_match and exact_head}
+    gpu = _gpu_compute_processes()
+    start["gpu_compute_processes"] = {"records": gpu, "count": len(gpu), "passed": len(gpu) == 0}
+    start_passed = all(item["passed"] for item in start.values())
+    if not start_passed:
+        result = {"starting_state": start, "passed": False}
+        _write(out / "gates.json", result)
+        return result
+
+    task = _task_inputs("square")
+    graph_dir = Path(task["graph_run_dir"])
+    dqc_dir = Path(task["dqc_td_run_dir"])
+    qc_dir = Path(task["qc_run_dir"])
+    expected_actor_steps = [50_000, 100_000, 200_000]
+    actor_steps_present = [step for step in expected_actor_steps
+                           if task["graph_actor_checkpoints"][str(step)]["exists"]]
+    expected_top3 = [int(row["step"]) for row in task["top3"]]
+    critic_hashes = {
+        "graph": _sha(graph_dir / "params_300000.pkl"),
+        "dqc_td": _sha(dqc_dir / "params_300000.pkl"),
+        "qc": _sha(qc_dir / "params_300000.pkl"),
+    }
+    first_g = TASK_OUT["square"] / "evaluations/G/actor_050000_n32.json"
+    first_g_npz = first_g.with_name(first_g.stem + "_decisions.npz")
+    first_g_record = json.loads(first_g.read_text()) if first_g.is_file() else {}
+    v21e_existing = _existing_g("square", 50_000)
+    e0aprime = {
+        "checkpoint_step": 50_000,
+        "this_run": {key: first_g_record.get(key) for key in
+                     ("success_rate", "success_episode_length_p50", "success_episode_length_mean")},
+        "v21e_existing": {key: v21e_existing.get(key) for key in
+                          ("success_rate", "success_episode_length_p50", "success_episode_length_mean")},
+        "comparison_only": True,
+    }
+    task_passed = bool(
+        task["subset"]["actual_sha256"] == EXPECTED_SUBSET_SHA["square"]
+        and actor_steps_present == expected_actor_steps
+        and expected_top3 == expected_actor_steps
+        and all(critic_hashes[key] == REV1_CRITIC_FILE_SHA[key] for key in critic_hashes)
+        and first_g_record.get("task") == "square" and first_g_record.get("critic") == "G"
+        and first_g_record.get("checkpoint_step") == 50_000 and first_g_record.get("n") == 32
+        and first_g_record.get("episodes") == 50 and first_g_record.get("reset_seed_start") == 1000
+        and first_g_npz.is_file()
+    )
+    square = {**task, "actor_steps_required": expected_actor_steps,
+              "actor_steps_present": actor_steps_present, "actor_top3_steps": expected_top3,
+              "critic_checkpoint_file_sha256": critic_hashes,
+              "critic_checkpoint_file_sha256_expected": REV1_CRITIC_FILE_SHA,
+              "first_run_G_50k_result": str(first_g), "first_run_G_50k_decisions": str(first_g_npz),
+              "first_run_G_50k_record_valid": bool(first_g_record.get("episodes") == 50
+                  and first_g_record.get("reset_seed_start") == 1000 and first_g_record.get("n") == 32),
+              "E0a_prime": e0aprime, "passed": task_passed}
+    old_gates_path = OUT / "gates.json"
+    old_gates = json.loads(old_gates_path.read_text()) if old_gates_path.is_file() else {}
+    unchanged_protocol_gates = {
+        "E0b": bool(old_gates.get("E0b", {}).get("can", {}).get("passed", False)),
+        "E0c": bool(old_gates.get("E0c", {}).get("passed", False)),
+        "E0d": bool(old_gates.get("E0d", {}).get("passed", False)),
+    }
+    unchanged_protocol_gates["passed"] = all(unchanged_protocol_gates.values())
+    result = {"revision": 1, "starting_state": start, "tasks": {"square": square},
+              "E0a_prime": e0aprime,
+              "E0b": old_gates.get("E0b", {}), "E0c": old_gates.get("E0c", {}),
+              "E0d": old_gates.get("E0d", {}),
+              "unchanged_protocol_gates": unchanged_protocol_gates,
+              "passed": bool(task_passed and unchanged_protocol_gates["passed"])}
     _write(out / "gates.json", result)
     return result
 
@@ -569,12 +669,13 @@ def e0c(out: Path) -> dict:
 
 class SwapAgent:
     def __init__(self, graph_agent, critic: str, external_agent=None, q_obs_indices=None,
-                 agreement_agents: dict | None = None):
+                 agreement_agents: dict | None = None, record_agreement: bool = True):
         self.graph_agent = graph_agent
         self.critic = critic
         self.external_agent = external_agent
         self.q_obs_indices = None if q_obs_indices is None else np.asarray(q_obs_indices, dtype=np.int64)
         self.agreement_agents = agreement_agents or {}
+        self.record_agreement = bool(record_agreement)
         self.records: dict[str, list] = {"graph_index": [], "chosen_index": [], "chosen_score": [],
                                          "actions": [], "d_rank": [], "q_rank": [], "d_index": [], "q_index": []}
 
@@ -592,10 +693,10 @@ class SwapAgent:
         obs = np.asarray(jax.device_get(observations), dtype=np.float32).reshape(-1)
         d_scores = None
         q_scores = None
-        if self.critic == "D" or "D" in self.agreement_agents:
+        if self.critic == "D" or (self.record_agreement and "D" in self.agreement_agents):
             d_agent = self.external_agent if self.critic == "D" else self.agreement_agents["D"]
             d_scores = _dqc_score_candidates(d_agent, obs, c, str(d_agent.config["q_agg"]))
-        if self.critic == "Q" or "Q" in self.agreement_agents:
+        if self.critic == "Q" or (self.record_agreement and "Q" in self.agreement_agents):
             qagent = self.external_agent if self.critic == "Q" else self.agreement_agents["Q"]
             qobs = obs if self.q_obs_indices is None else obs[self.q_obs_indices]
             q_scores = _qc_score_candidates(qagent, qobs, c)
@@ -654,34 +755,37 @@ def _score_summary(wrapper: SwapAgent) -> dict:
 
 
 def evaluate_one(task: str, critic: str, step: int, out: Path, *, episodes: int = 50,
-                 seed_start: int = 1000, e0d: bool = False) -> dict:
+                 seed_start: int = 1000, e0d: bool = False,
+                 record_agreement: bool = True, result_dir: Path | None = None,
+                 record_e0a: bool = True, force: bool = False) -> dict:
     import jax
     import jax.numpy as jnp
     from utils.evaluation import evaluate
     from utils.robomimic import make_robomimic_env
 
-    result_dir = TASK_OUT[task] / "evaluations" / critic
+    result_dir = result_dir or (TASK_OUT[task] / "evaluations" / critic)
     result_path = result_dir / f"actor_{step:06d}_n32.json"
     record_path = result_dir / f"actor_{step:06d}_n32_decisions.npz"
-    if not e0d and result_path.is_file():
+    if not e0d and not force and result_path.is_file():
         old = json.loads(result_path.read_text())
         if old.get("task") == task and old.get("critic") == critic and old.get("checkpoint_step") == step \
                 and old.get("critic_checkpoint_step") == 300_000 and old.get("reset_seed_start") == seed_start \
-                and old.get("episodes") == episodes and (critic != "G" or record_path.is_file()):
+                and old.get("episodes") == episodes and old.get("record_agreement", True) == record_agreement \
+                and (critic != "G" or record_path.is_file()):
             return old
 
     # Build graph generator first, then attach D/Q scoring objects. Imports are
     # arranged so the evaluator/environment retain the DQC modules.
     graph_agent, graph_ctx = _load_graph_actor(task, step)
-    d_ctx = _dqc_context(task, "D", 300_000) if (critic == "D" or critic == "G") else None
-    q_ctx = _qc_context(task, 300_000) if (critic == "Q" or (critic == "G" and task == "square")) else None
+    d_ctx = _dqc_context(task, "D", 300_000) if (critic == "D" or (critic == "G" and record_agreement)) else None
+    q_ctx = _qc_context(task, 300_000) if (critic == "Q" or (critic == "G" and task == "square" and record_agreement)) else None
     agreement = {}
-    if critic == "G" and d_ctx is not None:
+    if critic == "G" and record_agreement and d_ctx is not None:
         agreement["D"] = d_ctx["agent"]
-    if critic == "G" and q_ctx is not None:
+    if critic == "G" and record_agreement and q_ctx is not None:
         agreement["Q"] = q_ctx["agent"]
     qmap = None
-    if q_ctx is not None:
+    if q_ctx is not None and (critic == "Q" or record_agreement):
         # G and Q evaluation observations are in DQC order; map explicitly to QC order.
         from v21bl_eval_adapter import flatten_hdf5
         d_obs = np.asarray(graph_ctx["data"].observations, dtype=np.float32)
@@ -693,7 +797,8 @@ def evaluate_one(task: str, critic: str, step: int, out: Path, *, episodes: int 
     elif critic == "Q":
         wrapper = SwapAgent(graph_agent, critic, external_agent=q_ctx["agent"], q_obs_indices=qmap)
     else:
-        wrapper = SwapAgent(graph_agent, critic, agreement_agents=agreement, q_obs_indices=qmap)
+        wrapper = SwapAgent(graph_agent, critic, agreement_agents=agreement, q_obs_indices=qmap,
+                            record_agreement=record_agreement)
 
     subset = ROOT / "outputs/robomimic" / f"{task}_mh/v21/data/gsr_subset.hdf5"
     env = make_robomimic_env(task, seed=0, dataset_type="mh", dataset_path=str(subset))
@@ -721,8 +826,9 @@ def evaluate_one(task: str, critic: str, step: int, out: Path, *, episodes: int 
               "success_episode_length_p50": metrics.get("success_episode_length_p50"),
               "success_episode_length_mean": metrics.get("success_episode_length_mean"),
               "decisions": len(wrapper.records["graph_index"]), "score_agreement": _score_summary(wrapper),
-              "qc_observation_mapping": qmap.tolist() if qmap is not None else None}
-    if critic == "G" and episodes == 50 and seed_start == 1000:
+              "qc_observation_mapping": qmap.tolist() if qmap is not None else None,
+              "record_agreement": record_agreement}
+    if critic == "G" and episodes == 50 and seed_start == 1000 and record_e0a:
         existing = _existing_g(task, step)
         comparisons = {}
         for key in ("success_rate", "success_episode_length_p50", "success_episode_length_mean"):
@@ -776,6 +882,165 @@ def eval_stage(task: str, critic: str, step: int, out: Path) -> dict:
     return evaluate_one(task, critic, step, out)
 
 
+def e0e_one(out: Path, record_agreement: bool) -> dict:
+    """Run the two-episode Square G 50k E0e leg with recording on or off."""
+    gate_path = out / "gates.json"
+    gates = json.loads(gate_path.read_text())
+    if not gates.get("passed", False):
+        raise RuntimeError("G0 revision-1 input gate failed; refusing E0e")
+    label = "record_on" if record_agreement else "record_off"
+    result_dir = out / "e0e" / label
+    result = evaluate_one("square", "G", 50_000, out, episodes=2, seed_start=1000,
+                          e0d=True, record_agreement=record_agreement, record_e0a=False,
+                          result_dir=result_dir, force=True)
+    _write(result_dir / "stage_result.json", result)
+    return result
+
+
+def e0e_compare(out: Path) -> dict:
+    gate_path = out / "gates.json"
+    gates = json.loads(gate_path.read_text())
+    base = out / "e0e"
+    on_path = base / "record_on/actor_050000_n32_decisions.npz"
+    off_path = base / "record_off/actor_050000_n32_decisions.npz"
+    on_json = json.loads((base / "record_on/stage_result.json").read_text())
+    off_json = json.loads((base / "record_off/stage_result.json").read_text())
+    on_actions = np.load(on_path)["actions"].copy()
+    off_actions = np.load(off_path)["actions"].copy()
+    error = float(np.max(np.abs(on_actions - off_actions))) if on_actions.shape == off_actions.shape else float("inf")
+    result = {"task": "square", "critic": "G", "checkpoint_step": 50_000,
+              "episodes": 2, "reset_seeds": [1000, 1001],
+              "recording_on_decisions": int(len(on_actions)),
+              "recording_off_decisions": int(len(off_actions)),
+              "recording_on_successes": int(round(on_json["success_rate"] * 2)),
+              "recording_off_successes": int(round(off_json["success_rate"] * 2)),
+              "actions_shape_on": list(on_actions.shape), "actions_shape_off": list(off_actions.shape),
+              "max_executed_action_difference": error,
+              "passed": bool(on_actions.shape == off_actions.shape and error == 0)}
+    gates["E0e"] = result
+    gates["passed"] = bool(gates.get("passed", False))
+    _write(gate_path, gates)
+    _write(base / "result.json", result)
+    return result
+
+
+def revision1_eval_stage(task: str, critic: str, step: int, out: Path) -> dict:
+    gates = json.loads((out / "gates.json").read_text())
+    if not gates.get("passed", False):
+        raise RuntimeError("G0 revision-1 input gate failed; refusing evaluation")
+    if "E0e" not in gates:
+        raise RuntimeError("E0e must run before revision-1 evaluations")
+    if critic == "D" and not gates.get("E0b", {}).get("can", {}).get("passed", False):
+        raise RuntimeError("E0b failed for Square D; refusing evaluation")
+    if critic == "Q" and (not gates.get("E0c", {}).get("passed", False)
+                           or not gates.get("E0d", {}).get("passed", False)):
+        raise RuntimeError("E0c/E0d failed for Square Q; refusing evaluation")
+    record_agreement = True
+    if critic == "G" and gates.get("E0e", {}).get("passed") is False:
+        record_agreement = False
+    result_dir = out / "evaluations" / task / critic
+    target = result_dir / f"actor_{step:06d}_n32.json"
+    if target.is_file() and critic == "G" and not record_agreement:
+        existing = json.loads(target.read_text())
+        if existing.get("record_agreement", True):
+            archive = out / "intermediate" / "G_recording_on" / target.name
+            archive.parent.mkdir(parents=True, exist_ok=True)
+            target.replace(archive)
+            record_npz = target.with_name(target.stem + "_decisions.npz")
+            if record_npz.is_file():
+                record_npz.replace(archive.with_name(record_npz.name))
+    result = evaluate_one(task, critic, step, out, record_agreement=record_agreement,
+                          result_dir=result_dir, record_e0a=False)
+    result["revision"] = 1
+    result["E0e_recording_gate"] = gates.get("E0e", {}).get("passed")
+    _write(target, result)
+    return result
+
+
+def revision1_summary(out: Path) -> dict:
+    gates = json.loads((out / "gates.json").read_text())
+    steps = (50_000, 100_000, 200_000)
+    rows = {critic: [] for critic in ("G", "D", "Q")}
+    for critic in rows:
+        for step in steps:
+            if critic == "G" and step == 50_000:
+                path = TASK_OUT["square"] / "evaluations/G/actor_050000_n32.json"
+            else:
+                path = out / "evaluations/square" / critic / f"actor_{step:06d}_n32.json"
+            record = json.loads(path.read_text()) if path.is_file() else None
+            valid = bool(record and record.get("task") == "square" and record.get("critic") == critic
+                         and record.get("checkpoint_step") == step and record.get("episodes") == 50
+                         and record.get("reset_seed_start") == 1000 and record.get("n") == 32
+                         and record.get("critic_checkpoint_step") == 300_000)
+            rows[critic].append({"checkpoint_step": step, "path": str(path),
+                                 "valid": valid,
+                                 "success_rate": record.get("success_rate") if valid else None,
+                                 "success_episode_length_p50": record.get("success_episode_length_p50") if valid else None,
+                                 "success_episode_length_mean": record.get("success_episode_length_mean") if valid else None,
+                                 "decisions": record.get("decisions") if valid else None,
+                                 "score_agreement": record.get("score_agreement") if valid else None})
+    table = {}
+    for critic, critic_rows in rows.items():
+        valid_rows = [row for row in critic_rows if row["valid"]]
+        table[critic] = {"checkpoints": critic_rows,
+                         "mean_success_rate": float(np.mean([r["success_rate"] for r in valid_rows])) if valid_rows else None,
+                         "mean_success_episode_length_p50": float(np.mean([r["success_episode_length_p50"] for r in valid_rows
+                             if r["success_episode_length_p50"] is not None])) if any(r["success_episode_length_p50"] is not None for r in valid_rows) else None,
+                         "valid_cells": len(valid_rows)}
+    selection = {"per_checkpoint": {}, "mean_across_50k_100k_200k": {}}
+    for label, key_fraction, key_rank in (("D", "d_argmax_equals_g_fraction", "g_candidate_d_rank_p50"),
+                                          ("Q", "q_argmax_equals_g_fraction", "g_candidate_q_rank_p50")):
+        per = {}
+        for row in rows["G"]:
+            agreement = row.get("score_agreement") or {}
+            per[str(row["checkpoint_step"])] = {
+                "decisions": agreement.get("decisions"),
+                "argmax_equals_g_fraction": agreement.get(key_fraction),
+                "g_candidate_critic_rank_p50": agreement.get(key_rank),
+            }
+        avail_fraction = [v["argmax_equals_g_fraction"] for v in per.values() if v["argmax_equals_g_fraction"] is not None]
+        avail_rank = [v["g_candidate_critic_rank_p50"] for v in per.values() if v["g_candidate_critic_rank_p50"] is not None]
+        selection["per_checkpoint"][label] = per
+        selection["mean_across_50k_100k_200k"][label] = {
+            "argmax_equals_g_fraction": float(np.mean(avail_fraction)) if avail_fraction else None,
+            "g_candidate_critic_rank_p50": float(np.mean(avail_rank)) if avail_rank else None,
+            "available_checkpoints": len(avail_fraction),
+        }
+    result = {"revision": 1, "gates": gates, "square_results": table,
+              "selection_agreement": selection,
+              "comparison_table": {
+                  "Can": {
+                      "BC_N1_v21e": {"success_rate": 0.56, "success_episode_length_p50": 217.0, "cells": 3},
+                      "GSR_N1_v21e": {"success_rate": 0.7333333333, "success_episode_length_p50": 190.3333333, "cells": 3},
+                      "Graph_argmax_N32_v21e": {"success_rate": 0.64, "success_episode_length_p50": 164.5, "cells": 3},
+                      "Graph_selection_N32_v21bl_d": {"success_rate": 0.7533333333, "success_episode_length_p50": 173.3333333, "cells": 3},
+                      "DQC_TD_own_actor_v21bl_d": {"success_rate": 0.6466666667, "success_episode_length_p50": 204.3333333, "cells": 3},
+                      "QC_own_actor_v21bl_d": {"success_rate": None, "success_episode_length_p50": None, "cells": 0},
+                      "FQL_own_actor_v21bl_d": {"success_rate": 0.1666666667, "success_episode_length_p50": 250.3333333, "cells": 3},
+                      "This_run_G": {"success_rate": 0.64, "success_episode_length_p50": 164.5, "cells": 3},
+                      "This_run_D": {"success_rate": 0.6866666667, "success_episode_length_p50": 183.6666667, "cells": 3},
+                      "This_run_Q": {"success_rate": None, "success_episode_length_p50": None, "cells": 0},
+                  },
+                  "Square": {
+                      "BC_N1_v21e": {"success_rate": 0.24, "success_episode_length_p50": 287.1666667, "cells": 3},
+                      "GSR_N1_v21e": {"success_rate": 0.2866666667, "success_episode_length_p50": 233.6666667, "cells": 3},
+                      "Graph_argmax_N32_v21e": {"success_rate": 0.18, "success_episode_length_p50": 243.6666667, "cells": 3},
+                      "Graph_selection_N32_v21bl_d": {"success_rate": 0.34, "success_episode_length_p50": 213.0, "cells": 3},
+                      "DQC_TD_own_actor_v21bl_d": {"success_rate": 0.2466666667, "success_episode_length_p50": 270.0, "cells": 3},
+                      "QC_own_actor_v21bl_d": {"success_rate": 0.0333333333, "success_episode_length_p50": 215.0, "cells": 3},
+                      "FQL_own_actor_v21bl_d": {"success_rate": 0.02, "success_episode_length_p50": 276.75, "cells": 3},
+                      "This_run_G": table["G"]["mean_success_rate"],
+                      "This_run_D": table["D"]["mean_success_rate"],
+                      "This_run_Q": table["Q"]["mean_success_rate"],
+                  },
+              }}
+    for critic in ("G", "D", "Q"):
+        result["comparison_table"]["Square"][f"This_run_{critic}_length_p50"] = table[critic]["mean_success_episode_length_p50"]
+        result["comparison_table"]["Square"][f"This_run_{critic}_cells"] = table[critic]["valid_cells"]
+    _write(out / "summary.json", result)
+    return result
+
+
 def summary(out: Path) -> dict:
     gates = json.loads((out / "gates.json").read_text())
     results = {"tasks": {}, "a1_path": str(out / "a1_training_logs.json"),
@@ -816,7 +1081,9 @@ def summary(out: Path) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("gate", "a1", "e0b", "e0c", "e0d", "eval", "summary"))
+    parser.add_argument("stage", choices=("gate", "a1", "e0b", "e0c", "e0d", "eval", "summary",
+                                           "rev1-gate", "rev1-e0e-on", "rev1-e0e-off", "rev1-e0e-check",
+                                           "rev1-eval", "rev1-summary"))
     parser.add_argument("--output", type=Path, default=OUT)
     parser.add_argument("--task", choices=("can", "square"))
     parser.add_argument("--critic", choices=("G", "D", "Q"))
@@ -824,6 +1091,11 @@ def main() -> int:
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     if args.stage == "gate": result = gate(args.output)
+    elif args.stage == "rev1-gate": result = revision1_gate(args.output)
+    elif args.stage == "rev1-e0e-on": result = e0e_one(args.output, True)
+    elif args.stage == "rev1-e0e-off": result = e0e_one(args.output, False)
+    elif args.stage == "rev1-e0e-check": result = e0e_compare(args.output)
+    elif args.stage == "rev1-summary": result = revision1_summary(args.output)
     elif args.stage == "a1": result = a1(args.output)
     elif args.stage == "e0b":
         if args.task is None: parser.error("e0b requires --task")
@@ -834,6 +1106,10 @@ def main() -> int:
         if args.task is None or args.critic is None or args.step is None:
             parser.error("eval requires --task, --critic, and --step")
         result = eval_stage(args.task, args.critic, args.step, args.output)
+    elif args.stage == "rev1-eval":
+        if args.task is None or args.critic is None or args.step is None:
+            parser.error("rev1-eval requires --task, --critic, and --step")
+        result = revision1_eval_stage(args.task, args.critic, args.step, args.output)
     else: result = summary(args.output)
     print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
     return 0

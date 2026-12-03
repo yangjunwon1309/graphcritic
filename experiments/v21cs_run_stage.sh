@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT=${GRAPHCRITIC_ROOT:-$(cd -- "$SCRIPT_DIR/.." && pwd)}
 PY=$ROOT/.pixi/envs/bench/bin/python
-OUT=$ROOT/outputs/robomimic/v21cs
+OUT=${V21CS_STAGE_OUT:-$ROOT/outputs/robomimic/v21cs}
 
 if [[ $# -lt 2 ]]; then
   echo "usage: $0 STAGE -- COMMAND [ARGS...]" >&2
@@ -27,6 +27,12 @@ for REPO in "$ROOT" "$ROOT/third_party/qc" "$ROOT/third_party/fql" "$ROOT/third_
   git -C "$REPO" status -sb
 done > "$OUT/logs/${STAGE}.clean-start.txt"
 free -b > "$OUT/logs/${STAGE}.free-before.txt"
+GPU_BEFORE=$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits)
+printf '%s\n' "$GPU_BEFORE" > "$OUT/logs/${STAGE}.gpu-before.csv"
+if [[ -n "$GPU_BEFORE" ]]; then
+  echo "GPU compute process present before stage: $GPU_BEFORE" >&2
+  exit 4
+fi
 CAP=$("$PY" "$ROOT/experiments/v20_memory.py" --record "$OUT/logs/memory_caps.jsonl" --print-cap)
 ABORT="$OUT/logs/${STAGE}.memory_abort.json"
 TIME_LOG="$OUT/logs/${STAGE}.time.log"

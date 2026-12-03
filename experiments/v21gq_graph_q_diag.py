@@ -293,7 +293,9 @@ def d2_table(labels,details,r1_only=False):
    elif name=="random":
     val=random_global[ix]; rank=_rank_rows(val)
    else:
-    r0=np.load(OUT/"labels_r0.npy",mmap_mode="r",allow_pickle=False)[ix].astype(bool); index=np.tile(np.arange(32),(len(ix),1)); rank=np.where(r0,index/1000+1,index/1000+17)
+    r0=np.load(OUT/"labels_r0.npy",mmap_mode="r",allow_pickle=False)[ix].astype(bool); index=np.tile(np.arange(32),(len(ix),1)); rank=np.empty_like(index,dtype=np.float64)
+    for ri in range(len(ix)):
+     order=np.lexsort((index[ri],~r0[ri])); rank[ri,order]=np.arange(1,33)
    out[gn][name]=_rank_metrics(rank,y)
  return out
 def d1_table(r0,r1,details):

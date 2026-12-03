@@ -28,6 +28,9 @@ def _summary(values):
 def prepare() -> dict:
     from experiments.v21b_local_rate_graph import _component_distances
 
+    g0_path = GATE_DIR / "g0.json"
+    if not g0_path.is_file() or not json.loads(g0_path.read_text()).get("passed"):
+        raise RuntimeError("G0 must pass before bridge preparation")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     edge_path = GRAPH_DIR / "component_edges_upper.npy"
     if not edge_path.is_file():

@@ -15,7 +15,7 @@ STAGE=$1
 GPU=$2
 shift 2
 [[ "$GPU" == gpu || "$GPU" == cpu ]] || { echo "GPU mode must be gpu or cpu" >&2; exit 2; }
-OUT=$ROOT/outputs/robomimic/square_mh/v21er/wo50
+OUT=$ROOT/outputs/robomimic/square_mh/v21er
 for REPO in "$ROOT" "$ROOT/third_party/qc" "$ROOT/third_party/fql" "$ROOT/third_party/dqc"; do
   if [[ -n $(git -C "$REPO" status --porcelain) ]]; then
     echo "dirty worktree blocks stage: $REPO" >&2

@@ -54,7 +54,7 @@ SETTINGS = {
 def setting_out(name: str) -> Path:
     s = SETTINGS[name]
     parent = "transport_mh" if s["task"] == "transport" else f"{s['task']}_mh"
-    return OUTPUT_ROOT / f"{parent}/{OUTPUT_VERSION}/{s['variant']}"
+    return OUTPUT_ROOT / f"{parent}/{OUTPUT_VERSION}"
 
 
 def _source_graph_run_dir() -> Path:
@@ -75,7 +75,7 @@ def _single_source_run_dir(root: Path) -> Path:
 
 
 def _new_graph_run_dir() -> Path:
-    root = setting_out("square_wo50") / "runs/GRAPH/seed2"
+    root = setting_out("square_wo50") / "wo50/runs/GRAPH/seed2"
     matches = sorted(root.rglob("flags.json")) if root.exists() else []
     if len(matches) != 1:
         raise FileNotFoundError(f"expected one v2.1er GRAPH flags.json under {root}, found {len(matches)}")
@@ -136,7 +136,7 @@ def _seed0_flags_path(name: str, condition: str) -> Path:
 
 
 def _seed_run_root(name: str, condition: str, seed: int = RUN_SEED) -> Path:
-    return setting_out(name) / "runs" / condition / f"seed{int(seed)}"
+    return setting_out(name) / SETTINGS[name]["variant"] / "runs" / condition / f"seed{int(seed)}"
 
 
 def _seed_flags_path(name: str, condition: str, seed: int) -> Path:
@@ -1273,7 +1273,7 @@ def stage_train(name: str, condition: str) -> dict:
     record.update({"setting": name, "condition": condition, "expected_output_root": str(root),
                    "source_flags_sha256": _sha256(_seed_flags_path(name, condition, RUN_SEED)),
                    "training_wall_started_unix": time.time()})
-    _write(out / "runs" / condition / f"seed{RUN_SEED}_command.json", record)
+    _write(root.parent / f"seed{RUN_SEED}_command.json", record)
     print(json.dumps({"stage": "train", "setting": name, "condition": condition,
                       "run_group": _load_flags(_seed_flags_path(name, condition, RUN_SEED))["run_group"],
                       "seed": RUN_SEED, "eval_interval": record["training_eval_interval"], "offline_steps": 300000,
@@ -1290,11 +1290,11 @@ def stage_train(name: str, condition: str) -> dict:
     record["training_wall_seconds"] = wall
     record["training_exit_code"] = int(completed.returncode)
     record["training_wall_finished_unix"] = time.time()
-    _write(out / "runs" / condition / f"seed{RUN_SEED}_command.json", record)
+    _write(root.parent / f"seed{RUN_SEED}_command.json", record)
     jax.clear_caches()
     return {"setting": name, "condition": condition, "wall_seconds": wall,
             "exit_code": int(completed.returncode),
-            "command_record": str(out / "runs" / condition / f"seed{RUN_SEED}_command.json")}
+            "command_record": str(root.parent / f"seed{RUN_SEED}_command.json")}
 
 
 def stage_verify_train(name: str, condition: str) -> dict:
@@ -1303,7 +1303,7 @@ def stage_verify_train(name: str, condition: str) -> dict:
     import jax
     run_dir = _new_graph_run_dir()
     flags = _load_flags(run_dir / "flags.json")
-    command_record = json.loads((setting_out(name) / "runs" / condition / f"seed{RUN_SEED}_command.json").read_text())
+    command_record = json.loads((_seed_run_root(name, condition).parent / f"seed{RUN_SEED}_command.json").read_text())
     baseline = _load_flags(_seed_flags_path(name, condition, RUN_SEED))
     checkpoint_hashes = {}
     checkpoint_sizes = {}
@@ -1390,7 +1390,7 @@ def stage_verify_train(name: str, condition: str) -> dict:
                              and set(source_losses) == {str(x) for x in STEPS})}
     _write(_gate_path(name, f"verify_train_{condition.lower()}"), result)
     # Stable record used by G4 and the report.
-    _write(setting_out(name) / "runs" / condition / f"seed{RUN_SEED}" / "train_record.json", result)
+    _write(_seed_run_root(name, condition) / "train_record.json", result)
     print(json.dumps(result, indent=2), flush=True)
     if not result["passed"]: raise RuntimeError(f"{name}/{condition}: training verification failed")
     return result
@@ -1520,7 +1520,7 @@ def stage_g4(name: str) -> dict:
     old_critic_agent = _restore(actor_run, critic_context["template"], 300_000)
     old_critic_hash = _tree_sha256(old_critic_agent.network.params["modules_action_critic"])
     critic_file = graph_run / "params_300000.pkl"
-    train_record = json.loads((setting_out(name) / "runs/GRAPH" / f"seed{RUN_SEED}" / "train_record.json").read_text())
+    train_record = json.loads((_seed_run_root(name, "GRAPH", RUN_SEED) / "train_record.json").read_text())
     expected_file_hash = train_record["checkpoint_sha256"]["300000"]
     expected_tree_hash = train_record["checkpoint_module_tree_sha256"]["300000"]["critic_raw"]
     source_g4 = json.loads((ROOT / "outputs/robomimic/square_mh/v21s2/wo50/gates/g4.json").read_text())
@@ -1722,7 +1722,7 @@ def stage_select(name: str) -> dict:
         screen_resources = json.loads((out / "eval/screen/resources.json").read_text())
         square_train = {}
         for condition in ("BC", "GRAPH"):
-            command_path = out / "runs" / condition / f"seed{RUN_SEED}_command.json"
+            command_path = out / SETTINGS[name]["variant"] / "runs" / condition / f"seed{RUN_SEED}_command.json"
             square_train[condition] = json.loads(command_path.read_text())["training_wall_seconds"]
         square_screen_rate = float(screen_resources["episodes_per_second"])
         if square_screen_rate <= 0:
@@ -1832,6 +1832,7 @@ def main() -> int:
     elif args.stage in ("prepare", "e0"):
         from experiments import v21er_edge_data
         result = v21er_edge_data.prepare() if args.stage == "prepare" else v21er_edge_data.check_e0()
+        print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False), flush=True)
     elif args.stage == "c0": result = stage_c0(args.setting)
     elif args.stage == "train":
         if args.condition is None: parser.error("train requires --condition")

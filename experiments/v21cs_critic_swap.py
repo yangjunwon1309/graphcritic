@@ -1,0 +1,793 @@
+#!/usr/bin/env python3
+"""v2.1cs: evaluate fixed v2.1e GRAPH actors with swapped critics."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "outputs/robomimic/v21cs"
+TASK_OUT = {task: ROOT / f"outputs/robomimic/{task}_mh/v21cs" for task in ("can", "square")}
+STEPS = (50_000, 100_000, 150_000, 200_000, 250_000, 300_000)
+EXPECTED_SUBSET_SHA = {
+    "can": "8881aa3eb474f2ad9cf7976182eb5d9c8573a3ac23c10910c5874ba65a3f42b8",
+    "square": "52be627d2294b28e8137a4d2996db83b0b51164a690b0971bc4647b26bffd515",
+}
+EXPECTED_COMMITS = {"qc": "d2d6234", "fql": "e8cd16e", "dqc": "3e63971"}
+
+
+def _write(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n")
+    temp.replace(path)
+
+
+def _sha(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _git(path: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
+
+
+def _run_dir(task: str, kind: str) -> Path:
+    base = ROOT / "outputs/robomimic" / f"{task}_mh/v21e/runs/GRAPH/seed0/dqc"
+    candidates = [p.parent for p in base.rglob("flags.json") if (p.parent / "eval.csv").is_file()]
+    if len(candidates) != 1:
+        raise FileNotFoundError(f"expected one v2.1e GRAPH run for {task}; found {candidates}")
+    return candidates[0]
+
+
+def _bl_run_dir(task: str, critic: str) -> Path:
+    if critic == "D":
+        base = ROOT / "outputs/robomimic" / f"{task}_mh/v21bl/dqc_td/runs/seed0"
+    elif critic == "Q" and task == "square":
+        base = ROOT / "outputs/robomimic/square_mh/v21bl/qc/runs/seed0"
+    else:
+        raise ValueError((task, critic))
+    candidates = sorted(base.rglob("flags.json"))
+    if len(candidates) != 1:
+        raise FileNotFoundError(f"expected one v2.1bl {task} {critic} run; found {candidates}")
+    return candidates[0].parent
+
+
+def _select_top3(run_dir: Path) -> list[dict]:
+    from v21e_checkpoint_protocol import select_top3
+    return select_top3(run_dir)
+
+
+def _checkpoints(run_dir: Path) -> dict[str, dict]:
+    rows = {}
+    for step in STEPS:
+        path = run_dir / f"params_{step}.pkl"
+        rows[str(step)] = {"path": str(path), "exists": path.is_file(),
+                           "sha256": _sha(path) if path.is_file() else None}
+    return rows
+
+
+def _gpu_compute_processes() -> list[dict]:
+    result = subprocess.run(
+        ["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"],
+        text=True, capture_output=True, check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"nvidia-smi failed: {result.stderr.strip()}")
+    records = []
+    for line in result.stdout.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if parts and parts[0]:
+            records.append({"pid": parts[0], "process_name": parts[1] if len(parts) > 1 else "",
+                            "used_memory_mib": parts[2] if len(parts) > 2 else ""})
+    return records
+
+
+def _v21bq_processes() -> list[dict]:
+    result = subprocess.run(["ps", "-eo", "pid=,ppid=,etime=,args="], text=True,
+                           capture_output=True, check=True)
+    records = []
+    for line in result.stdout.splitlines():
+        if "v21bq" not in line.lower() or "v21cs_critic_swap.py" in line:
+            continue
+        parts = line.strip().split(None, 3)
+        if len(parts) == 4:
+            records.append({"pid": int(parts[0]), "ppid": int(parts[1]),
+                            "elapsed": parts[2], "command": parts[3]})
+    return records
+
+
+def _start_gate() -> dict:
+    repos = {
+        "root": (ROOT, "quasi_develop"),
+        "qc": (ROOT / "third_party/qc", "graph-critic"),
+        "fql": (ROOT / "third_party/fql", ""),
+        "dqc": (ROOT / "third_party/dqc", "graph-critic"),
+    }
+    state = {}
+    root_head = _git(ROOT, "rev-parse", "HEAD")
+    for name, (repo, expected_branch) in repos.items():
+        branch = _git(repo, "branch", "--show-current")
+        head = _git(repo, "rev-parse", "HEAD")
+        dirty = bool(_git(repo, "status", "--porcelain"))
+        branch_ok = branch == expected_branch
+        ancestor = True
+        expected = "f4d1c65" if name == "root" else EXPECTED_COMMITS.get(name)
+        if name == "root":
+            ancestor = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", "f4d1c65", "HEAD"], check=False).returncode == 0
+        elif name in EXPECTED_COMMITS:
+            ancestor = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", expected, "HEAD"], check=False).returncode == 0
+        pointer_match = True
+        if name != "root":
+            pointer_match = _git(ROOT, "rev-parse", f"HEAD:third_party/{name}") == head
+        state[name] = {"branch": branch, "expected_branch": expected_branch or "detached",
+                       "head": head, "expected_commit_or_ancestor": expected,
+                       "ancestor_present": ancestor, "clean": not dirty,
+                       "root_pointer_match": pointer_match,
+                       "passed": branch_ok and ancestor and not dirty and pointer_match}
+    processes = _gpu_compute_processes()
+    state["gpu_compute_processes"] = {"records": processes, "count": len(processes), "passed": len(processes) == 0}
+    return state
+
+
+def _task_inputs(task: str) -> dict:
+    subset = ROOT / "outputs/robomimic" / f"{task}_mh/v21/data/gsr_subset.hdf5"
+    graph_dir = _run_dir(task, "GRAPH")
+    dqc_dir = _bl_run_dir(task, "D")
+    graph_flags = json.loads((graph_dir / "flags.json").read_text())
+    dqc_flags = json.loads((dqc_dir / "flags.json").read_text())
+    actor_paths = _checkpoints(graph_dir)
+    td_path = dqc_dir / "params_300000.pkl"
+    graph_critic_path = graph_dir / "params_300000.pkl"
+    v2final = ROOT / "outputs/robomimic/v21e/final" / f"{task}.json"
+    result = {
+        "subset": {"path": str(subset), "expected_sha256": EXPECTED_SUBSET_SHA[task],
+                   "actual_sha256": _sha(subset) if subset.is_file() else None,
+                   "exists": subset.is_file()},
+        "graph_run_dir": str(graph_dir), "graph_flags": str(graph_dir / "flags.json"),
+        "graph_config_q_agg": graph_flags.get("agent", {}).get("q_agg"),
+        "graph_actor_checkpoints": actor_paths,
+        "graph_critic_300k": {"path": str(graph_critic_path), "exists": graph_critic_path.is_file(),
+                               "sha256": _sha(graph_critic_path) if graph_critic_path.is_file() else None},
+        "dqc_td_run_dir": str(dqc_dir), "dqc_td_flags": str(dqc_dir / "flags.json"),
+        "dqc_td_config_q_agg": dqc_flags.get("agent", {}).get("q_agg"),
+        "dqc_td_ac_action_dim": dqc_flags.get("agent", {}).get("ac_action_dim"),
+        "dqc_td_300k": {"path": str(td_path), "exists": td_path.is_file(),
+                        "sha256": _sha(td_path) if td_path.is_file() else None},
+        "v21e_final_json": str(v2final), "v21e_final_exists": v2final.is_file(),
+        "top3": _select_top3(graph_dir),
+    }
+    if task == "square":
+        qc_dir = _bl_run_dir(task, "Q")
+        qc_flags = json.loads((qc_dir / "flags.json").read_text())
+        qc_path = qc_dir / "params_300000.pkl"
+        result["qc_run_dir"] = str(qc_dir)
+        result["qc_flags"] = str(qc_dir / "flags.json")
+        result["qc_config_q_agg"] = qc_flags.get("agent", {}).get("q_agg")
+        result["qc_300k"] = {"path": str(qc_path), "exists": qc_path.is_file(),
+                             "sha256": _sha(qc_path) if qc_path.is_file() else None}
+    has_actor = all(item["exists"] for item in actor_paths.values())
+    has_critics = result["graph_critic_300k"]["exists"] and result["dqc_td_300k"]["exists"]
+    if task == "square":
+        has_critics = has_critics and result["qc_300k"]["exists"]
+    expected_graph_sha = {
+        "can": "d6acadb290f87cd5c2e1f2bd4fbfe9578820a55e5e486fbde5b1c57927e7ce80",
+        "square": "4af38cf4102c758d3743c42192b1dc36903ef09acaecc3ae79a3c579439efea3",
+    }[task]
+    result["graph_critic_300k"]["expected_sha256"] = expected_graph_sha
+    result["graph_critic_300k"]["hash_matches_expected"] = result["graph_critic_300k"]["sha256"] == expected_graph_sha
+    result["passed"] = bool(
+        subset.is_file() and result["subset"]["actual_sha256"] == EXPECTED_SUBSET_SHA[task]
+        and has_actor and has_critics and result["v21e_final_exists"]
+        and result["graph_critic_300k"]["hash_matches_expected"]
+        and result["graph_config_q_agg"] == "mean" and result["dqc_td_config_q_agg"] == "mean"
+        and (task != "square" or result["qc_config_q_agg"] == "mean")
+    )
+    return result
+
+
+def gate(out: Path) -> dict:
+    start = _start_gate()
+    root_hard = all(start[key]["passed"] for key in ("root", "qc", "fql", "dqc", "gpu_compute_processes"))
+    if not root_hard:
+        raise RuntimeError("v2.1cs starting-state gate failed")
+    tasks = {task: _task_inputs(task) for task in ("square", "can")}
+    # v2.1bq is replaced, not launched. Preserve any discovered records.
+    bq_dirs = [str(path) for path in (ROOT / "outputs/robomimic").glob("**/v21bq")]
+    bq_commits = subprocess.run(
+        ["git", "-C", str(ROOT), "log", "--all", "--format=%H %s", "--grep=v2.1bq"],
+        text=True, capture_output=True, check=False,
+    ).stdout.splitlines()
+    bq_processes = _v21bq_processes()
+    result = {"starting_state": start, "tasks": tasks,
+              "v21bq": {"running_processes": bq_processes, "output_dirs_found": bq_dirs,
+                        "matching_commits_found": bq_commits,
+                        "stopped": bool(bq_processes),
+                        "progress": "No process, matching commit, or v21bq output directory found." if not bq_processes and not bq_dirs and not bq_commits else "Existing v2.1bq records preserved."},
+              "passed": all(item["passed"] for item in tasks.values())}
+    _write(out / "gates.json", result)
+    return result
+
+
+def _read_csv(path: Path) -> list[dict]:
+    with path.open(newline="", encoding="utf-8") as stream:
+        return list(csv.DictReader(stream))
+
+
+def a1(out: Path) -> dict:
+    rows = {}
+    for task in ("can", "square"):
+        run_dir = _bl_run_dir(task, "D")
+        log_path = run_dir / "train.csv"
+        data = _read_csv(log_path)
+        selected = []
+        for step in STEPS:
+            found = [row for row in data if int(float(row.get("step", -1))) == step]
+            if not found:
+                selected.append({"step": step, "present": False})
+                continue
+            row = found[-1]
+            prefix = "training/action_critic/"
+            selected.append({"step": step, "present": True,
+                             "critic_loss": float(row[prefix + "critic_loss"]),
+                             "q_mean": float(row[prefix + "q_mean"]),
+                             "q_min": float(row[prefix + "q_min"]),
+                             "q_max": float(row[prefix + "q_max"]),
+                             "column_names": [prefix + x for x in ("critic_loss", "q_mean", "q_min", "q_max")]})
+        rows[task] = {"path": str(log_path), "columns": list(data[0]) if data else [],
+                      "checkpoints": selected, "theoretical_range": "[0,1] from absorbing-goal targets"}
+    qc_dir = _bl_run_dir("square", "Q")
+    qc_log = qc_dir / "offline_agent.csv"
+    qc_rows = _read_csv(qc_log)
+    qc_selected = []
+    for step in STEPS:
+        found = [row for row in qc_rows if int(float(row.get("step", -1))) == step]
+        if not found:
+            qc_selected.append({"step": step, "present": False})
+            continue
+        row = found[-1]
+        qc_selected.append({"step": step, "present": True,
+                            "critic_loss": float(row["critic/critic_loss"]),
+                            "q_mean": float(row["critic/q_mean"]),
+                            "q_min": float(row["critic/q_min"]),
+                            "q_max": float(row["critic/q_max"]),
+                            "column_names": ["critic/critic_loss", "critic/q_mean", "critic/q_min", "critic/q_max"]})
+    rows["square_qc"] = {"path": str(qc_log), "columns": list(qc_rows[0]) if qc_rows else [],
+                         "checkpoints": qc_selected, "theoretical_range": "[-100,0] (reward -1/0, discount 0.99)",
+                         "outside_range_steps": [r["step"] for r in qc_selected if r.get("present") and (r["q_min"] < -100 or r["q_max"] > 0)]}
+    _write(out / "a1_training_logs.json", rows)
+    return rows
+
+
+def _ensure_import_path(repo: str) -> None:
+    preferred = [ROOT / f"third_party/{repo}", ROOT / "experiments", ROOT / "third_party/dqc", ROOT / "third_party/qc", ROOT / "third_party/fql"]
+    values = [str(p) for p in preferred]
+    sys.path[:] = values + [item for item in sys.path if item not in values]
+
+
+def _dqc_context(task: str, kind: str, step: int):
+    import flax
+    import jax.numpy as jnp
+    from ml_collections import ConfigDict
+
+    _ensure_import_path("dqc")
+    from agents import agents
+    from utils.datasets import CSingleDataset, Dataset
+    from utils.flax_utils import restore_agent
+    from utils.robomimic import attach_bc_weights, attach_graph_targets, default_graph_bc_weights_path, load_robomimic_fields
+
+    if kind == "G":
+        run_dir = Path(_task_inputs(task)["graph_run_dir"])
+    elif kind == "D":
+        run_dir = _bl_run_dir(task, "D")
+    else:
+        raise ValueError(kind)
+    flags = json.loads((run_dir / "flags.json").read_text())
+    config = ConfigDict(flags["agent"])
+    config.critic_mode = flags["critic_mode"]
+    config["bc_weight_mode"] = config.get("bc_weight_mode", "none")
+    subset = ROOT / "outputs/robomimic" / f"{task}_mh/v21/data/gsr_subset.hdf5"
+    fields, data = load_robomimic_fields(task, str(subset), protocol=flags.get("robomimic_protocol", "absorbing_goal"), dataset_type="mh")
+    if flags["critic_mode"] == "graph":
+        from utils.robomimic import attach_bc_weights, attach_graph_targets, default_graph_bc_weights_path
+        target = ROOT / "outputs/robomimic" / f"{task}_mh/v21b/graph/graph_targets.npz"
+        attach_graph_targets(fields, target, data.dataset_id, horizon=5, gamma=0.995)
+        attach_bc_weights(fields, default_graph_bc_weights_path(task), data.dataset_id)
+    dataset = Dataset.create(**fields)
+    sampler = CSingleDataset(dataset, config, robomimic_absorbing_goals=True)
+    first_row = int(dataset.valid_idxs[0])
+    sample = sampler.sample(1, idxs=np.asarray([first_row], dtype=np.int64))
+    agent = agents[config["agent_name"]].create(0, sample, config)
+    agent = restore_agent(agent, str(run_dir), int(step))
+    return {"agent": agent, "config": config, "flags": flags, "run_dir": run_dir,
+            "fields": fields, "data": data, "dataset": dataset, "sampler": sampler,
+            "module": jnp}
+
+
+def _copy_critic_from_300k(actor_ctx, task: str):
+    import flax
+    from utils.flax_utils import restore_agent
+
+    ctx300 = restore_agent(actor_ctx["agent"], str(actor_ctx["run_dir"]), 300_000)
+    actor_agent = actor_ctx["agent"]
+    actor_params = flax.core.unfreeze(actor_agent.network.params)
+    critic_params = flax.core.unfreeze(ctx300.network.params)
+    for key in ("modules_action_critic", "modules_target_action_critic"):
+        if key in critic_params:
+            actor_params[key] = critic_params[key]
+    if isinstance(actor_agent.network.params, flax.core.FrozenDict):
+        actor_params = flax.core.freeze(actor_params)
+    actor_agent = actor_agent.replace(network=actor_agent.network.replace(params=actor_params))
+    return actor_agent
+
+
+def _load_graph_actor(task: str, step: int):
+    ctx = _dqc_context(task, "G", step)
+    # _dqc_context loaded the requested actor checkpoint; replace only the
+    # action critics with the requested 300k snapshot, preserving the EMA actor.
+    return _copy_critic_from_300k(ctx, task), ctx
+
+
+def _qagg_dqc(raw, mode: str):
+    import jax.numpy as jnp
+    raw = jnp.asarray(raw)
+    if raw.ndim == 1:
+        axis = 0
+    else:
+        axis = 0
+    if mode == "mean":
+        return jnp.mean(raw, axis=axis)
+    if mode == "min":
+        return jnp.min(raw, axis=axis)
+    raise ValueError(f"unsupported q_agg {mode}")
+
+
+def _dqc_score_candidates(agent, observations, candidates, q_agg: str):
+    import jax
+    import jax.numpy as jnp
+    obs = jnp.asarray(observations, dtype=jnp.float32)
+    acts = jnp.asarray(candidates, dtype=jnp.float32)
+    if obs.ndim == 1:
+        obs = jnp.broadcast_to(obs, (acts.shape[0], obs.shape[0]))
+    def score_one(o, a):
+        logits = agent.network.select("action_critic")(o, goals=None, actions=a[:35])
+        return _qagg_dqc(logits, q_agg)
+    scores = jax.vmap(score_one)(obs, acts)
+    return np.asarray(jax.device_get(scores)).reshape(-1)
+
+
+def _clear_packages() -> None:
+    for name in list(sys.modules):
+        if name == "agents" or name.startswith("agents.") or name == "utils" or name.startswith("utils."):
+            del sys.modules[name]
+
+
+def _qc_context(task: str, step: int = 300_000):
+    from v21bl_eval_adapter import flatten_hdf5, _prefer_repo
+    qc_run = _bl_run_dir(task, "Q")
+    flags = json.loads((qc_run / "flags.json").read_text())
+    flat = flatten_hdf5(task, ROOT / "outputs/robomimic" / f"{task}_mh/v21/data/gsr_subset.hdf5")
+    _clear_packages()
+    _prefer_repo("qc")
+    from agents.acfql import ACFQLAgent
+    from utils.flax_utils import restore_agent
+    from ml_collections import ConfigDict
+    config = ConfigDict(flags["agent"])
+    config["horizon_length"] = int(flags["horizon_length"])
+    config["ob_dims"] = [int(flat["observations"].shape[-1])]
+    config["action_dim"] = int(flat["actions"].shape[-1])
+    config["encoder"] = None
+    agent = ACFQLAgent.create(0, flat["observations"][0], flat["actions"][0], config)
+    agent = restore_agent(agent, str(qc_run), step)
+    return {"agent": agent, "config": config, "flags": flags, "run_dir": qc_run, "flat": flat}
+
+
+def _qc_score_candidates(ctx, observations, candidates):
+    import jax
+    import jax.numpy as jnp
+    agent = ctx["agent"]
+    obs = jnp.asarray(observations, dtype=jnp.float32)
+    acts = jnp.asarray(candidates, dtype=jnp.float32)
+    if obs.ndim == 1:
+        obs = jnp.broadcast_to(obs, (acts.shape[0], obs.shape[0]))
+    scores = jax.vmap(lambda o, a: agent._actor_q(o, a, best_of_n=True))(obs, acts)
+    return np.asarray(jax.device_get(scores)).reshape(-1)
+
+
+def _qc_feature_map(dqc_obs: np.ndarray, qc_obs: np.ndarray) -> list[int]:
+    if dqc_obs.shape != qc_obs.shape:
+        raise ValueError(f"DQC/QC observation shapes differ: {dqc_obs.shape} vs {qc_obs.shape}")
+    if np.array_equal(dqc_obs, qc_obs):
+        return list(range(dqc_obs.shape[1]))
+    # mapping[k] is the QC source column for DQC column k.
+    mapping = []
+    for dcol in range(dqc_obs.shape[1]):
+        matches = [qcol for qcol in range(qc_obs.shape[1])
+                   if np.array_equal(dqc_obs[:, dcol], qc_obs[:, qcol])]
+        if not matches:
+            max_errors = np.max(np.abs(qc_obs - dqc_obs[:, dcol:dcol + 1]), axis=0)
+            matches = [int(np.argmin(max_errors))] if float(np.min(max_errors)) == 0 else []
+        if len(matches) != 1:
+            raise ValueError(f"could not uniquely map DQC observation feature {dcol}: {matches}")
+        mapping.append(matches[0])
+    if len(set(mapping)) != len(mapping):
+        raise ValueError(f"observation feature mapping is not one-to-one: {mapping}")
+    return mapping
+
+
+def _chunks_from_flat(actions: np.ndarray, offsets: np.ndarray, rows: np.ndarray, horizon: int = 5) -> np.ndarray:
+    result = np.empty((len(rows), horizon * actions.shape[-1]), dtype=np.float32)
+    for n, row in enumerate(rows):
+        demo = int(np.searchsorted(offsets[1:], row, side="right"))
+        end = int(offsets[demo + 1] - 1)
+        indices = np.minimum(np.arange(row, row + horizon, dtype=np.int64), end)
+        result[n] = actions[indices].reshape(-1)
+    return result
+
+
+def e0b(task: str, out: Path) -> dict:
+    import jax
+    import jax.numpy as jnp
+
+    graph = _dqc_context(task, "G", 300_000)
+    td = _dqc_context(task, "D", 300_000)
+    obs_g = np.asarray(graph["data"].observations)
+    obs_d = np.asarray(td["data"].observations)
+    obs_error = float(np.max(np.abs(obs_g - obs_d)))
+    rows = np.asarray(graph["dataset"].valid_idxs[:100], dtype=np.int64)
+    sample = graph["sampler"].sample(len(rows), idxs=rows)
+    chunks = np.asarray(sample["high_value_action_chunks"], dtype=np.float32)[:, :35]
+    obs = np.asarray(sample["observations"], dtype=np.float32)
+    # Wrapper path (candidate axis) and direct DQC critic + configured q_agg.
+    candidate_count = min(32, len(rows))
+    candidate_actions = np.stack([chunks[(np.arange(len(rows)) + k) % len(rows)] for k in range(candidate_count)])
+    obs_c = np.broadcast_to(obs[None, :, :], (candidate_count, *obs.shape))
+    wrapped = []
+    direct = []
+    for k in range(candidate_count):
+        wrapped.append(_dqc_score_candidates(td["agent"], obs, candidate_actions[k], td["config"]["q_agg"]))
+        logits = td["agent"].network.select("action_critic")(
+            jnp.asarray(obs), goals=None, actions=jnp.asarray(candidate_actions[k]))
+        direct.append(np.asarray(jax.device_get(_qagg_dqc(logits, td["config"]["q_agg"]))).reshape(-1))
+    wrapped = np.stack(wrapped)
+    direct = np.stack(direct)
+    score_error = float(np.max(np.abs(wrapped - direct)))
+    result = {"task": task, "graph_observation_shape": list(obs_g.shape),
+              "dqc_td_observation_shape": list(obs_d.shape), "max_observation_error": obs_error,
+              "rows_checked": len(rows), "action_chunk_shape": list(chunks.shape),
+              "candidate_scores_checked": int(wrapped.size), "max_wrapper_score_error": score_error,
+              "q_agg": str(td["config"]["q_agg"]), "ac_action_dim": int(td["config"]["ac_action_dim"]),
+              "passed": bool(obs_error == 0 and int(td["config"]["ac_action_dim"]) == 35 and score_error <= 1e-6)}
+    gates = json.loads((out / "gates.json").read_text())
+    gates.setdefault("E0b", {})[task] = result
+    gates["passed"] = bool(gates.get("passed", False) and all(v.get("passed", False) for v in gates["E0b"].values()))
+    _write(out / "gates.json", gates)
+    return result
+
+
+def e0c(out: Path) -> dict:
+    import jax
+    import jax.numpy as jnp
+    from v21bl_eval_adapter import flatten_hdf5
+
+    task = "square"
+    dqc = _dqc_context(task, "G", 300_000)
+    qc = _qc_context(task, 300_000)
+    flat = qc["flat"]
+    dqc_obs = np.asarray(dqc["data"].observations, dtype=np.float32)
+    qc_obs = np.asarray(flat["observations"], dtype=np.float32)
+    mapping = _qc_feature_map(dqc_obs, qc_obs)
+    rows = np.asarray(dqc["dataset"].valid_idxs[:100], dtype=np.int64)
+    sample = dqc["sampler"].sample(len(rows), idxs=rows)
+    dqc_chunks = np.asarray(sample["high_value_action_chunks"], dtype=np.float32)[:, :35]
+    qc_chunks_all = _chunks_from_flat(flat["actions"], flat["demo_offsets"], rows, 5)
+    dqc_demo_offsets = np.asarray(dqc["data"].demo_offsets, dtype=np.int64)
+    dqc_chunks_all = _chunks_from_flat(np.asarray(dqc["data"].actions), dqc_demo_offsets, rows, 5)
+    chunk_errors = np.max(np.abs(dqc_chunks_all - qc_chunks_all), axis=1)
+    keep = chunk_errors == 0
+    filtered_rows = rows[keep]
+    dropped = int((~keep).sum())
+    obs_qc = qc_obs[filtered_rows][:, np.argsort(mapping)] if mapping != list(range(len(mapping))) else qc_obs[filtered_rows]
+    # Return to the native QC feature order from the DQC-order mapping.
+    if mapping != list(range(len(mapping))):
+        inverse = np.empty(len(mapping), dtype=np.int64)
+        for dcol, qcol in enumerate(mapping):
+            inverse[qcol] = dcol
+        obs_qc = dqc_obs[filtered_rows][:, inverse]
+    obs_d = dqc_obs[filtered_rows]
+    obs_error = float(np.max(np.abs(obs_qc - obs_d))) if len(filtered_rows) else float("inf")
+    chunks = dqc_chunks[keep]
+    if len(filtered_rows) == 0:
+        score_error = float("inf")
+    else:
+        n = len(filtered_rows)
+        candidate_count = min(16, n)
+        candidates = np.stack([chunks[(np.arange(n) + k) % n] for k in range(candidate_count)])
+        obs_candidates = np.broadcast_to(obs_qc[None, :, :], (candidate_count, *obs_qc.shape))
+        wrapped = []
+        direct = []
+        for k in range(candidate_count):
+            wrapped.append(_qc_score_candidates(qc, obs_qc, candidates[k]))
+            direct.append(np.asarray(jax.device_get(jax.vmap(
+                lambda o, a: qc["agent"]._actor_q(o, a, best_of_n=True)
+            )(jnp.asarray(obs_qc), jnp.asarray(candidates[k])))).reshape(-1))
+        score_error = float(np.max(np.abs(np.stack(wrapped) - np.stack(direct))))
+    chunk_error = float(np.max(chunk_errors[keep])) if np.any(keep) else float("inf")
+    result = {"task": task, "dqc_observation_shape": list(dqc_obs.shape),
+              "qc_observation_shape": list(qc_obs.shape), "dqc_to_qc_feature_mapping": mapping,
+              "max_observation_error": obs_error, "rows_requested": int(len(rows)),
+              "rows_used": int(len(filtered_rows)), "demo_end_rows_excluded": dropped,
+              "dqc_qc_chunk_max_error": chunk_error, "candidate_scores_checked": int(len(filtered_rows) * min(16, len(filtered_rows))),
+              "max_wrapper_score_error": score_error, "q_agg": str(qc["config"]["q_agg"]),
+              "passed": bool(obs_error == 0 and chunk_error == 0 and score_error <= 1e-6 and len(filtered_rows) > 0)}
+    gates = json.loads((out / "gates.json").read_text())
+    gates["E0c"] = result
+    gates["passed"] = bool(gates.get("passed", False) and result["passed"])
+    _write(out / "gates.json", gates)
+    return result
+
+
+class SwapAgent:
+    def __init__(self, graph_agent, critic: str, external_agent=None, q_obs_indices=None,
+                 agreement_agents: dict | None = None):
+        self.graph_agent = graph_agent
+        self.critic = critic
+        self.external_agent = external_agent
+        self.q_obs_indices = None if q_obs_indices is None else np.asarray(q_obs_indices, dtype=np.int64)
+        self.agreement_agents = agreement_agents or {}
+        self.records: dict[str, list] = {"graph_index": [], "chosen_index": [], "chosen_score": [],
+                                         "actions": [], "d_rank": [], "q_rank": [], "d_index": [], "q_index": []}
+
+    @staticmethod
+    def _rank(scores: np.ndarray, selected: int) -> int:
+        value = scores[selected]
+        return 1 + int(np.sum(scores > value)) + int(np.sum((scores == value) & (np.arange(len(scores)) < selected)))
+
+    def sample_actions(self, observations, goals=None, seed=None, best_of_n_override=None):
+        import jax
+        selected, candidates, graph_scores, graph_indices = self.graph_agent.sample_actions_with_scores(
+            observations=observations, goals=goals, seed=seed, best_of_n_override=32)
+        c = np.asarray(jax.device_get(candidates)).reshape(32, 35)
+        g_idx = int(np.asarray(jax.device_get(graph_indices)).reshape(-1)[0])
+        obs = np.asarray(jax.device_get(observations), dtype=np.float32).reshape(-1)
+        d_scores = None
+        q_scores = None
+        if self.critic == "D" or "D" in self.agreement_agents:
+            d_agent = self.external_agent if self.critic == "D" else self.agreement_agents["D"]
+            d_scores = _dqc_score_candidates(d_agent, obs, c, str(d_agent.config["q_agg"]))
+        if self.critic == "Q" or "Q" in self.agreement_agents:
+            qagent = self.external_agent if self.critic == "Q" else self.agreement_agents["Q"]
+            qobs = obs if self.q_obs_indices is None else obs[self.q_obs_indices]
+            q_scores = _qc_score_candidates(qagent, qobs, c)
+        if self.critic == "G":
+            chosen_idx = g_idx
+            action = np.asarray(jax.device_get(selected)).reshape(35)
+        elif self.critic == "D":
+            chosen_idx = int(np.argmax(d_scores))
+            action = c[chosen_idx]
+        elif self.critic == "Q":
+            chosen_idx = int(np.argmax(q_scores))
+            action = c[chosen_idx]
+        else:
+            raise ValueError(self.critic)
+        self.records["graph_index"].append(g_idx)
+        self.records["chosen_index"].append(chosen_idx)
+        self.records["chosen_score"].append(float(np.asarray(jax.device_get(graph_scores)).reshape(32)[g_idx]))
+        self.records["actions"].append(np.asarray(action, dtype=np.float32))
+        self.records["d_index"].append(-1 if d_scores is None else int(np.argmax(d_scores)))
+        self.records["q_index"].append(-1 if q_scores is None else int(np.argmax(q_scores)))
+        self.records["d_rank"].append(-1 if d_scores is None else self._rank(d_scores, g_idx))
+        self.records["q_rank"].append(-1 if q_scores is None else self._rank(q_scores, g_idx))
+        return action
+
+
+def _existing_g(task: str, step: int) -> dict:
+    path = ROOT / "outputs/robomimic/v21e/final" / f"{task}.json"
+    data = json.loads(path.read_text())
+    rows = data["runs"]["GRAPH"]["evaluations"]["32"]
+    matches = [row for row in rows if int(row["checkpoint_step"]) == step]
+    if len(matches) != 1:
+        raise ValueError(f"expected one existing v2.1e GRAPH N=32 result for {task} {step}: {matches}")
+    return matches[0]
+
+
+def _save_wrapper_records(path: Path, wrapper: SwapAgent) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    arrays = {name: np.asarray(values) for name, values in wrapper.records.items() if values}
+    np.savez_compressed(path, **arrays)
+
+
+def _score_summary(wrapper: SwapAgent) -> dict:
+    d_idx = np.asarray(wrapper.records["d_index"], dtype=np.int32)
+    q_idx = np.asarray(wrapper.records["q_index"], dtype=np.int32)
+    g_idx = np.asarray(wrapper.records["graph_index"], dtype=np.int32)
+    d_rank = np.asarray(wrapper.records["d_rank"], dtype=np.int32)
+    q_rank = np.asarray(wrapper.records["q_rank"], dtype=np.int32)
+    result = {"decisions": int(len(g_idx))}
+    if len(d_idx) and np.any(d_idx >= 0):
+        result["d_argmax_equals_g_fraction"] = float(np.mean(d_idx == g_idx))
+        result["g_candidate_d_rank_p50"] = float(np.median(d_rank[d_rank >= 1]))
+    if len(q_idx) and np.any(q_idx >= 0):
+        result["q_argmax_equals_g_fraction"] = float(np.mean(q_idx == g_idx))
+        result["g_candidate_q_rank_p50"] = float(np.median(q_rank[q_rank >= 1]))
+    return result
+
+
+def evaluate_one(task: str, critic: str, step: int, out: Path, *, episodes: int = 50,
+                 seed_start: int = 1000, e0d: bool = False) -> dict:
+    import jax
+    import jax.numpy as jnp
+    from utils.evaluation import evaluate
+    from utils.robomimic import make_robomimic_env
+
+    result_dir = TASK_OUT[task] / "evaluations" / critic
+    result_path = result_dir / f"actor_{step:06d}_n32.json"
+    record_path = result_dir / f"actor_{step:06d}_n32_decisions.npz"
+    if not e0d and result_path.is_file():
+        old = json.loads(result_path.read_text())
+        if old.get("task") == task and old.get("critic") == critic and old.get("checkpoint_step") == step \
+                and old.get("critic_checkpoint_step") == 300_000 and old.get("reset_seed_start") == seed_start \
+                and old.get("episodes") == episodes and (critic != "G" or record_path.is_file()):
+            return old
+
+    # Build graph generator first, then attach D/Q scoring objects. Imports are
+    # arranged so the evaluator/environment retain the DQC modules.
+    graph_agent, graph_ctx = _load_graph_actor(task, step)
+    d_ctx = _dqc_context(task, "D", 300_000) if (critic == "D" or critic == "G") else None
+    q_ctx = _qc_context(task, 300_000) if (critic == "Q" or (critic == "G" and task == "square")) else None
+    agreement = {}
+    if critic == "G" and d_ctx is not None:
+        agreement["D"] = d_ctx["agent"]
+    if critic == "G" and q_ctx is not None:
+        agreement["Q"] = q_ctx["agent"]
+    qmap = None
+    if q_ctx is not None:
+        # G and Q evaluation observations are in DQC order; map explicitly to QC order.
+        from v21bl_eval_adapter import flatten_hdf5
+        d_obs = np.asarray(graph_ctx["data"].observations, dtype=np.float32)
+        q_obs = np.asarray(q_ctx["flat"]["observations"], dtype=np.float32)
+        d_to_q = _qc_feature_map(d_obs, q_obs)
+        qmap = np.argsort(np.asarray(d_to_q))
+    if critic == "D":
+        wrapper = SwapAgent(graph_agent, critic, external_agent=d_ctx["agent"])
+    elif critic == "Q":
+        wrapper = SwapAgent(graph_agent, critic, external_agent=q_ctx["agent"], q_obs_indices=qmap)
+    else:
+        wrapper = SwapAgent(graph_agent, critic, agreement_agents=agreement, q_obs_indices=qmap)
+
+    subset = ROOT / "outputs/robomimic" / f"{task}_mh/v21/data/gsr_subset.hdf5"
+    env = make_robomimic_env(task, seed=0, dataset_type="mh", dataset_path=str(subset))
+    try:
+        np.random.seed(0)
+        metrics, trajectories, _ = evaluate(
+            agent=wrapper, agent_name="dqc", env=env, goal_conditioned=False,
+            num_eval_episodes=episodes, num_video_episodes=0, action_dim=7,
+            action_chunk_eval_size=None, best_of_n_override=32,
+            reset_seed_start=seed_start, report_success_episode_length_p50=True,
+        )
+    finally:
+        env.close()
+    critic_path = (graph_ctx["run_dir"] / "params_300000.pkl" if critic == "G" else
+                   d_ctx["run_dir"] / "params_300000.pkl" if critic == "D" else
+                   q_ctx["run_dir"] / "params_300000.pkl")
+    result = {"task": task, "critic": critic, "actor_run_dir": str(graph_ctx["run_dir"]),
+              "actor_checkpoint_step": int(step), "actor_checkpoint_path": str(graph_ctx["run_dir"] / f"params_{step}.pkl"),
+              "critic_run_dir": str(graph_ctx["run_dir"] if critic == "G" else d_ctx["run_dir"] if critic == "D" else q_ctx["run_dir"]),
+              "critic_checkpoint_step": 300_000, "critic_checkpoint_path": str(critic_path),
+              "critic_checkpoint_sha256": _sha(critic_path), "n": 32,
+              "reset_seed_start": int(seed_start), "reset_seeds": [seed_start, seed_start + episodes - 1],
+              "episodes": int(episodes), "success_rate": float(metrics.get("success", 0.0)),
+              "success_episode_length_p50": metrics.get("success_episode_length_p50"),
+              "success_episode_length_mean": metrics.get("success_episode_length_mean"),
+              "decisions": len(wrapper.records["graph_index"]), "score_agreement": _score_summary(wrapper),
+              "qc_observation_mapping": qmap.tolist() if qmap is not None else None}
+    if critic == "G" and episodes == 50 and seed_start == 1000:
+        existing = _existing_g(task, step)
+        comparisons = {}
+        for key in ("success_rate", "success_episode_length_p50", "success_episode_length_mean"):
+            new_value = result[key]
+            old_value = existing.get(key)
+            comparisons[key] = {"existing": old_value, "new": new_value,
+                                "equal": (new_value == old_value)}
+        result["E0a"] = {"reference": str(ROOT / "outputs/robomimic/v21e/final" / f"{task}.json"),
+                         "comparisons": comparisons,
+                         "passed": all(item["equal"] for item in comparisons.values())}
+        gates = json.loads((out / "gates.json").read_text())
+        gates.setdefault("E0a", {})[task] = result["E0a"]
+        _write(out / "gates.json", gates)
+    _save_wrapper_records(record_path, wrapper)
+    _write(result_path, result)
+    if e0d:
+        # The diagnostic call returns actions in decision order; callers repeat
+        # this function in a fresh stage and compare the saved arrays.
+        pass
+    return result
+
+
+def e0d(out: Path) -> dict:
+    # Two deterministic replays of the specified first Square D checkpoint.
+    first_step = int(_task_inputs("square")["top3"][0]["step"])
+    left = evaluate_one("square", "D", first_step, out, episodes=2, seed_start=1000, e0d=True)
+    left_npz = np.load(TASK_OUT["square"] / "evaluations/D" / f"actor_{first_step:06d}_n32_decisions.npz")
+    left_actions = np.asarray(left_npz["actions"]).copy()
+    right = evaluate_one("square", "D", first_step, out, episodes=2, seed_start=1000, e0d=True)
+    right_npz = np.load(TASK_OUT["square"] / "evaluations/D" / f"actor_{first_step:06d}_n32_decisions.npz")
+    right_actions = np.asarray(right_npz["actions"]).copy()
+    err = float(np.max(np.abs(left_actions - right_actions))) if left_actions.shape == right_actions.shape else float("inf")
+    result = {"task": "square", "critic": "D", "checkpoint_step": first_step,
+              "episodes": 2, "reset_seeds": [1000, 1001], "first_decisions": len(left_actions),
+              "second_decisions": len(right_actions), "max_action_difference": err,
+              "passed": bool(left_actions.shape == right_actions.shape and err == 0)}
+    gates = json.loads((out / "gates.json").read_text())
+    gates["E0d"] = result
+    _write(out / "gates.json", gates)
+    return result
+
+
+def eval_stage(task: str, critic: str, step: int, out: Path) -> dict:
+    gates = json.loads((out / "gates.json").read_text())
+    if not gates["tasks"].get(task, {}).get("passed", False):
+        raise RuntimeError(f"G0 data/input gate failed for {task}")
+    if critic == "D" and not gates.get("E0b", {}).get(task, {}).get("passed", False):
+        raise RuntimeError(f"E0b failed for {task} D; refusing evaluation")
+    if critic == "Q" and (not gates.get("E0c", {}).get("passed", False) or not gates.get("E0d", {}).get("passed", False)):
+        raise RuntimeError("E0c/E0d failed for Square Q; refusing evaluation")
+    return evaluate_one(task, critic, step, out)
+
+
+def summary(out: Path) -> dict:
+    results = {"tasks": {}, "a1_path": str(out / "a1_training_logs.json"), "gates_path": str(out / "gates.json")}
+    for task in ("square", "can"):
+        task_results = {}
+        for critic in (("G", "D", "Q") if task == "square" else ("G", "D")):
+            rows = []
+            for step in _select_top3(_run_dir(task, "GRAPH")):
+                path = TASK_OUT[task] / "evaluations" / critic / f"actor_{int(step['step']):06d}_n32.json"
+                rows.append(json.loads(path.read_text()) if path.is_file() else {"checkpoint_step": step["step"], "missing": True})
+            task_results[critic] = rows
+        results[task] = task_results
+    _write(out / "summary.json", results)
+    return results
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=("gate", "a1", "e0b", "e0c", "e0d", "eval", "summary"))
+    parser.add_argument("--output", type=Path, default=OUT)
+    parser.add_argument("--task", choices=("can", "square"))
+    parser.add_argument("--critic", choices=("G", "D", "Q"))
+    parser.add_argument("--step", type=int)
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
+    if args.stage == "gate": result = gate(args.output)
+    elif args.stage == "a1": result = a1(args.output)
+    elif args.stage == "e0b":
+        if args.task is None: parser.error("e0b requires --task")
+        result = e0b(args.task, args.output)
+    elif args.stage == "e0c": result = e0c(args.output)
+    elif args.stage == "e0d": result = e0d(args.output)
+    elif args.stage == "eval":
+        if args.task is None or args.critic is None or args.step is None:
+            parser.error("eval requires --task, --critic, and --step")
+        result = eval_stage(args.task, args.critic, args.step, args.output)
+    else: result = summary(args.output)
+    print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

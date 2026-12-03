@@ -96,7 +96,7 @@ def _make_tasks(decisions: list[dict], repeat_index: int, prefix: str) -> list[d
             state = np.asarray(z["sim_state"][idx], dtype=np.float64).copy()
             prefixes = np.asarray(z["execution_chunks"][idx], dtype=np.float32)
             proposals = np.asarray(z["proposals"][idx], dtype=np.float32)
-            if prefixes.shape != (base.N, 5, 7) or proposals.shape != (base.N, 112):
+            if prefixes.shape != (base.N, 35) or proposals.shape != (base.N, 112):
                 raise RuntimeError(f"candidate shape mismatch for {seed}:{idx}")
             for candidate in range(base.N):
                 old_seed = base._continuation_seed(seed, idx, candidate)

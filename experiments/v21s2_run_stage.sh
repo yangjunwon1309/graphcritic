@@ -15,6 +15,16 @@ STAGE=$1
 SETTING=$2
 GPU=$3
 shift 3
+CONDITION=
+ARGS=("$@")
+for ((I=0; I<${#ARGS[@]}; I++)); do
+  case "${ARGS[I]}" in
+    --condition=*) CONDITION=${ARGS[I]#--condition=} ;;
+    --condition) if ((I + 1 < ${#ARGS[@]})); then CONDITION=${ARGS[I+1]}; fi ;;
+  esac
+done
+LOG_TAG=$STAGE
+if [[ -n "$CONDITION" ]]; then LOG_TAG="${STAGE}-${CONDITION,,}"; fi
 case "$SETTING" in
   square_wo50) OUT=$ROOT/outputs/robomimic/square_mh/v21s2/wo50 ;;
   transport_mh300) OUT=$ROOT/outputs/robomimic/transport_mh/v21s2/mh300 ;;
@@ -37,14 +47,14 @@ done
 mkdir -p "$OUT/logs"
 for REPO in "$ROOT" "$ROOT/third_party/qc" "$ROOT/third_party/fql" "$ROOT/third_party/dqc"; do
   git -C "$REPO" status -sb
-done > "$OUT/logs/${STAGE}.clean-start.txt"
-free -b > "$OUT/logs/${STAGE}.free-before.txt"
+done > "$OUT/logs/${LOG_TAG}.clean-start.txt"
+free -b > "$OUT/logs/${LOG_TAG}.free-before.txt"
 CAP=$("$PY" "$MEMORY" --record "$OUT/logs/memory_caps.jsonl" --print-cap)
-printf '%s\n' "$CAP" > "$OUT/logs/${STAGE}.memory-cap-bytes"
-ABORT=$OUT/logs/${STAGE}.memory-abort.json
-METRICS=$OUT/logs/${STAGE}.memory.json
-TIME_LOG=$OUT/logs/${STAGE}.time-v.txt
-GPU_LOG=$OUT/logs/${STAGE}.gpu-before.csv
+printf '%s\n' "$CAP" > "$OUT/logs/${LOG_TAG}.memory-cap-bytes"
+ABORT=$OUT/logs/${LOG_TAG}.memory-abort.json
+METRICS=$OUT/logs/${LOG_TAG}.memory.json
+TIME_LOG=$OUT/logs/${LOG_TAG}.time-v.txt
+GPU_LOG=$OUT/logs/${LOG_TAG}.gpu-before.csv
 if [[ "$GPU" == gpu ]]; then
   nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv > "$GPU_LOG"
   if [[ $(tail -n +2 "$GPU_LOG" | sed '/^[[:space:]]*$/d' | wc -l) -ne 0 ]]; then
@@ -70,8 +80,8 @@ systemd-run --user --scope -p "MemoryMax=${CAP}B" \
   > "$TIME_LOG" 2>&1
 STATUS=$?
 set -e
-printf '%s\n' "$STATUS" > "$OUT/logs/${STAGE}.exit-code"
-"$PY" - "$OUT" "$STAGE" "$METRICS" "$CAP" "$STATUS" <<'PY'
+printf '%s\n' "$STATUS" > "$OUT/logs/${LOG_TAG}.exit-code"
+"$PY" - "$OUT" "$LOG_TAG" "$METRICS" "$CAP" "$STATUS" <<'PY'
 import json,os,sys
 from pathlib import Path
 out=Path(sys.argv[1]); stage=sys.argv[2]; metric=Path(sys.argv[3]); cap=int(sys.argv[4]); status=int(sys.argv[5])

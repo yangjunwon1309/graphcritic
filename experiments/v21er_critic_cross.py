@@ -301,8 +301,35 @@ def _make_template(flags: dict, fields: dict):
 
 
 def _restore(run_dir: Path, template, step: int):
+    import pickle
+    import flax
     from utils.flax_utils import restore_agent
-    return restore_agent(template, str(run_dir), int(step))
+    try:
+        return restore_agent(template, str(run_dir), int(step))
+    except ValueError as exc:
+        optional_fields = {
+            "cross_pair_observations",
+            "cross_pair_actions",
+            "cross_pair_targets",
+        }
+        if not any(f"Missing field {field} in state dict" in str(exc) for field in optional_fields):
+            raise
+        checkpoint = run_dir / f"params_{int(step)}.pkl"
+        with checkpoint.open("rb") as source:
+            state = pickle.load(source)["agent"]
+        if not isinstance(state, dict):
+            raise
+        missing = optional_fields - set(state)
+        if not missing:
+            raise
+        state = dict(state)
+        for field in missing:
+            state[field] = None
+        restored = flax.serialization.from_state_dict(template, state)
+        print(json.dumps({"checkpoint": str(checkpoint),
+                          "restored_optional_cross_pair_fields": sorted(missing)}, sort_keys=True),
+              flush=True)
+        return restored
 
 
 def _restore_actor_and_critic(run_dir: Path, template, critic_template, step: int):

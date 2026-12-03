@@ -368,7 +368,9 @@ def d5_table():
  return out
 
 def d6_table():
- x=np.load(OUT/"cache/normalized_obs.npy",mmap_mode="r",allow_pickle=False); costs=np.load(base.GRAPH/"cost_steps.npy",mmap_mode="r",allow_pickle=False); rows=np.load(OUT/"d6_random_rows.npy"); kap=np.load(OUT/"cache/kappa.npz"); out={"d_over_k":json.loads((OUT/"cache/kappa.json").read_text())["d_over_k"],"random_5000":{}}
+ x=np.load(OUT/"cache/normalized_obs.npy",mmap_mode="r",allow_pickle=False); costs=np.load(base.GRAPH/"cost_steps.npy",mmap_mode="r",allow_pickle=False); rows=np.load(OUT/"d6_random_rows.npy"); kap=np.load(OUT/"cache/kappa.npz"); raw=json.loads((OUT/"cache/kappa.json").read_text())["d_over_k"]; curves={}
+ for step,values in raw.items(): curves[step]={"d1":{"p10":values["d1_p10"]*float(kap["kappa_d1"]),"p50":values["d1_p50"]*float(kap["kappa_d1"]),"p90":values["d1_p90"]*float(kap["kappa_d1"])},"d2":{"p10":values["d2_p10"]*float(kap["kappa_d2"]),"p50":values["d2_p50"]*float(kap["kappa_d2"]),"p90":values["d2_p90"]*float(kap["kappa_d2"])} }
+ out={"d_over_k_calibrated":curves,"random_5000":{}}
  for d in (1,2):
   q=np.load(OUT/f"d6_d{d}_hard.npy",mmap_mode="r",allow_pickle=False); out["random_5000"][f"d{d}_fake_shortcut_fraction"]=float(np.mean(q<np.asarray(costs[rows])-0.5))
  edge=base.GRAPH/"component_edges_upper.npy"
@@ -381,7 +383,14 @@ def d6_table():
  inv=np.load(OUT/"cache/local_cov_inverse.npy",mmap_mode="r",allow_pickle=False); xq=np.load(OUT/"candidate_s0.npy",mmap_mode="r",allow_pickle=False); pred={s:np.load(OUT/f"candidate_{s}.npy",mmap_mode="r",allow_pickle=False) for s in ("s1","s2")}; from scipy.spatial import cKDTree; _,near=cKDTree(x).query(xq.reshape(-1,23),k=1); block={}
  for s in ("s1","s2"):
   delta=(np.asarray(pred[s])-np.asarray(xq)).reshape(-1,23); iv=np.asarray(inv[np.asarray(near)]); tr=np.einsum("ni,nij->nj",delta,iv,optimize=True); total=np.einsum("ni,ni->n",delta,tr); block[s]={name:mean((delta[:,sl]*tr[:,sl]).sum(1)/np.maximum(total,1e-30)) for name,sl in GROUPS.items()}
- out["d2_squared_mahalanobis_component_share_d4b"]=block
+ qmeta=np.load(OUT/"d5_meta.npy"); means=np.asarray(json.loads(META.read_text())["observation_mean"],np.float64); std=np.asarray(json.loads(META.read_text())["observation_std"],np.float64); states={}
+ for seed in np.unique(qmeta[:,0]):
+  with np.load(base.OUT/f"diag/baseline_100k/episodes/seed_{int(seed)}.npz",allow_pickle=False) as z:
+   for t,ob in zip(np.asarray(z["env_t"],np.int64),np.asarray(z["observation"],np.float64)): states[(int(seed),int(t))]=(ob-means)/std
+ qx=np.asarray([states[(int(seed),int(t))] for seed,t in qmeta]); d5share={}
+ for d in (1,2):
+  win=np.load(OUT/f"d5_d{d}_argmin.npy",mmap_mode="r",allow_pickle=False); delta=qx-np.asarray(x[win]); tr=np.einsum("ni,nij->nj",delta,np.asarray(inv[win]),optimize=True); total=np.einsum("ni,ni->n",delta,tr); d5share[f"d{d}"]={name:mean((delta[:,sl]*tr[:,sl]).sum(1)/np.maximum(total,1e-30)) for name,sl in GROUPS.items()}
+ out["d2_squared_mahalanobis_component_share"]={"D4b_actual_arrival_error":block,"D5_trajectory_distance":d5share}
  return out
 
 def d7_table():
@@ -410,6 +419,7 @@ def tables():
  labels=np.load(OUT/"labels_mean.npy",mmap_mode="r",allow_pickle=False); r0=np.load(OUT/"labels_r0.npy",mmap_mode="r",allow_pickle=False); r1=np.load(OUT/"labels_r1.npy",mmap_mode="r",allow_pickle=False); details=json.loads((OUT/"target_decisions.json").read_text())
  data={"D1":d1_table(r0,r1,details),"D2_mean_r0_r1":d2_table(labels,details),"D2_r1_only_upper_bound":d2_table(labels,details,True),"D3":d3_table(labels),"D4":d4_table(),"D5":d5_table(),"D6":d6_table(),"D7":d7_table(),"D8":d8_table(labels,details)}
  jw(OUT/"tables.json",data); make_report(data)
+def render_report(): make_report(json.loads((OUT/"tables.json").read_text()))
 def make_report(data):
  k=json.loads((OUT/"cache/kappa.json").read_text()); prep=json.loads((OUT/"prepare_summary.json").read_text()); lines=["# Graph Critic v2.1gq — 반사실 그래프 Q 진단","","## 1. 입력·설정","","- 브랜치: `v2.1oc`","- subset SHA-256: `52be627d2294b28e8137a4d2996db83b0b51164a690b0971bc4647b26bffd515`","- cost_steps SHA-256: `f5a9b9ebae77be817cd798911048eeeb83c250f052793bce93d6ae457d6ce9e5`","- 결정 수: 116; 후보 수: 32; r 반복: 0, 1","- κ1: `"+str(k["kappa_d1"])+"`; κ2: `"+str(k["kappa_d2"])+"`","- s2 행 수: open `"+str(prep["s2_rows"]["open"])+"`; closed `"+str(prep["s2_rows"]["closed"])+"`; total `48765`","","## 2. D1–D8 수치"]
  for name in ("D1","D2_mean_r0_r1","D2_r1_only_upper_bound","D3","D4","D5","D6","D7","D8"):
@@ -429,6 +439,7 @@ def main():
  elif cmd=="s0": stage_s0()
  elif cmd=="score": stage_score()
  elif cmd=="tables": tables()
+ elif cmd=="render": render_report()
  else: raise SystemExit("usage: v21gq_graph_q_diag.py prepare|s0|score|tables")
 
 if __name__=="__main__": main()

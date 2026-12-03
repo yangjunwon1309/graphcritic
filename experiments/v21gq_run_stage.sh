@@ -8,7 +8,7 @@ MEM=$ROOT/experiments/v21oc_memory.py
 OUT=$ROOT/outputs/robomimic/square_mh/v21oc/graph_q
 [[ $# == 1 ]] || { echo "usage: $0 prepare|s0|score|tables" >&2; exit 2; }
 STAGE=$1
-case "$STAGE" in prepare|s0|score|tables) ;; *) exit 2;; esac
+case "$STAGE" in prepare|s0|score|tables|render) ;; *) exit 2;; esac
 for REPO in "$ROOT" "$ROOT/third_party/qc" "$ROOT/third_party/fql" "$ROOT/third_party/dqc"; do
   [[ -z $(git -C "$REPO" status --porcelain) ]] || { echo "dirty worktree: $REPO" >&2; git -C "$REPO" status -sb >&2; exit 3; }
 done

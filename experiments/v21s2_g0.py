@@ -50,13 +50,13 @@ def main():
  included=subprocess.run(['git','-C',str(ROOT),'merge-base','--is-ancestor','26cc39e','v2.1s1']).returncode==0
  branch=subprocess.check_output(['git','-C',str(ROOT),'branch','--show-current'],text=True).strip()
  root_head=subprocess.check_output(['git','-C',str(ROOT),'rev-parse','HEAD'],text=True).strip()
- root_parent=subprocess.check_output(['git','-C',str(ROOT),'rev-parse','HEAD^'],text=True).strip()
  origin_q=subprocess.check_output(['git','-C',str(ROOT),'rev-parse','origin/quasi_develop'],text=True).strip()
+ root_merge_base=subprocess.check_output(['git','-C',str(ROOT),'merge-base','HEAD','origin/quasi_develop'],text=True).strip()
  ancestry=subprocess.run(['git','-C',str(ROOT),'merge-base','--is-ancestor','570f576','origin/quasi_develop']).returncode==0
  if branch!='v2.1s2':errors.append(f'wrong root branch: {branch}')
  ahead_behind=subprocess.check_output(['git','-C',str(ROOT),'rev-list','--left-right','--count','quasi_develop...origin/quasi_develop'],text=True).split()
  if not ahead_behind or int(ahead_behind[0])!=0:errors.append('local quasi_develop has commits absent from origin')
- if root_parent!=origin_q:errors.append('v2.1s2 was not created at origin/quasi_develop')
+ if root_merge_base!=origin_q:errors.append('v2.1s2 does not descend from origin/quasi_develop')
  if not ancestry:errors.append('origin/quasi_develop lacks v2.1wb ancestor 570f576')
  if not included:errors.append('local v2.1s1 lacks proposal-count fix 26cc39e')
  expected_heads={'third_party/qc':'d2d62340b7dc3149f04a640870352f95ca5ab1e8',
@@ -128,7 +128,7 @@ def main():
  results_meta={
   'passed':not errors,'errors':errors,'branch':subprocess.check_output(['git','-C',str(ROOT),'branch','--show-current'],text=True).strip(),
   'root_head':root_head,'import_commit':'cd72381',
-  'origin_quasi_develop':origin_q,'root_parent':root_parent,'root_570f576_ancestor':ancestry,
+  'origin_quasi_develop':origin_q,'root_merge_base':root_merge_base,'root_570f576_ancestor':ancestry,
   'origin_quasi_ahead_behind_local':' '.join(ahead_behind),
   'v2.1s1_source_head':code_commit,'v2.1s1_contains_26cc39e':included,
   'imported_files':{

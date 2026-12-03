@@ -557,20 +557,48 @@ def stage_summary_task(task: str) -> dict:
     result = {"task": task, "methods": {}}
     for method in METHODS:
         training_path = task_out(task) / method / "train_record.json"
+        if not training_path.is_file():
+            smoke_path = OUT / "smoke" / task / method / "smoke.json"
+            smoke = json.loads(smoke_path.read_text()) if smoke_path.is_file() else None
+            result["methods"][method] = {
+                "status": "stopped_before_training",
+                "smoke": smoke,
+                "smoke_log": str(OUT / "smoke" / task / method / "logs" /
+                                  f"smoke-{task}-{method}.time.log"),
+            }
+            continue
         training = json.loads(training_path.read_text())
         if task == "transport":
             result["methods"][method] = {"training": training}
             continue
         selection_path = task_out(task) / method / "selection.json"
+        if not selection_path.is_file():
+            screen_rows = []
+            for step in STEPS:
+                path = _eval_path(task, method, "screen", step)
+                if path.is_file():
+                    screen_rows.append(json.loads(path.read_text()))
+            result["methods"][method] = {
+                "status": "training_complete_screening_incomplete",
+                "training": training,
+                "screening_rows": screen_rows,
+                "missing_screen_steps": [step for step in STEPS
+                                         if not _eval_path(task, method, "screen", step).is_file()],
+            }
+            continue
         selection = json.loads(selection_path.read_text())
         screen = selection["rows"]
         top = selection["top3_steps"]
-        final = [json.loads(_eval_path(task, method, "final", int(step)).read_text()) for step in top]
+        final = [json.loads(_eval_path(task, method, "final", int(step)).read_text())
+                 for step in top if _eval_path(task, method, "final", int(step)).is_file()]
         result["methods"][method] = {
+            "status": "complete" if len(final) == len(top) else "final_evaluation_incomplete",
             "selection": selection, "screening_aggregate_six": _aggregate(screen),
             "screening_aggregate_100k_300k": _aggregate([r for r in screen if int(r["checkpoint_step"]) >= 100_000]),
             "screening_best": max(screen, key=lambda r: (r["success_rate"], r["checkpoint_step"])),
-            "final": final, "final_aggregate_top3": _aggregate(final),
+            "final": final, "missing_final_steps": [int(step) for step in top
+                                                       if not _eval_path(task, method, "final", int(step)).is_file()],
+            "final_aggregate_available": _aggregate(final),
             "training": training,
         }
     _write(task_out(task) / "intermediate_summary.json", result, replace=True)

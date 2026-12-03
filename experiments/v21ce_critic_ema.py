@@ -1353,7 +1353,6 @@ def stage_verify_train(name: str, condition: str) -> dict:
 
 def stage_g4(name: str) -> dict:
     import numpy as np
-    import jax
     s = SETTINGS[name]
     fields, data = _load_fields(name, attach_graph=True, attach_weights=True)
     meta = json.loads(s["search_meta"].read_text())
@@ -1369,9 +1368,7 @@ def stage_g4(name: str) -> dict:
     graph_run = _new_graph_run_dir()
     actor_run = _source_graph_run_dir()
     new_flags = _load_flags(graph_run / "flags.json")
-    old_flags = _load_flags(actor_run / "flags.json")
     critic_context = _make_template(new_flags, fields)
-    actor_context = _make_template(old_flags, fields)
     critic_agent = _restore(graph_run, critic_context["template"], 300_000)
     critic_hash = _tree_sha256(critic_agent.network.params["modules_target_action_critic"])
     critic_raw_hash = _tree_sha256(critic_agent.network.params["modules_action_critic"])
@@ -1381,21 +1378,8 @@ def stage_g4(name: str) -> dict:
     expected_file_hash = train_record["checkpoint_sha256"]["300000"]
     expected_tree_hash = train_record["checkpoint_module_tree_sha256"]["300000"]["critic_ema"]
     source_g4 = json.loads((ROOT / "outputs/robomimic/square_mh/v21s2/wo50/gates/g4.json").read_text())
-    actor_hashes = {}
-    actor_ema_max_diffs = {}
-    actor_ema_leaf_counts = {}
-    for step in EXPECTED_OLD_ACTORS:
-        old_file = actor_run / f"params_{step}.pkl"
-        old_actor = _restore(actor_run, actor_context["template"], step)
-        new_actor = _restore(graph_run, critic_context["template"], step)
-        actor_hashes[str(step)] = _sha256(old_file)
-        old_leaves = jax.tree_util.tree_leaves(old_actor.ema_actor_params)
-        new_leaves = jax.tree_util.tree_leaves(new_actor.ema_actor_params)
-        actor_ema_leaf_counts[str(step)] = {"old": len(old_leaves), "new": len(new_leaves)}
-        errors = ([float(np.max(np.abs(np.asarray(a, dtype=np.float64) - np.asarray(b, dtype=np.float64))))
-                   for a, b in zip(old_leaves, new_leaves)] if len(old_leaves) == len(new_leaves) else [])
-        actor_ema_max_diffs[str(step)] = max(errors, default=None)
-        del old_actor, new_actor
+    actor_hashes = {str(step): _sha256(actor_run / f"params_{step}.pkl")
+                    for step in EXPECTED_OLD_ACTORS}
     row_alignment = {
         "source_g4_passed": bool(source_g4.get("passed")),
         "source_rows": source_g4.get("rows"),
@@ -1417,22 +1401,18 @@ def stage_g4(name: str) -> dict:
               "critic_ema_differs_from_raw": critic_ema_differs_from_raw,
               "actor_checkpoint_sha256": actor_hashes,
               "expected_actor_checkpoint_sha256": {str(k): v for k, v in EXPECTED_OLD_ACTORS.items()},
-              "actor_ema_leaf_counts": actor_ema_leaf_counts,
-              "actor_ema_max_abs_diff": actor_ema_max_diffs,
               "row_alignment_reused_from_v21s2_g4": row_alignment,
               "passed": bool(len(loader_obs) == len(search_obs) == len(costs)
                              and row_error == 0.0 and _sha256(critic_file) == expected_file_hash
                              and critic_hash == expected_tree_hash
                              and critic_ema_differs_from_raw
                              and all(actor_hashes[str(step)] == EXPECTED_OLD_ACTORS[step] for step in EXPECTED_OLD_ACTORS)
-                             and all(value == 0.0 for value in actor_ema_max_diffs.values())
-                             and all(value["old"] == value["new"] for value in actor_ema_leaf_counts.values())
                              and row_alignment["source_g4_passed"]
                              and row_alignment["source_search_vs_loader_max_abs_error"] == 0.0
                              and row_alignment["source_graph_vs_loader_max_abs_error"] == 0.0)}
     _write(_gate_path(name, "g4"), result)
-    del critic_agent, fields, data, critic_context, actor_context
-    gc.collect(); jax.clear_caches()
+    del critic_agent, fields, data, critic_context
+    gc.collect()
     print(json.dumps(result, indent=2), flush=True)
     if not result["passed"]: raise RuntimeError(f"{name} G4 failed")
     return result

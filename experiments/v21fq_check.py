@@ -256,7 +256,9 @@ def inputs():
     np.savez_compressed(CHECK / "candidate_inputs_s3.npz", x=np.asarray(stored_x), actions=np.asarray(stored_a))
     value = {"candidate_rows": len(rows), "row_order_equal": True,
              "x_max_abs_difference_s2_vs_f_theta": max_x,
+             "x_max_abs_difference_by_dimension": np.max(np.abs(s2_x - stored_x), axis=(0, 1)).tolist(),
              "action_max_abs_difference_s2_vs_f_theta": max_a,
+             "action_max_abs_difference_by_dimension": np.max(np.abs(s2_a - stored_a), axis=(0, 1)).tolist(),
              "max_abs_proposal_vs_execution_chunk": max_proposal_execution,
              "raw_observation_to_standardized_x_max_abs": float(np.max(np.abs(x_expected - stored_x))),
              "standardized_x_mean_min_max": [float(np.min(stored_x)), float(np.max(stored_x))],
@@ -438,6 +440,12 @@ def report():
              f"- validation 행·demo: {align['validation_rows']} / {align['validation_demos']}; train demo: {align['train_demos']}",
              f"- EE 위치 평균: `{json.dumps(align['eef_position_mean_3'])}`",
              f"- EE 위치 표준편차: `{json.dumps(align['eef_position_std_3'])}`", "",
+             "| seed | best step | validation MSE | parameter SHA-256 | stored input/output |",
+             "|---:|---:|---:|---|---|"]
+    for model in gate["predictor_models"]:
+        lines.append(f"| {model['seed']} | {model['best_step']} | {model['best_validation_mse']:.12g} | "
+                     f"`{model['params_sha256']}` | {model['stored_convention']} |")
+    lines += ["",
              "### validation 오차 p50 / p90", "",
              "| predictor | 경로 | 그룹 | EE 위치 mm | EE 회전 deg | nut 위치 mm |", "|---|---|---|---:|---:|---:|"]
     for predictor, groups in repro["validation_error_tables"].items():
@@ -453,11 +461,14 @@ def report():
     lines += ["", "## 2. 후보 입력 배열", "",
               f"- 후보 수: {inputs_value['candidate_rows'] * 32}; 결정 수: {inputs_value['candidate_rows']}",
               f"- s2 경로 x와 fθ 경로 x 최대 차이: {inputs_value['x_max_abs_difference_s2_vs_f_theta']:.12g}",
+              f"- x 차원별 최대 차이: `{json.dumps(inputs_value['x_max_abs_difference_by_dimension'])}`",
               f"- s2 경로 a와 fθ 경로 a 최대 차이: {inputs_value['action_max_abs_difference_s2_vs_f_theta']:.12g}",
+              f"- a 차원별 최대 차이: `{json.dumps(inputs_value['action_max_abs_difference_by_dimension'])}`",
               f"- proposal prefix와 execution chunk 최대 차이: {inputs_value['max_abs_proposal_vs_execution_chunk']:.12g}",
               f"- 표준화 x 판정: {inputs_value['x_is_standardized']}",
               f"- 행동 reshape 순서: `{inputs_value['candidate_chunk_values_reshape_order']}`",
               f"- 후보 행동 범위: {inputs_value['candidate_action_range']}; 데이터 chunk 범위: {inputs_value['dataset_chunk_range']}", "",
+              f"- 데이터 chunk 범위 밖 후보 비율(행동 차원 순): `{json.dumps(inputs_value['candidate_action_fraction_outside_per_dimension_dataset_minmax'])}`", "",
               "## 3. 후보 평가 함수 재현 및 O1–O3", "",
               f"- validation raw 경로와 표준화 shared evaluator 최대 차이: {repro['validation_prediction_path_max_abs_difference_raw_vs_shared_candidate_function_normalized']:.12g}",
               f"- 기존 후보 s3 재생성 최대 차이: {repro['candidate_evaluator_rebuild_vs_stored_legacy_candidate_s3_max_abs']:.12g}",
@@ -499,11 +510,18 @@ def report():
                          f"{new_random['maximum_top1_success_rate']:.6g} |")
     lines += ["", "## 단계 자원", "", "| stage | MemoryMax bytes | wall time s | max PSS bytes | max RSS bytes | exit |",
               "|---|---:|---:|---:|---:|---:|"]
-    for stage in ("gate", "data", "inputs", "reproduce", "offline", "report"):
-        log = CHECK / "logs"
-        metric_path = log / f"{stage}.memory.json"
-        cap_path = log / f"{stage}.memory-cap-bytes"
-        time_path = log / f"{stage}.time-v.txt"
+    stage_paths = [(name, CHECK / "logs", name) for name in
+                   ("gate", "alignment", "data", "inputs", "reproduce", "offline", "report")]
+    stage_paths += [(f"{label}", CHECK / "logs" / folder, prefix) for label, folder, prefix in
+                    (("gate_attempt1", "gate_attempt1", "gate"),
+                     ("gate_attempt2", "gate_attempt2", "gate"),
+                     ("data_attempt1", "data_attempt1", "data"),
+                     ("reproduce_attempt1", "reproduce_attempt1", "reproduce"),
+                     ("reproduce_attempt2", "reproduce_attempt2", "reproduce"))]
+    for stage, log, prefix in stage_paths:
+        metric_path = log / f"{prefix}.memory.json"
+        cap_path = log / f"{prefix}.memory-cap-bytes"
+        time_path = log / f"{prefix}.time-v.txt"
         if not metric_path.exists():
             continue
         metric = json.loads(metric_path.read_text())
@@ -521,8 +539,13 @@ def report():
         lines.append(f"| {stage} | {cap} | {wall if wall is not None else 'n/a'} | "
                      f"{metric.get('max_process_tree_pss_bytes')} | {metric.get('max_process_tree_rss_bytes_record_only')} | "
                      f"{metric.get('exit_code')} |")
+    import subprocess
+    commits = subprocess.check_output(["git", "log", "--oneline", "origin/quasi_develop..HEAD"],
+                                      cwd=ROOT, text=True).splitlines()
     lines += ["", "## 산출물 및 커밋", "", f"- 산출물: `{CHECK}`", "- 변경 저장소: 루트만", "- QC, FQL, DQC: 변경 없음",
-              "- 코드 커밋: 본 보고서 작성 전 커밋을 기록한다.", "", "## push 명령", "",
+              "- 커밋 목록(origin/quasi_develop..HEAD):", ""]
+    lines += [f"  - `{commit}`" for commit in commits]
+    lines += ["", "## push 명령", "",
               "QC, FQL, DQC: 변경 없음", "", "```bash",
               "cd /home/yjw/graphcritic && git status -sb && git log --oneline origin/quasi_develop..HEAD && git push -u origin v2.1oc",
               "```", ""]

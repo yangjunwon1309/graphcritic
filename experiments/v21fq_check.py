@@ -531,8 +531,8 @@ def report():
         wall = None
         if time_path.exists():
             for line in time_path.read_text(errors="replace").splitlines():
-                if line.startswith("Elapsed (wall clock) time"):
-                    raw = line.rsplit(": ", 1)[1].strip()
+                if line.strip().startswith("Elapsed (wall clock) time"):
+                    raw = line.strip().rsplit(": ", 1)[1].strip()
                     try:
                         parts = raw.split(":")
                         wall = float(parts[-1]) + (float(parts[-2]) * 60 if len(parts) > 1 else 0) + (float(parts[-3]) * 3600 if len(parts) > 2 else 0)

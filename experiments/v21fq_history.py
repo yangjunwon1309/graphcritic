@@ -265,6 +265,7 @@ def train_s2(kind: str) -> dict:
         raise ValueError(kind)
     meta, paths = fq._metadata()
     obs = np.load(fq.OLD / "cache/normalized_obs.npy", mmap_mode="r", allow_pickle=False)
+    raw_obs = np.load(paths["observations"], mmap_mode="r", allow_pickle=False)
     actions = np.load(paths["action_chunks"], mmap_mode="r", allow_pickle=False)
     history = np.load(OUT / f"dataset_{kind}.npy", mmap_mode="r", allow_pickle=False)
     train_rows = np.load(fq.OUT / "train_rows.npy", mmap_mode="r", allow_pickle=False)

@@ -487,13 +487,20 @@ def _worker_main(worker_id, task_queue, messages, reply_queue):
                 if task["kind"] == "eval":
                     seed = int(task["seed"])
                     observation, _ = env.reset(options={"seed": seed})
+                    capture_trajectory = task.get("capture_trajectory", False)
+                    if capture_trajectory:
+                        observations, executed_actions = [np.asarray(observation).copy()], []
                     while not done and frames < HORIZON:
                         req = (worker_id, counter)
                         counter += 1
                         state = _sim_state(env) if task.get("capture_candidates") else None
-                        flat = _flatten_obs(observation)
+                        if task.get("raw_observation"):
+                            flat = np.asarray(observation, dtype=np.float64).copy()
+                        else:
+                            flat = _flatten_obs(observation)
+                        previous = observations[-2] if capture_trajectory and frames else None
                         messages.put(("action_request", worker_id, req, task["eval_id"], seed,
-                                      len(decisions), frames, flat, state))
+                                      len(decisions), frames, flat, previous if capture_trajectory else state))
                         reply = reply_queue.get(timeout=180.0)
                         if reply[0] != req or reply[1] != "ok":
                             raise RuntimeError(f"actor reply mismatch/error: {reply[1:]}")
@@ -510,12 +517,18 @@ def _worker_main(worker_id, task_queue, messages, reply_queue):
                             if done or frames >= HORIZON:
                                 break
                             observation, reward, terminated, truncated, info = env.step(action)
+                            if capture_trajectory:
+                                observations.append(np.asarray(observation).copy())
+                                executed_actions.append(action.copy())
                             frames += 1
                             success = bool(success or float(reward) > 0.0 or float(info.get("success", 0.0)) > 0.0)
                             done = bool(terminated or truncated)
                     result = {**task, "success": bool(success), "length": int(frames),
                               "decision_count": len(decisions), "last_info_success": float(info.get("success", 0.0)),
                               "decisions": decisions, "worker_id": int(worker_id)}
+                    if capture_trajectory:
+                        result["observations"] = np.asarray(observations)
+                        result["executed_actions"] = np.asarray(executed_actions)
                 elif task["kind"] == "oracle":
                     observation = _reset_saved_state(env, np.asarray(task["sim_state"], dtype=np.float64), int(task["t"]))
                     forced = np.asarray(task["first_actions"], dtype=np.float32).reshape(5, 7)

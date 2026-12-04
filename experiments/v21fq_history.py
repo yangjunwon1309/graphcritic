@@ -411,21 +411,16 @@ def _load_s3(kind):
         directory = OUT / f"training/s3_{kind}/seed_{seed}"
         params.append(flax.serialization.from_bytes(template, (directory / "best_params.msgpack").read_bytes()))
         results.append(json.loads((directory / "result.json").read_text()))
-    stacked = jax.tree_util.tree_map(lambda *values: jnp.stack(values), *params)
-    @jax.jit
-    def predict(p, values):
-        return jnp.mean(jax.vmap(lambda pp: model.apply({"params": pp}, values))(p), axis=0)
-    return model, params, stacked, predict, results
+    return model, params, results
 
 
-def _predict(predict_fn, stacked, inputs, batch=4096):
+def _predict_s3_direct(model, params, inputs):
     import jax
     import jax.numpy as jnp
-    parts = []
-    for start in range(0, len(inputs), batch):
-        out = predict_fn(stacked, jnp.asarray(inputs[start:start+batch], dtype=jnp.float32))
-        parts.append(np.asarray(jax.device_get(out), dtype=np.float64))
-    return np.concatenate(parts, axis=0)
+    values = jnp.asarray(inputs, dtype=jnp.float32)
+    outputs = [np.asarray(jax.device_get(model.apply({"params": p}, values)), dtype=np.float64)
+               for p in params]
+    return np.mean(np.stack(outputs, axis=0), axis=0)
 
 
 def _inputs(x, h, a):
@@ -473,6 +468,7 @@ def offline() -> dict:
     val_predictions = {"s2": s2_base_val, "s3": s3_base_val}
     cand_predictions = {"s2": s2_base_cand, "s3": s3_base_cand}
     coordinate_checks = {}
+    input_checks = {}
     training_results = {"s3-H1": [], "s3-H2": []}
     candidate_raw_x = np.load(OUT / "candidate_raw_x.npy", mmap_mode="r", allow_pickle=False)
 
@@ -495,24 +491,29 @@ def offline() -> dict:
         val_predictions[f"s2-{kind}"] = s2_val_pred
         cand_predictions[f"s2-{kind}"] = s2_cand_pred.reshape(ND, NC, 23)
 
-        model, params, stacked, predict_fn, results = _load_s3(kind)
+        model, params, results = _load_s3(kind)
         training_results[f"s3-{kind}"] = results
         import jax
         import jax.numpy as jnp
-        val_inputs = _inputs(val_x, val_h[kind], val_a)
+        dataset_history = np.load(OUT / f"dataset_{kind}.npy", mmap_mode="r", allow_pickle=False)
+        train_path_inputs = _inputs(np.asarray(obs_norm[val_rows]), np.asarray(dataset_history[val_rows]), val_a)
+        eval_path_inputs = _inputs(val_x, val_h[kind], val_a)
+        input_checks[kind] = float(np.max(np.abs(train_path_inputs - eval_path_inputs)))
+        if input_checks[kind] > 1e-5:
+            raise RuntimeError(f"{kind} val input path max difference exceeds 1e-5: {input_checks[kind]}")
         # Training validation path: apply each saved seed model, then average predictions.
-        direct = [np.asarray(jax.device_get(model.apply({"params": p}, jnp.asarray(val_inputs))),
+        direct = [np.asarray(jax.device_get(model.apply({"params": p}, jnp.asarray(train_path_inputs))),
                               dtype=np.float64) for p in params]
         train_path_pred = np.mean(np.stack(direct, axis=0), axis=0)
-        # Candidate-evaluation path: batched ensemble predictor, run on the same val rows.
-        eval_path_pred = _predict(predict_fn, stacked, val_inputs)
+        # Candidate-evaluation path applies the same individual ensemble models to the same val rows.
+        eval_path_pred = _predict_s3_direct(model, params, eval_path_inputs)
         coordinate_checks[f"s3-{kind}"] = float(np.max(np.abs(train_path_pred - eval_path_pred)))
         if coordinate_checks[f"s3-{kind}"] > 1e-5:
             raise RuntimeError(f"{kind} val path max difference exceeds 1e-5: {coordinate_checks[f's3-{kind}']}")
         val_predictions[f"s3-{kind}"] = val_x + eval_path_pred
         cand_inputs = _inputs(np.asarray(cand_x).reshape(-1,23), np.repeat(cand_h[kind], NC, axis=0),
                               np.asarray(cand_a).reshape(-1,35))
-        delta_c = _predict(predict_fn, stacked, cand_inputs)
+        delta_c = _predict_s3_direct(model, params, cand_inputs)
         cand_predictions[f"s3-{kind}"] = (np.asarray(cand_x).reshape(-1,23) + delta_c).reshape(ND, NC, 23)
 
     # O1 validation errors: convert predictions back to raw HDF5 coordinates before mm/degree calculation.
@@ -575,7 +576,8 @@ def offline() -> dict:
 
     old_tables = json.loads((fq.OUT / "offline_tables.json").read_text())
     # Carry v2.1fq-c control rows unchanged and add the four history-conditioned rows.
-    result = {"coordinate_checks_max_abs": coordinate_checks, "training_results": training_results,
+    result = {"coordinate_checks_max_abs": coordinate_checks, "input_checks_max_abs": input_checks,
+              "training_results": training_results,
               "O1_validation_direct_raw_hdf5": o1_val, "O1_candidates_vs_s0": o1_cand,
               "O2_pair_order": o2, "O3": o3,
               "v2_1fq_c_O1_O3_controls": old_tables,
@@ -595,7 +597,8 @@ def report() -> None:
     prep = json.loads((OUT / "prepare.json").read_text())
     result = json.loads((OUT / "offline_tables.json").read_text())
     lines = ["# v2.1fq-h — 이력 입력 도착 예측", "", "## 1. 좌표 확인·학습 결과", "",
-        f"- val 후보 평가 경로 최대 차이 기준: 1e-5; 실제: `{json.dumps(result['coordinate_checks_max_abs'], sort_keys=True)}`",
+        f"- val 입력 경로 최대 차이 기준: 1e-5; 실제: `{json.dumps(result['input_checks_max_abs'], sort_keys=True)}`",
+        f"- val 예측 경로 최대 차이 기준: 1e-5; 실제: `{json.dumps(result['coordinate_checks_max_abs'], sort_keys=True)}`",
         f"- H1·H2 t=0 zero fill: {prep['t0_zero_fill_count_H1_H2']} / {prep['t0_zero_fill_count_H1_H2']}",
         f"- H1/H2 이력 출처: `{BASELINE_DECISIONS.relative_to(ROOT)}` 및 episode npz",
         f"- 이력 입력 x 후보 일치 최대 차이: {prep['candidate_x_max_abs_difference']:.12g}", "",

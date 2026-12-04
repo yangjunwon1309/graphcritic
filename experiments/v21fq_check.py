@@ -517,7 +517,9 @@ def report():
                      ("gate_attempt2", "gate_attempt2", "gate"),
                      ("data_attempt1", "data_attempt1", "data"),
                      ("reproduce_attempt1", "reproduce_attempt1", "reproduce"),
-                     ("reproduce_attempt2", "reproduce_attempt2", "reproduce"))]
+                     ("reproduce_attempt2", "reproduce_attempt2", "reproduce"),
+                     ("report_attempt1", "report_attempt1", "report"),
+                     ("inputs_attempt1", "inputs_attempt1", "inputs"))]
     for stage, log, prefix in stage_paths:
         metric_path = log / f"{prefix}.memory.json"
         cap_path = log / f"{prefix}.memory-cap-bytes"
@@ -530,7 +532,7 @@ def report():
         if time_path.exists():
             for line in time_path.read_text(errors="replace").splitlines():
                 if line.startswith("Elapsed (wall clock) time"):
-                    raw = line.split(":", 1)[1].strip()
+                    raw = line.rsplit(": ", 1)[1].strip()
                     try:
                         parts = raw.split(":")
                         wall = float(parts[-1]) + (float(parts[-2]) * 60 if len(parts) > 1 else 0) + (float(parts[-3]) * 3600 if len(parts) > 2 else 0)

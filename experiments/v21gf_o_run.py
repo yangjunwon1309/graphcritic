@@ -121,11 +121,14 @@ def relabel(round_id):
         values, indices = jax.lax.top_k(-distances, 16)
         return jnp.sqrt(-values), indices
 
-    rng = np.random.default_rng(0)
     written = 0
     counts = []
     goal_path_max = 0.0
     for variant in range(3):
+        rng = np.random.default_rng(0)
+        if variant == 2:
+            # Match the offline second perturbation for rows present in every round.
+            rng.normal(0, stats["sigma_p"], size=(data.ROWS, 23))
         before = written
         for begin in range(0, len(raw), 256):
             sx = np.asarray(norm[begin:begin+256]).copy()
@@ -167,6 +170,114 @@ def relabel(round_id):
     return result
 
 
+def augment(round_id):
+    from types import SimpleNamespace
+    from experiments import v21b_local_rate_graph as old
+    import time
+
+    started = time.perf_counter()
+    data.augmented_data(round_id)
+    directory = data.graph_dir(round_id)
+    states = data.array(directory, "states")
+    offsets = data.array(directory, "offsets")
+    previous = data.graph_dir(round_id-1)
+    previous_rows = data.load(iq.GRAPH / "node_rows.npy") if round_id == 1 else data.array(previous, "node_rows")
+    previous_radii = data.load(iq.GRAPH / "local_radii.npy") if round_id == 1 else data.array(previous, "local_radii")
+    previous_edges = data.load(iq.GRAPH / "component_edges_upper.npy") if round_id == 1 else data.array(previous, "component_edges_upper")
+    previous_cost = data.load(iq.GRAPH / "cost_steps.npy")[previous_rows] if round_id == 1 else data.array(previous, "node_cost")
+    # v2.1b's five-frame feature path consumes the first 23 dimensions.
+    dataset = SimpleNamespace(observations=states, demo_offsets=offsets, demo_skill=data.array(directory, "skill"))
+    graph = old._node_graph("square", dataset, states[:, :23], "xyzw", "xyzw", directory, data.ScopeWatch())
+    if not np.array_equal(graph["node_rows"][:len(previous_rows)], previous_rows):
+        raise RuntimeError("graph node ordering changed across rounds")
+    graph["radii"][:len(previous_radii)] = previous_radii
+    np.save(directory / "local_radii.npy", graph["radii"].astype(np.float32), allow_pickle=False)
+    scan = old._scan_edges("square", graph, directory, data.ScopeWatch(), include_gsr_diagnostic=False,
+                           include_motion_stats=False)
+    fresh = np.asarray(scan["component_edges"])
+    # Keep all existing edges; add accepted bridges with at least one new endpoint.
+    new = fresh[(fresh[:, 0] >= len(previous_rows)) | (fresh[:, 1] >= len(previous_rows))]
+    edges = np.unique(np.concatenate((np.asarray(previous_edges), new)), axis=0)
+    data.save(directory / "component_edges_upper.npy", edges, np.int32)
+    success = data.array(directory, "success")
+    goals = data.array(directory, "goals")
+    costs, _ = old._graph_costs(graph, edges, goals, offsets, 5, "local", success_by_demo=success)
+    _, row_cost = old._row_costs(costs, graph, goals, offsets, len(states), success_by_demo=success)
+    data.save(directory / "node_cost.npy", costs)
+    data.save(directory / "cost_steps_v.npy", row_cost)
+    data.normalized_data(round_id)
+    same = graph["node_demo"][edges[:, 0]] == graph["node_demo"][edges[:, 1]]
+    result = {"nodes": len(costs), "bridge_same": int(same.sum()), "bridge_cross": int((~same).sum()),
+              "temporal": len(costs)-len(success), "finite_node_rate": float(np.isfinite(costs).mean()),
+              "monotonic_violations": int(np.count_nonzero(costs[:len(previous_cost)] > previous_cost)),
+              "online_steps": len(states)-data.ROWS-50*round_id,
+              "wall_seconds": time.perf_counter()-started}
+    data.write_json(directory / "summary.json", result)
+    return result
+
+
+def train_inverse(round_id):
+    import flax.serialization as serial
+    import jax
+    import jax.numpy as jnp
+    import optax
+    import v21gf_learning as learning
+
+    started = time.perf_counter()
+    learning.inverse_arrays(round_id)
+    folder = data.graph_dir(round_id).parent / "inverse"
+    x, y, vx, vy = [data.array(folder, k) for k in ("train_x", "train_y", "val_x", "val_y")]
+    graph = data.graph_dir(round_id)
+    offsets = data.array(graph, "offsets")
+    val_mask = np.repeat(data.array(graph, "val_demo"), np.diff(offsets))
+    all_rows = data.pair_rows(offsets)
+    training_rows = all_rows[~val_mask[all_rows]]
+    mask = np.ones((len(training_rows), 35), dtype=np.float32)
+    mask[training_rows >= data.ROWS, 6::7] = 0
+    model = iq._model_factory()
+    optimizer = optax.adamw(1e-3, weight_decay=1e-4)
+
+    @jax.jit
+    def update(params, state, xb, yb, mb):
+        def objective(p):
+            error = (model.apply({"params": p}, xb) - yb)**2
+            return jnp.sum(error * mb) / jnp.sum(mb)
+        loss, grad = jax.value_and_grad(objective)(params)
+        delta, state = optimizer.update(grad, state, params)
+        return optax.apply_updates(params, delta), state, loss
+
+    @jax.jit
+    def val_loss(params):
+        return jnp.mean((model.apply({"params": params}, jnp.asarray(vx)) - jnp.asarray(vy))**2)
+
+    records = []
+    for seed in range(5):
+        params = model.init(jax.random.PRNGKey(seed), jnp.zeros((1, 45), dtype=jnp.float32))["params"]
+        params = serial.from_bytes(params, learning.inverse_path(round_id-1, seed).read_bytes())
+        opt_state = optimizer.init(params)
+        rng = np.random.default_rng(seed)
+        best, misses, best_params, best_step = np.inf, 0, params, 0
+        for step in range(1, 10001):
+            picks = rng.integers(0, len(x), 1024)
+            params, opt_state, loss = update(params, opt_state, x[picks], y[picks], mask[picks])
+            if step % 1000 == 0:
+                value = float(val_loss(params))
+                if value < best:
+                    best, misses, best_params, best_step = value, 0, params, step
+                else:
+                    misses += 1
+                print(f"inverse round={round_id} seed={seed} step={step} val={value}", flush=True)
+                if misses == 5:
+                    break
+        digest = learning.save_params(learning.inverse_path(round_id, seed), best_params)
+        records.append({"seed": seed, "best_step": best_step, "steps": step, "val_mse": best, "sha256": digest})
+    predicted = learning.inverse_predictor(round_id)(vx)
+    return {"models": records, "steps": sum(r["steps"] for r in records),
+            "training_rows": len(x), "online_masked_rows": int(np.count_nonzero(training_rows >= data.ROWS)),
+            "validation_rows": len(vx), "val_error": iq._action_error(predicted, vy),
+            "seconds": time.perf_counter()-started}
+
+
 def main():
     import v21gf_learning as learning
     import v21gf_online as online
@@ -189,6 +300,24 @@ def main():
     elif args.stage.startswith("eval_0_1_"):
         step = int(args.stage.rsplit("_", 1)[1])
         result = online.evaluate(0, "1", step, OUT / "offline" / args.stage)
+    elif args.stage.startswith("collect_"):
+        round_id = int(args.stage.rsplit("_", 1)[1])
+        previous = round_id-1
+        result = online.evaluate(previous, "1", 100000+previous*20000, OUT / f"r{round_id}/collect", collect=True)
+    elif args.stage.startswith("graph_"):
+        result = augment(int(args.stage.rsplit("_", 1)[1]))
+    elif args.stage.startswith("label_"):
+        result = relabel(int(args.stage.rsplit("_", 1)[1]))
+    elif args.stage.startswith("flow_"):
+        result = learning.train_flow(int(args.stage.rsplit("_", 1)[1]))
+    elif args.stage.startswith("inverse_"):
+        result = train_inverse(int(args.stage.rsplit("_", 1)[1]))
+    elif args.stage.startswith("eval_"):
+        parts = args.stage.split("_")
+        round_id = int(parts[1])
+        mode = parts[2]
+        step = 100000 + round_id*20000 if mode == "1" else None
+        result = online.evaluate(round_id, mode, step, OUT / f"r{round_id}" / args.stage)
     else:
         raise ValueError(args.stage)
     result["stage_seconds"] = time.perf_counter() - started

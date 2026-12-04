@@ -647,6 +647,7 @@ def offline() -> dict:
 
 def _actor_candidate_record(actor_info, observation, seed, decision, eval_id, support, previous,
                             *, continuous=False, project=True):
+    started = time.perf_counter()
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -683,16 +684,21 @@ def _actor_candidate_record(actor_info, observation, seed, decision, eval_id, su
     detail = {
         "eval_id": str(eval_id), "seed": int(seed), "decision": int(decision),
         "selected_index": chosen, "stage": "local_graph_q_d1_k16",
+        "selected_A_nearest": 0.0, "selected_A_tilde": 0.0, "b_tie_count": 0,
+        "selected_projection_residual": 0.0, "selected_u": 0.0,
+        "negative_A_reference_rows": 0, "selected_score": 0.0,
+        "selected_u_percentile": 0.0,
         "argmin_q_index": int(order[0]), "q_min": minimum,
         "q_second": float(sorted_values[1]), "q_range": [float(qvals.min()), float(qvals.max())],
         "q_values": qvals.tolist(), "candidate_indices": list(range(N_CANDIDATES)),
         "proposals": proposals,
     }
-    return prefixes[chosen], 0.0, detail
+    return prefixes[chosen], time.perf_counter() - started, detail
 
 
 def online(step: int) -> dict:
     import jax
+    jax.config.update("jax_enable_x64", True)
     import jax.numpy as jnp
     import numpy as np
     import scipy.spatial
@@ -750,6 +756,7 @@ def online(step: int) -> dict:
     all_decisions = _read_jsonl(decision_path)
     seen_decisions = {(r["eval_id"], int(r["seed"]), int(r["decision"])) for r in all_decisions}
     original = base._candidate_record
+    original_compact = base._compact_detail
 
     def candidate(*args, **kwargs):
         result = _actor_candidate_record(*args, **kwargs)
@@ -761,6 +768,9 @@ def online(step: int) -> dict:
             seen_decisions.add(key)
         return result
     base._candidate_record = candidate
+    base._compact_detail = lambda detail: {k: detail[k] for k in (
+        "eval_id", "seed", "decision", "selected_index", "stage", "argmin_q_index",
+        "q_min", "q_second", "q_range")}
     pool = base.WorkerPool(workers)
     started = time.perf_counter()
     try:
@@ -771,6 +781,7 @@ def online(step: int) -> dict:
     finally:
         memory = pool.close()
         base._candidate_record = original
+        base._compact_detail = original_compact
     episode_rows = [r for r in _read_jsonl(episode_path) if r.get("eval_id") == eval_id]
     if len({int(r["seed"]) for r in episode_rows}) != 50:
         raise RuntimeError(f"online evaluation incomplete at {step}: {len(episode_rows)}/50")

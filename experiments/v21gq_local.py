@@ -159,6 +159,8 @@ def tables():
 def write_report(data,align=None):
  if align is None:
   x=readj(OUT/"alignment.json"); align=x
+ if "rounded_values_match" not in align:
+  align["rounded_values_match"]=[round(align["r0_success_candidate_r1_rate"],6)==0.341826,round(align["r0_failure_candidate_r1_rate"],6)==0.097501]
  inp=readj(OUT/"input_summary.json"); commits=subprocess.check_output(["git","log","--format=%h %s","origin/quasi_develop..HEAD"],cwd=ROOT,text=True).splitlines()
  lines=["# Graph Critic v2.1gq-l — 국소 C̄ 재확인","","## 1. 입력·정렬 확인","",f"- 결정 수: {inp['candidate_decision_count']}; 후보 수: {inp['candidate_count']}; r: 0, 1",f"- κ₁: {inp['kappa_d1']}; κ₂: {inp['kappa_d2']}","- 입력 SHA-256:"]
  for k,v in inp["input_hashes"].items(): lines.append(f"  - {k}: `{v}`")

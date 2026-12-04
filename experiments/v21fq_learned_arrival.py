@@ -284,11 +284,11 @@ def _model_factory():
     return ArrivalMLP()
 
 
-def _arrays_for_rows(rows: np.ndarray, obs, chunks, ends):
+def _arrays_for_rows(rows: np.ndarray, obs, chunks, mean, std):
     import numpy as np
-    x = np.asarray(obs[rows], dtype=np.float32)
+    x = ((np.asarray(obs[rows], dtype=np.float64) - mean) / std).astype(np.float32)
     a = np.asarray(chunks[rows], dtype=np.float32)
-    y = np.asarray(obs[rows + 5], dtype=np.float32) - x
+    y = ((np.asarray(obs[rows + 5], dtype=np.float64) - np.asarray(obs[rows], dtype=np.float64)) / std).astype(np.float32)
     return np.concatenate([x, a], axis=1), y
 
 
@@ -307,10 +307,12 @@ def train(seed: int) -> dict:
     meta, paths = _metadata()
     obs = np.load(paths["observations"], mmap_mode="r", allow_pickle=False)
     actions = np.load(paths["action_chunks"], mmap_mode="r", allow_pickle=False)
+    mean = np.asarray(meta["observation_mean"], dtype=np.float64)
+    std = np.asarray(meta["observation_std"], dtype=np.float64)
     train_rows = np.load(OUT / "train_rows.npy", mmap_mode="r", allow_pickle=False)
     val_rows = np.load(OUT / "val_rows.npy", mmap_mode="r", allow_pickle=False)
-    x_train, y_train = _arrays_for_rows(train_rows, obs, actions, None)
-    x_val, y_val = _arrays_for_rows(val_rows, obs, actions, None)
+    x_train, y_train = _arrays_for_rows(train_rows, obs, actions, mean, std)
+    x_val, y_val = _arrays_for_rows(val_rows, obs, actions, mean, std)
     model = _model_factory()
     params = model.init(jax.random.PRNGKey(seed), jnp.zeros((1, 58), dtype=jnp.float32))["params"]
     optimizer = optax.adamw(learning_rate=1e-3, weight_decay=1e-4)
@@ -367,6 +369,7 @@ def train(seed: int) -> dict:
               "validation_rows": int(len(x_val)), "best_step": best_step,
               "stopped_step": int(history[-1]["step"]), "best_validation_mse": best_loss,
               "validation_mse_at_stop": history[-1]["validation_mse"],
+              "input_output_convention": "standardized_observation_and_standardized_delta",
               "training_seconds": time.perf_counter() - started,
               "params_sha256": _sha(model_dir / "best_params.msgpack"), "passed": True}
     _json(model_dir / "result.json", result)
@@ -374,12 +377,36 @@ def train(seed: int) -> dict:
     return result
 
 
-def _load_predictors():
+def _convert_raw_params_to_standardized(params, mean, std):
+    """Reparameterize legacy raw-x/raw-delta weights without optimization."""
+    import jax.numpy as jnp
+    import numpy as np
+    first = params["Dense_0"]
+    kernel = np.asarray(first["kernel"], dtype=np.float64)
+    bias = np.asarray(first["bias"], dtype=np.float64)
+    first_kernel = kernel.copy()
+    first_kernel[:23] = kernel[:23] * np.asarray(std, dtype=np.float64)[:, None]
+    first_bias = bias + np.asarray(mean, dtype=np.float64) @ kernel[:23]
+    first["kernel"] = jnp.asarray(first_kernel, dtype=jnp.float32)
+    first["bias"] = jnp.asarray(first_bias, dtype=jnp.float32)
+    final = params["Dense_3"]
+    out_scale = 1.0 / np.asarray(std, dtype=np.float64)
+    final["kernel"] = jnp.asarray(np.asarray(final["kernel"], dtype=np.float64) * out_scale[None, :],
+                                  dtype=jnp.float32)
+    final["bias"] = jnp.asarray(np.asarray(final["bias"], dtype=np.float64) * out_scale,
+                                dtype=jnp.float32)
+    return params
+
+
+def _load_predictors(*, convert_legacy: bool = True):
     import flax
     import jax
     import jax.numpy as jnp
     model = _model_factory()
     template = model.init(jax.random.PRNGKey(0), jnp.zeros((1, 58), dtype=jnp.float32))["params"]
+    meta, _ = _metadata()
+    mean = np.asarray(meta["observation_mean"], dtype=np.float64)
+    std = np.asarray(meta["observation_std"], dtype=np.float64)
     params = []
     results = []
     for seed in range(5):
@@ -387,14 +414,35 @@ def _load_predictors():
         result_path = OUT / f"training/seed_{seed}/result.json"
         if not p.is_file() or not result_path.is_file():
             raise FileNotFoundError(f"predictor seed {seed} incomplete")
-        params.append(flax.serialization.from_bytes(template, p.read_bytes()))
-        results.append(json.loads(result_path.read_text()))
+        loaded = flax.serialization.from_bytes(template, p.read_bytes())
+        result = json.loads(result_path.read_text())
+        convention = result.get("input_output_convention", "raw_observation_and_raw_delta")
+        if convention == "raw_observation_and_raw_delta" and convert_legacy:
+            loaded = _convert_raw_params_to_standardized(loaded, mean, std)
+            result["loaded_parameter_conversion"] = "raw_observation_and_raw_delta_to_standardized_observation_and_delta"
+        elif convention != "standardized_observation_and_standardized_delta":
+            raise RuntimeError(f"unknown predictor input/output convention at seed {seed}: {convention}")
+        params.append(loaded)
+        results.append({**result, "stored_input_output_convention": convention})
     stacked = jax.tree_util.tree_map(lambda *values: jnp.stack(values), *params)
 
     @jax.jit
     def predict(p, values):
         return jnp.mean(jax.vmap(lambda pp: model.apply({"params": pp}, values))(p), axis=0)
     return model, params, stacked, predict, results
+
+
+def _predict_arrival(predict_fn, stacked, observations, action_chunks):
+    """Use one shared candidate/validation path in standardized coordinates."""
+    import numpy as np
+    x = np.asarray(observations, dtype=np.float32)
+    a = np.asarray(action_chunks, dtype=np.float32)
+    original_shape = x.shape[:-1]
+    x_flat = x.reshape(-1, 23)
+    a_flat = a.reshape(-1, 35)
+    inputs = np.concatenate([x_flat, a_flat], axis=1)
+    delta = _predict(predict_fn, stacked, inputs)
+    return (x_flat.astype(np.float64) + delta).reshape(*original_shape, 23), delta.reshape(*original_shape, 23)
 
 
 def _predict(predict_fn, stacked, inputs, batch=4096):
@@ -575,10 +623,7 @@ def offline() -> dict:
     labels1 = np.load(OLD / "labels_r1.npy", mmap_mode="r", allow_pickle=False)
     critic = np.load(OLD / "score_critic_sigma.npy", mmap_mode="r", allow_pickle=False)
     target_rows = json.loads(TARGETS.read_text())
-    candidate_in = np.concatenate([np.asarray(cand_x).reshape(-1, 23),
-                                   np.asarray(cand_a).reshape(-1, 35)], axis=1).astype(np.float32)
-    pred_delta = _predict(predict_fn, stacked, candidate_in)
-    s3 = np.asarray(cand_x, dtype=np.float64) + pred_delta.reshape(N_DECISIONS, N_CANDIDATES, 23)
+    s3, pred_delta = _predict_arrival(predict_fn, stacked, cand_x, cand_a)
     _save_npy(OUT / "candidate_s3.npy", s3)
     for metric, kappa in ((1, KAPPA1), (2, KAPPA2)):
         q, node, distance, cost = _score_all(s3, metric, nodes, costs, inv, kappa)
@@ -591,7 +636,8 @@ def offline() -> dict:
     train_rows = np.load(OUT / "train_rows.npy", mmap_mode="r", allow_pickle=False)
     val_rows = np.load(OUT / "val_rows.npy", mmap_mode="r", allow_pickle=False)
     demos = np.load(OUT / "demo_ids.npy", mmap_mode="r", allow_pickle=False)
-    obs = np.load(paths["observations"], mmap_mode="r", allow_pickle=False)
+    raw_obs = np.load(paths["observations"], mmap_mode="r", allow_pickle=False)
+    obs = np.load(OLD / "cache/normalized_obs.npy", mmap_mode="r", allow_pickle=False)
     act = np.load(paths["action_chunks"], mmap_mode="r", allow_pickle=False)
     means = np.asarray(meta["observation_mean"], dtype=np.float64)
     stds = np.asarray(meta["observation_std"], dtype=np.float64)
@@ -599,13 +645,12 @@ def offline() -> dict:
     y_val = np.asarray(obs[target_row], dtype=np.float64)
     val_x = np.asarray(obs[val_rows], dtype=np.float64)
     val_a = np.asarray(act[val_rows], dtype=np.float64)
-    f_val_delta = _predict(predict_fn, stacked, np.concatenate([val_x, val_a], axis=1).astype(np.float32))
-    f_val = val_x + f_val_delta
+    f_val, _ = _predict_arrival(predict_fn, stacked, val_x, val_a)
     train_obs = np.asarray(obs[train_rows], dtype=np.float64)
     train_act = np.asarray(act[train_rows], dtype=np.float64)
     train_y = np.asarray(obs[train_rows + 5], dtype=np.float64) - train_obs
-    train_open = np.asarray(obs[train_rows, 7] >= 0.02)
-    val_open = np.asarray(obs[val_rows, 7] >= 0.02)
+    train_open = np.asarray(raw_obs[train_rows, 7] >= 0.02)
+    val_open = np.asarray(raw_obs[val_rows, 7] >= 0.02)
     phi_train, phi_val = _phi(train_act), _phi(val_a)
     linear_val = np.empty_like(f_val)
     linear_models = {}

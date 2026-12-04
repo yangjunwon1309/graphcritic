@@ -663,7 +663,7 @@ def _offline() -> dict:
     candidate_h2 = np.asarray(np.load(HIST / "candidate_H2.npy", mmap_mode="r", allow_pickle=False), dtype=np.float64)
     candidate_s0 = np.load(OLD / "candidate_s0.npy", mmap_mode="r", allow_pickle=False)
     candidate_actions = np.load(fq.OUT / "candidate_actions.npy", mmap_mode="r", allow_pickle=False)
-    target_sources, target_nodes = _target_sets(obs, offsets, candidate_x)
+    _valid_target_sources, target_sources, target_nodes = _target_sets(obs, offsets, candidate_x)
     target_x = np.asarray(obs[target_nodes], dtype=np.float64)
     target_actions = np.asarray(actions[target_sources], dtype=np.float64).reshape(N_DECISIONS, K, 35)
     target_x_flat = target_x.reshape(-1, 23)

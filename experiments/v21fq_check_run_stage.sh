@@ -7,7 +7,7 @@ PY=$ROOT/.pixi/envs/bench/bin/python
 WATCH=$ROOT/experiments/v21oc_watch_pss.py
 MEMORY=$ROOT/experiments/v21oc_memory.py
 OUT=$ROOT/outputs/robomimic/square_mh/v21oc/learned_arrival_check
-if [[ $# -ne 1 ]]; then echo "usage: $0 {gate|data|inputs|reproduce|offline|report}" >&2; exit 2; fi
+if [[ $# -ne 1 ]]; then echo "usage: $0 {gate|alignment|data|inputs|reproduce|offline|report}" >&2; exit 2; fi
 STAGE=$1
 mkdir -p "$OUT/logs"
 for REPO in "$ROOT" "$ROOT/third_party/qc" "$ROOT/third_party/fql" "$ROOT/third_party/dqc"; do

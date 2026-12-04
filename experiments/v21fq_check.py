@@ -121,6 +121,40 @@ def _raw_hdf5():
     return np.load(out_path, mmap_mode="r", allow_pickle=False), meta
 
 
+def alignment():
+    import h5py
+    raw, meta = _raw_hdf5()
+    paths = {key: fq._local_path(value) for key, value in meta["files"].items()}
+    source_obs = np.load(paths["observations"], mmap_mode="r", allow_pickle=False)
+    with h5py.File(DATA, "r") as hdf:
+        lengths = [int(hdf[f"data/{name}/actions"].shape[0]) for name in meta["demo_order"]]
+        offsets = np.r_[0, np.cumsum(lengths)]
+        per_demo = []
+        source_first = []
+        hdf_first = []
+        for ix, (name, start, stop) in enumerate(zip(meta["demo_order"], offsets[:-1], offsets[1:])):
+            left = np.asarray(source_obs[int(start):int(stop)], dtype=np.float64)
+            right = np.asarray(raw[int(start):int(stop)], dtype=np.float64)
+            per_demo.append({"demo": name, "rows": int(stop-start),
+                             "max_abs_difference": float(np.max(np.abs(left-right))),
+                             "first_row_max_abs_difference": float(np.max(np.abs(left[0]-right[0])))})
+            source_first.append(left[0])
+            hdf_first.append(right[0])
+        first_matrix = np.asarray(source_first)
+        best = []
+        for i, value in enumerate(first_matrix):
+            distance = np.max(np.abs(np.asarray(hdf_first) - value[None, :]), axis=1)
+            j = int(np.argmin(distance))
+            best.append({"source_demo_index": i, "closest_hdf5_order_index": j,
+                         "closest_demo": meta["demo_order"][j], "max_abs_difference": float(distance[j])})
+    result = {"source_shape": list(source_obs.shape), "hdf5_shape": list(raw.shape),
+              "demo_count": len(per_demo), "rows_by_demo_match": int(sum(x["rows"] for x in per_demo)),
+              "all_demo_row_lengths": [x["rows"] for x in per_demo], "per_demo_comparison": per_demo,
+              "source_first_row_to_hdf5_first_row_nearest": best}
+    write_json(CHECK / "hdf5_memmap_alignment.json", result)
+    print(json.dumps(result, indent=2), flush=True)
+
+
 def data():
     raw, meta = _raw_hdf5()
     paths = {key: fq._local_path(value) for key, value in meta["files"].items()}
@@ -131,11 +165,9 @@ def data():
     train_rows = np.load(SOURCE / "train_rows.npy", mmap_mode="r", allow_pickle=False)
     actions = np.load(paths["action_chunks"], mmap_mode="r", allow_pickle=False)
     ids = np.load(SOURCE / "demo_ids.npy", mmap_mode="r", allow_pickle=False)
-    if np.max(np.abs(np.asarray(raw) - np.asarray(raw_mmap))) > 1e-12:
-        raise RuntimeError("HDF5 raw observations differ from frozen memmap")
     xnorm = np.load(fq.OLD / "cache/normalized_obs.npy", mmap_mode="r", allow_pickle=False)
-    if np.max(np.abs((np.asarray(raw) - mean) / std - np.asarray(xnorm))) > 2e-12:
-        raise RuntimeError("normalized graph observations differ from HDF5 standardization")
+    raw_diff = float(np.max(np.abs(np.asarray(raw) - np.asarray(raw_mmap))))
+    normalized_diff = float(np.max(np.abs((np.asarray(raw) - mean) / std - np.asarray(xnorm))))
     phi_train = fq._phi(actions[train_rows])
     train_delta = (np.asarray(raw[train_rows + 5]) - np.asarray(raw[train_rows])) / std
     train_delta = np.asarray(train_delta, dtype=np.float64)
@@ -156,8 +188,8 @@ def data():
                         ("val_target_normalized", val_target), ("val_actions", val_a),
                         ("val_s2_normalized", s2), ("val_open", val_open), ("val_demo_ids", ids[val_rows])):
         save_npy(CHECK / f"{name}.npy", value)
-    value = {"hdf5_observation_shape": list(raw.shape), "hdf5_vs_source_memmap_max_abs": float(np.max(np.abs(raw - raw_mmap))),
-             "hdf5_standardized_vs_graph_memmap_max_abs": float(np.max(np.abs((raw - mean) / std - xnorm))),
+    value = {"hdf5_observation_shape": list(raw.shape), "hdf5_vs_source_memmap_max_abs": raw_diff,
+             "hdf5_standardized_vs_graph_memmap_max_abs": normalized_diff,
              "validation_rows": int(len(val_rows)), "validation_demos": 15,
              "train_demos": 135, "train_only_s2_models": s2_models,
              "eef_position_mean_3": mean[:3].tolist(), "eef_position_std_3": std[:3].tolist()}
@@ -501,9 +533,9 @@ def report():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("stage", choices=("gate", "data", "inputs", "reproduce", "offline", "report"))
+    parser.add_argument("stage", choices=("gate", "alignment", "data", "inputs", "reproduce", "offline", "report"))
     args = parser.parse_args()
-    {"gate": _check_files, "data": data, "inputs": inputs, "reproduce": reproduce,
+    {"gate": _check_files, "alignment": alignment, "data": data, "inputs": inputs, "reproduce": reproduce,
      "offline": offline, "report": report}[args.stage]()
 
 

@@ -512,6 +512,9 @@ def _report() -> None:
         if not p.is_file():
             continue
         r = json.loads(p.read_text())
+        if stage.startswith("eval_") and r.get("wall_seconds"):
+            r["episodes_per_second"] = 50.0 / float(r["wall_seconds"])
+            p.write_text(json.dumps(r, indent=2, sort_keys=True) + "\n")
         lines.append(f"| {stage} | {r.get('memory_cap_bytes','')} | {r.get('workers','—')} | {r.get('wall_seconds','—')} | {r.get('episodes_per_second','—')} | {r.get('max_process_tree_pss_bytes','')} | {r.get('max_process_tree_rss_bytes_record_only','')} | {r.get('exit_code','')} | {r.get('gpu','—')} |")
         gpu_log = OUT / "logs" / f"{stage}.nvidia-smi.txt"
         if gpu_log.is_file():

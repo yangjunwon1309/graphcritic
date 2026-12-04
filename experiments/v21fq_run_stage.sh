@@ -9,9 +9,14 @@ mkdir -p "$OUT/logs"
 CAP=$(.pixi/envs/bench/bin/python experiments/v21oc_memory.py --print-cap)
 .pixi/envs/bench/bin/python experiments/v21oc_memory.py --record "$OUT/logs/memory_caps.jsonl" > "$OUT/logs/${STAGE}.free-before.txt"
 
+set +e
+nvidia-smi > "$OUT/logs/${STAGE}.nvidia-smi.txt" 2>&1
+SMI_CODE=$?
+set -e
 GPU_OK=1
-nvidia-smi > "$OUT/logs/${STAGE}.nvidia-smi.txt" 2>&1 || GPU_OK=0
-printf '%s\n' "$GPU_OK" > "$OUT/logs/${STAGE}.nvidia-smi.exit-code"
+if [[ "$SMI_CODE" != 0 ]]; then GPU_OK=0; fi
+printf '%s\n' "$SMI_CODE" > "$OUT/logs/${STAGE}.nvidia-smi.exit-code"
+printf '%s\n' "$GPU_OK" > "$OUT/logs/${STAGE}.gpu-available"
 
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 export V21OC_MEMORY_CAP_BYTES="$CAP"

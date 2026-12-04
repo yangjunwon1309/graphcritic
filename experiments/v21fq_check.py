@@ -83,8 +83,13 @@ def _check_files():
                        "best_validation_mse": result["best_validation_mse"],
                        "stored_convention": result.get("input_output_convention", "raw_observation_and_raw_delta")})
     arrays = {}
-    for name in ("candidate_x", "candidate_actions", "candidate_s0", "candidate_s2", "candidate_s3"):
-        a = np.load(SOURCE / f"{name}.npy", mmap_mode="r", allow_pickle=False)
+    array_paths = {"candidate_x": SOURCE / "candidate_x.npy",
+                   "candidate_actions": SOURCE / "candidate_actions.npy",
+                   "candidate_s0": fq.OLD / "candidate_s0.npy",
+                   "candidate_s2": fq.OLD / "candidate_s2.npy",
+                   "candidate_s3": SOURCE / "candidate_s3.npy"}
+    for name, path in array_paths.items():
+        a = np.load(path, mmap_mode="r", allow_pickle=False)
         arrays[name] = {"shape": list(a.shape), "dtype": str(a.dtype)}
     if arrays["candidate_x"]["shape"] != [116, 32, 23] or arrays["candidate_actions"]["shape"] != [116, 32, 35]:
         raise RuntimeError(f"candidate shapes mismatch: {arrays}")

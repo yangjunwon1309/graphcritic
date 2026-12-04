@@ -835,7 +835,9 @@ def report() -> None:
         path = OUT / "logs" / f"{step}.nvidia-smi.txt"
         if path.exists():
             code = (OUT / "logs" / f"{step}.nvidia-smi.exit-code").read_text().strip() if (OUT / "logs" / f"{step}.nvidia-smi.exit-code").exists() else "NA"
-            lines.append(f"- nvidia-smi {step}: 종료 코드 {code}; 출력 `{path}`")
+            device_line = next((line.strip("| ") for line in path.read_text(errors="ignore").splitlines()
+                                if "NVIDIA-SMI" in line), "unavailable")
+            lines.append(f"- nvidia-smi {step}: exit {code}; {device_line}; output `{path}`")
     lines += ["", "| seed | device | best step | stopped step | validation MSE | params SHA-256 |",
               "|---:|---|---:|---:|---:|---|"]
     for row in train_results:
@@ -854,9 +856,11 @@ def report() -> None:
     for row in online_rows:
         lines.append(f"| {row['step']} | {row['episodes']} | {row['success_count']} | {row['success_rate']:.6f} | {row['successful_length_p50']} | {row['comparison_v21s2_success_rate']:.6f} |")
     lines += ["", "## 4. 단계별 자원", "",
-              "| stage | MemoryMax bytes | W | wall seconds | episodes/s or rows/s | max PSS bytes | max RSS bytes | exit code | GPU |",
+              "| stage | MemoryMax bytes | W | wall time | throughput | max PSS bytes | max RSS bytes | exit code | GPU |",
               "|---|---:|---:|---:|---:|---:|---:|---:|---|"]
-    for stage in ("input_gate", "prepare", "train_0", "train_1", "train_2", "train_3", "train_4", "offline", "online_100000", "online_200000", "online_300000", "report"):
+    stages = ("input_gate", "prepare", "train_0", "train_1", "train_2", "train_3", "train_4",
+              "offline", "online_100000", "online_200000", "online_300000")
+    for stage in stages:
         met_path = OUT / "logs" / f"{stage}.memory.json"
         if not met_path.exists():
             continue
@@ -868,23 +872,41 @@ def report() -> None:
             for line in time_path.read_text(errors="ignore").splitlines():
                 if "Elapsed (wall clock) time" in line:
                     wall = line.split(": ", 1)[-1].strip()
+        try:
+            parts = wall.split(":")
+            wall_seconds = float(parts[-1]) + 60 * float(parts[-2]) + (3600 * float(parts[-3]) if len(parts) == 3 else 0)
+        except (ValueError, IndexError):
+            wall_seconds = None
         source = OUT / (f"training/seed_{stage[-1]}/result.json" if stage.startswith("train_") else
-                        f"eval/online/{stage.split('_')[-1]}/resources.json" if stage.startswith("online_") else
-                        f"{stage}.json" if stage in ("prepare", "offline") else "")
-        work = "—"
-        if source and source.is_file():
-            val = json.loads(source.read_text())
-            if stage.startswith("online_"):
-                work = f"{val.get('episodes_per_second', 0):.6f}"
-            elif stage == "prepare":
-                work = str(val.get("training_rows", "—"))
-            elif stage == "offline":
-                work = str(N_DECISIONS * N_CANDIDATES)
-        res = OUT / "logs" / f"{stage}.resources.json"
+                        f"eval/online/{stage.removeprefix('online_')}/resources.json" if stage.startswith("online_") else
+                        "offline_tables.json" if stage == "offline" else
+                        "prepare.json" if stage == "prepare" else "input_gate.json" if stage == "input_gate" else "")
+        val = json.loads(source.read_text()) if source and source.is_file() else {}
+        if stage.startswith("online_"):
+            workers = val.get("workers", "NA")
+            throughput = f"{val.get('episodes_per_second', 0):.6f} episodes/s"
+            gpu = ", ".join(val.get("device", [])) or "NA"
+        elif stage.startswith("train_"):
+            workers = 1
+            steps_per_second = val.get("stopped_step", 0) / val.get("training_seconds", 1)
+            throughput = f"{steps_per_second:.3f} steps/s"
+            gpu = ", ".join(val.get("device", [])) or "NA"
+        elif stage == "offline":
+            workers = 1
+            throughput = f"{(N_DECISIONS * N_CANDIDATES) / wall_seconds:.3f} candidates/s" if wall_seconds else "NA"
+            gpu = ", ".join(val.get("jax_devices", [])) or "NA"
+        elif stage == "prepare":
+            workers = 1
+            throughput = f"{N_NODES / wall_seconds:.3f} rows/s" if wall_seconds else "NA"
+            gpu = "no"
+        else:
+            workers = 1
+            throughput = "NA"
+            gpu = "no"
         pss = met.get("max_process_tree_pss_bytes", "NA")
         rss = met.get("max_process_tree_rss_bytes_record_only", "NA")
         code = met.get("exit_code", "NA")
-        lines.append(f"| {stage} | {cap} | {work} | {wall} | {work} | {pss} | {rss} | {code} | see nvidia-smi log |")
+        lines.append(f"| {stage} | {cap} | {workers} | {wall} | {throughput} | {pss} | {rss} | {code} | {gpu} |")
     prior = subprocess.check_output(["git", "log", "--format=%h %s", "origin/quasi_develop..HEAD"],
                                     cwd=ROOT, text=True).splitlines()
     lines += ["", "## 5. 산출물, 커밋, push 명령", "",

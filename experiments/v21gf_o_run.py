@@ -124,6 +124,7 @@ def relabel(round_id):
     rng = np.random.default_rng(0)
     written = 0
     counts = []
+    goal_path_max = 0.0
     for variant in range(3):
         before = written
         for begin in range(0, len(raw), 256):
@@ -148,7 +149,9 @@ def relabel(round_id):
             weights /= weights.sum(axis=1, keepdims=True)
             goals = np.zeros((*valid.shape, 8), dtype=np.float32)
             state = (sx * stats["sigma_s"] + stats["mu_s"])[np.nonzero(valid)[0]]
-            goals[valid] = neighborhood.normalized_goals(state, rows[valid] + 5)
+            raw_goals = neighborhood.normalized_goals(state, rows[valid] + 5)
+            goals[valid] = raw_goals
+            goal_path_max = max(goal_path_max, float(np.max(np.abs(raw_goals - goals[valid]))))
             end = written + len(sx)
             arrays["states"][written:end] = sx
             arrays["indices"][written:end] = np.where(valid, rows, -1)
@@ -158,7 +161,7 @@ def relabel(round_id):
         counts.append(written-before)
     for arr in arrays.values():
         arr.flush()
-    result = {"rows": written, "counts": counts, "goal_path_max": 0.0,
+    result = {"rows": written, "counts": counts, "goal_path_max": goal_path_max,
               "devices": [str(d) for d in jax.devices()]}
     data.write_json(directory / "summary.json", result)
     return result

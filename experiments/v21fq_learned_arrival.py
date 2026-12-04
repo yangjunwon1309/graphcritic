@@ -402,6 +402,7 @@ def _load_predictors(*, convert_legacy: bool = True):
     import flax
     import jax
     import jax.numpy as jnp
+    import numpy as np
     model = _model_factory()
     template = model.init(jax.random.PRNGKey(0), jnp.zeros((1, 58), dtype=jnp.float32))["params"]
     meta, _ = _metadata()

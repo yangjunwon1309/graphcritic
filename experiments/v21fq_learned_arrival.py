@@ -814,6 +814,7 @@ def report() -> None:
     import numpy as np
     gate = json.loads((OUT / "input_gate.json").read_text())
     prep = json.loads((OUT / "prepare.json").read_text())
+    split = json.loads((OUT / "split.json").read_text())
     offline_result = json.loads((OUT / "offline_tables.json").read_text())
     train_results = [json.loads((OUT / f"training/seed_{seed}/result.json").read_text()) for seed in range(5)]
     online_rows = [json.loads((OUT / f"eval/online/{step}/summary.json").read_text()) for step in STEPS]
@@ -824,6 +825,7 @@ def report() -> None:
              f"- cost_steps SHA-256: `{gate['input_hashes']['cost_steps']}`",
              f"- 표준화 metadata SHA-256: `{gate['input_hashes']['metadata']}`",
              f"- 후보: {gate['candidate_count']}; 결정: {gate['decision_count']}",
+             f"- train demos: {len(split['training_demos'])}; validation demos: {len(split['validation_demos'])}",
              f"- train 행: {prep['training_rows']}; validation 행: {prep['validation_rows']}",
              "- actor EMA checkpoint SHA-256:"]
     for step, digest in gate["actor_checkpoint_sha256"].items():
@@ -857,6 +859,7 @@ def report() -> None:
               "|---:|---:|---:|---:|---:|---:|"]
     for row in online_rows:
         lines.append(f"| {row['step']} | {row['episodes']} | {row['success_count']} | {row['success_rate']:.6f} | {row['successful_length_p50']} | {row['comparison_v21s2_success_rate']:.6f} |")
+    lines += ["", "- v2.1s2 기존 규칙 성공률: 0.40 / 0.32 / 0.24; 3-checkpoint mean: 0.32"]
     lines += ["", "## 4. 단계별 자원", "",
               "| stage | MemoryMax bytes | W | wall time | throughput | max PSS bytes | max RSS bytes | exit code | GPU |",
               "|---|---:|---:|---:|---:|---:|---:|---:|---|"]

@@ -106,7 +106,7 @@ if stage.startswith('eval_'):
     summary=out/rule/step/'summary.json'
     if summary.is_file():
         result=json.loads(summary.read_text())
-        row['episodes_per_second']=result.get('episodes_per_second')
+        row['episodes_per_second']=50.0/elapsed if elapsed else result.get('episodes_per_second')
         row['workers']=result.get('workers',10)
 (out/'logs'/f'{stage}.resources.json').write_text(json.dumps(row,indent=2,sort_keys=True)+'\n')
 PY

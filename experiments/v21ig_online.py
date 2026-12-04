@@ -517,8 +517,12 @@ def _report() -> None:
         if gpu_log.is_file():
             text = gpu_log.read_text(errors="replace")
             header = next((line.strip() for line in text.splitlines() if "NVIDIA-SMI" in line), "not available")
-            gpu_name = next((line.split("|")[1].strip().split("  ")[0] for line in text.splitlines()
-                             if line.startswith("|   0") and "|" in line), "not available")
+            gpu_name = "not available"
+            for line in text.splitlines():
+                match = __import__("re").search(r"\|\s*0\s+(.+?)\s+(?:Off|On)\s+\|", line)
+                if match:
+                    gpu_name = match.group(1).strip()
+                    break
             nvidia_rows.append(f"{stage}: {header}; GPU={gpu_name}; log=`{gpu_log}`")
     if nvidia_rows:
         lines += ["", "nvidia-smi:", *[f"- {row}" for row in nvidia_rows]]

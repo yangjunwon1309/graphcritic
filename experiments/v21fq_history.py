@@ -68,7 +68,7 @@ def gate() -> dict:
         CHECK / "val_s2_normalized.npy", CHECK / "val_s3_direct_raw_normalized.npy", CHECK / "val_open.npy",
         CHECK / "candidate_s3_corrected.npy", CHECK / "candidate_input_comparison.json",
         CHECK / "reproduction.json", CHECK / "offline_comparison.json",
-        fq.OUT / "train_rows.npy", fq.OUT / "val_rows.npy", fq.OUT / "demo_offsets.npy",
+        fq.OUT / "input_gate.json", fq.OUT / "train_rows.npy", fq.OUT / "val_rows.npy", fq.OUT / "demo_offsets.npy",
         fq.OUT / "demo_ids.npy", fq.OUT / "end_rows.npy", fq.OUT / "candidate_x.npy",
         fq.OUT / "candidate_actions.npy", fq.OUT / "offline_tables.json",
         fq.OLD / "candidate_s0.npy", fq.OLD / "candidate_s2.npy",
@@ -82,6 +82,7 @@ def gate() -> dict:
     if missing:
         raise FileNotFoundError("missing v2.1fq-h inputs: " + ", ".join(missing))
     previous = json.loads((CHECK / "input_gate.json").read_text())
+    fq_gate = json.loads((fq.OUT / "input_gate.json").read_text())
     if previous["subset_sha256"] != fq.EXPECTED["subset"] or previous["metadata_sha256"] != fq.EXPECTED["metadata"] \
             or previous["cost_steps_sha256"] != fq.EXPECTED["cost"]:
         raise RuntimeError("v2.1fq-c input SHA mismatch")
@@ -91,7 +92,7 @@ def gate() -> dict:
         if not path.is_file():
             raise FileNotFoundError(path)
         actor_hashes[str(step)] = _sha(path)
-        if actor_hashes[str(step)] != expected or previous["actor_checkpoint_sha256"].get(str(step)) != expected:
+        if actor_hashes[str(step)] != expected or fq_gate["actor_checkpoint_sha256"].get(str(step)) != expected:
             raise RuntimeError(f"actor checkpoint SHA mismatch at {step}: {actor_hashes[str(step)]}")
     _, source_paths = fq._metadata()
     source_hashes = {name: _sha(path) for name, path in source_paths.items()}

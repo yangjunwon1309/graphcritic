@@ -51,8 +51,8 @@ def save_npy(path, value):
 
 def _check_files():
     expected = [
-        SOURCE / "candidate_x.npy", SOURCE / "candidate_actions.npy", SOURCE / "candidate_s0.npy",
-        SOURCE / "candidate_s2.npy", SOURCE / "candidate_s3.npy", SOURCE / "candidate_row_map.json",
+        SOURCE / "candidate_x.npy", SOURCE / "candidate_actions.npy", fq.OLD / "candidate_s0.npy",
+        fq.OLD / "candidate_s2.npy", SOURCE / "candidate_s3.npy", SOURCE / "candidate_row_map.json",
         SOURCE / "offline_tables.json", SOURCE / "train_rows.npy", SOURCE / "val_rows.npy",
         SOURCE / "demo_offsets.npy", SOURCE / "demo_ids.npy", SOURCE / "end_rows.npy",
         SOURCE / "split.json", SOURCE / "input_gate.json", SOURCE / "prepare.json",
@@ -319,8 +319,8 @@ def reproduce():
                 },
             }
     # Historical candidate O1 values and corrected candidate values.
-    s0 = np.load(SOURCE / "candidate_s0.npy", mmap_mode="r", allow_pickle=False)
-    s2c = np.load(SOURCE / "candidate_s2.npy", mmap_mode="r", allow_pickle=False)
+    s0 = np.load(fq.OLD / "candidate_s0.npy", mmap_mode="r", allow_pickle=False)
+    s2c = np.load(fq.OLD / "candidate_s2.npy", mmap_mode="r", allow_pickle=False)
     old_s3 = np.asarray(old_candidate_stored)
     result["candidate_error_tables"] = {}
     for name, pred in (("s2", s2c), ("s3_legacy", old_s3), ("s3_corrected", candidate_fixed)):
@@ -351,8 +351,8 @@ def offline():
     inv = np.load(fq.OLD / "cache/local_cov_inverse.npy", mmap_mode="r", allow_pickle=False)
     costs = np.load(fq.GRAPH / "cost_steps.npy", mmap_mode="r", allow_pickle=False)
     s3 = np.load(CHECK / "candidate_s3_corrected.npy", mmap_mode="r", allow_pickle=False)
-    s2 = np.load(SOURCE / "candidate_s2.npy", mmap_mode="r", allow_pickle=False)
-    s0 = np.load(SOURCE / "candidate_s0.npy", mmap_mode="r", allow_pickle=False)
+    s2 = np.load(fq.OLD / "candidate_s2.npy", mmap_mode="r", allow_pickle=False)
+    s0 = np.load(fq.OLD / "candidate_s0.npy", mmap_mode="r", allow_pickle=False)
     labels0 = np.load(fq.OLD / "labels_r0.npy", mmap_mode="r", allow_pickle=False)
     labels1 = np.load(fq.OLD / "labels_r1.npy", mmap_mode="r", allow_pickle=False)
     critic = np.load(fq.OLD / "score_critic_sigma.npy", mmap_mode="r", allow_pickle=False)

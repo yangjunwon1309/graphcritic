@@ -7,8 +7,6 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 import v21gf_data as data
-import v21gf_learning as learning
-import v21gf_online as online
 import v21iq_inverse as iq
 
 OUT = data.ROOT / "outputs/robomimic/square_mh/v21gf_o"
@@ -97,6 +95,8 @@ def setup():
 
 
 def main():
+    import v21gf_learning as learning
+    import v21gf_online as online
     parser = argparse.ArgumentParser()
     parser.add_argument("stage")
     args = parser.parse_args()

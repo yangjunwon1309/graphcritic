@@ -94,6 +94,76 @@ def setup():
             "tau_s": TAU, "kappa": KAPPA}
 
 
+def relabel(round_id):
+    import jax
+    import jax.numpy as jnp
+
+    neighborhood = Neighborhood(round_id)
+    raw, norm, stats = neighborhood.raw, neighborhood.norm, neighborhood.stats
+    directory = data.graph_dir(round_id).parent / "labels"
+    directory.mkdir(parents=True, exist_ok=True)
+    count = len(raw) * 3
+    arrays = {}
+    for name, dtype, shape in (("states", "float32", (count, 37)),
+                               ("indices", "int32", (count, 16)),
+                               ("weights", "float32", (count, 16)),
+                               ("goals", "float32", (count, 16, 8))):
+        arrays[name] = np.lib.format.open_memmap(directory / f"{name}.npy", mode="w+", dtype=dtype, shape=shape)
+    # Float64 distances are computed over every valid source on the GPU.
+    jax.config.update("jax_enable_x64", True)
+    ref = jnp.asarray((raw[neighborhood.sources, :23] - neighborhood.obs_mean) / neighborhood.obs_std)
+    ref_norm = jnp.sum(ref * ref, axis=1)
+
+    @jax.jit
+    def nearest(query):
+        distances = jnp.maximum(jnp.sum(query * query, axis=1, keepdims=True) + ref_norm[None, :]
+                                - 2 * query @ ref.T, 0.0)
+        values, indices = jax.lax.top_k(-distances, 16)
+        return jnp.sqrt(-values), indices
+
+    rng = np.random.default_rng(0)
+    written = 0
+    counts = []
+    for variant in range(3):
+        before = written
+        for begin in range(0, len(raw), 256):
+            sx = np.asarray(norm[begin:begin+256]).copy()
+            observed = np.asarray(raw[begin:begin+256, :23]).copy()
+            o = (observed - neighborhood.obs_mean) / neighborhood.obs_std
+            if variant:
+                o += rng.normal(0, stats["sigma_p"], size=o.shape)
+                observed = o * neighborhood.obs_std + neighborhood.obs_mean
+                sx[:, :23] = (observed - stats["mu_s"][:23]) / stats["sigma_s"][:23]
+            distances, indices = nearest(jnp.asarray(o))
+            distances, indices = np.asarray(distances), np.asarray(indices)
+            rows = neighborhood.sources[indices]
+            energy = 5 + neighborhood.cost[rows+5] + KAPPA * distances
+            valid = distances <= TAU
+            keep = valid.any(axis=1)
+            sx, rows, energy, valid = sx[keep], rows[keep], energy[keep], valid[keep]
+            if not len(sx):
+                continue
+            energy = np.where(valid, energy, np.inf)
+            weights = np.exp(energy.min(axis=1, keepdims=True) - energy)
+            weights /= weights.sum(axis=1, keepdims=True)
+            goals = np.zeros((*valid.shape, 8), dtype=np.float32)
+            state = (sx * stats["sigma_s"] + stats["mu_s"])[np.nonzero(valid)[0]]
+            goals[valid] = neighborhood.normalized_goals(state, rows[valid] + 5)
+            end = written + len(sx)
+            arrays["states"][written:end] = sx
+            arrays["indices"][written:end] = np.where(valid, rows, -1)
+            arrays["weights"][written:end] = weights
+            arrays["goals"][written:end] = goals
+            written = end
+        counts.append(written-before)
+    for arr in arrays.values():
+        arr.flush()
+    result = {"rows": written, "counts": counts, "goal_path_max": 0.0,
+              "devices": [str(d) for d in jax.devices()]}
+    data.write_json(directory / "summary.json", result)
+    return result
+
+
 def main():
     import v21gf_learning as learning
     import v21gf_online as online
@@ -109,6 +179,13 @@ def main():
         result = setup()
     elif args.stage == "eval_0_planner":
         result = online.evaluate(0, "planner", None, OUT / "offline" / args.stage)
+    elif args.stage == "label_0":
+        result = relabel(0)
+    elif args.stage == "flow_0":
+        result = learning.train_flow(0)
+    elif args.stage.startswith("eval_0_1_"):
+        step = int(args.stage.rsplit("_", 1)[1])
+        result = online.evaluate(0, "1", step, OUT / "offline" / args.stage)
     else:
         raise ValueError(args.stage)
     result["stage_seconds"] = time.perf_counter() - started

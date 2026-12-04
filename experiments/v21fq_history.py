@@ -97,7 +97,7 @@ def gate() -> dict:
     _, source_paths = fq._metadata()
     source_hashes = {name: _sha(path) for name, path in source_paths.items()}
     for name, digest in source_hashes.items():
-        if previous.get("source_memmap_hashes", {}).get(name) != digest:
+        if fq_gate.get("source_memmap_hashes", {}).get(name) != digest:
             raise RuntimeError(f"source memmap SHA mismatch for {name}: {digest}")
     targets = json.loads(TARGETS.read_text())
     counts = {str(t): sum(int(row["t"]) == t for row in targets) for t in TS}

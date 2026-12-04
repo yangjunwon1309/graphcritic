@@ -421,6 +421,8 @@ def _load_predictors(*, convert_legacy: bool = True):
         if convention == "raw_observation_and_raw_delta" and convert_legacy:
             loaded = _convert_raw_params_to_standardized(loaded, mean, std)
             result["loaded_parameter_conversion"] = "raw_observation_and_raw_delta_to_standardized_observation_and_delta"
+        elif convention == "raw_observation_and_raw_delta" and not convert_legacy:
+            pass
         elif convention != "standardized_observation_and_standardized_delta":
             raise RuntimeError(f"unknown predictor input/output convention at seed {seed}: {convention}")
         params.append(loaded)

@@ -8,13 +8,15 @@ CORE=$ROOT/experiments/v21fq_history.py
 WATCH=$ROOT/experiments/v21oc_watch_pss.py
 MEMORY=$ROOT/experiments/v21oc_memory.py
 if [[ $# -lt 2 ]]; then
-  echo "usage: $0 STAGE {gpu|cpu} [stage args...]" >&2
+  echo "usage: $0 STAGE {gpu|cpu} CLI_STAGE [stage args...]" >&2
   exit 2
 fi
 STAGE=$1
 MODE=$2
 shift 2
 [[ "$MODE" == gpu || "$MODE" == cpu ]] || { echo "mode must be gpu or cpu" >&2; exit 2; }
+CLI_STAGE=${1:?CLI_STAGE is required}
+shift
 OUT=$ROOT/outputs/robomimic/square_mh/v21oc/learned_arrival_history
 LOGS=$OUT/logs
 
@@ -72,7 +74,7 @@ systemd-run --user --scope -p "MemoryMax=${CAP}B" \
       --abort-json "$ABORT" --metrics-json "$METRICS" -- \
       /usr/bin/time -v env XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_PLATFORMS="$PLATFORMS" \
         GRAPHCRITIC_ROOT="$ROOT" PYTHONPATH="$ROOT:$ROOT/third_party/dqc:$ROOT/third_party/qc:$ROOT/third_party/fql:$ROOT/experiments" \
-        V21OC_MEMORY_CAP_BYTES="$CAP" "$PY" "$CORE" "$STAGE" "$@" \
+        V21OC_MEMORY_CAP_BYTES="$CAP" "$PY" "$CORE" "$CLI_STAGE" "$@" \
   > "$TIME_LOG" 2>&1
 STATUS=$?
 set -e

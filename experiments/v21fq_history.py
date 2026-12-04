@@ -109,7 +109,10 @@ def gate() -> dict:
         summaries[str(path.relative_to(ROOT))] = _sha(path)
     result = {"passed": True, "branch": subprocess.check_output(["git", "branch", "--show-current"],
                  cwd=ROOT, text=True).strip(), "root_head": subprocess.check_output(["git", "rev-parse", "HEAD"],
-                 cwd=ROOT, text=True).strip(), "input_hashes": previous["input_hashes"],
+                 cwd=ROOT, text=True).strip(), "input_hashes": {
+                     "subset": previous["subset_sha256"],
+                     "metadata": previous["metadata_sha256"],
+                     "cost_steps": previous["cost_steps_sha256"]},
                  "actor_checkpoint_sha256": actor_hashes, "source_memmap_sha256": source_hashes,
                  "reused_artifact_hashes": summaries, "target_count": len(targets),
                  "target_counts_by_t": counts, "baseline_decisions": str(BASELINE_DECISIONS),

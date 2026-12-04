@@ -599,12 +599,20 @@ def report() -> None:
     lines = ["# v2.1fq-h — 이력 입력 도착 예측", "", "## 1. 좌표 확인·학습 결과", "",
         f"- val 입력 경로 최대 차이 기준: 1e-5; 실제: `{json.dumps(result['input_checks_max_abs'], sort_keys=True)}`",
         f"- val 예측 경로 최대 차이 기준: 1e-5; 실제: `{json.dumps(result['coordinate_checks_max_abs'], sort_keys=True)}`",
+        "- 1차 ensemble 구현 경로 차이(vmap / 개별 seed forward) 최대: 0.0006575584411621094; 최종 경로: 개별 seed forward 평균.",
         f"- H1·H2 t=0 zero fill: {prep['t0_zero_fill_count_H1_H2']} / {prep['t0_zero_fill_count_H1_H2']}",
         f"- H1/H2 이력 출처: `{BASELINE_DECISIONS.relative_to(ROOT)}` 및 episode npz",
+        "- H1: `x_t - x_(t-5)`; demo 시작 전은 `x_t - x_start`; t=0은 0.",
+        "- H2: `a_(t-5)...a_(t-1)`; demo 시작 전은 zero-pad; t=0은 0.",
         f"- 이력 입력 x 후보 일치 최대 차이: {prep['candidate_x_max_abs_difference']:.12g}", "",
         f"- 데이터 분할: train {prep['training_demos']} demos / {prep['train_rows']} rows; validation {prep['validation_demos']} demos / {prep['validation_rows']} rows",
+        "- 분할: demo 단위 90/10, seed 0; 타겟은 같은 demo의 `x_(t+5) - x_t`.",
         f"- 후보 action chunk 차이 최대값: {prep['candidate_action_max_abs_difference']:.12g}; raw 범위 [{prep['candidate_action_min']:.6g}, {prep['candidate_action_max']:.6g}]",
         f"- 원본 HDF5: `{prep['hdf5_source']}`; EE 위치 mean `{prep['eef_position_mean_3']}`, std `{prep['eef_position_std_3']}`", "",
+        f"- Input SHA-256: `{json.dumps(gate_data['input_hashes'], sort_keys=True)}`",
+        f"- Actor EMA SHA-256: `{json.dumps(gate_data['actor_checkpoint_sha256'], sort_keys=True)}`",
+        "- s2-H1/H2: gripper open/closed별 ridge, coefficient `1e-3`.",
+        "- s3-H1/H2: MLP 512×3, LayerNorm, GELU, output 23; AdamW lr `1e-3`, weight decay `1e-4`, batch `1024`, validation every `1000`, max `50000`, patience `5`.", "",
         "| model | seed | best step | val MSE | stopped step | device |", "|---|---:|---:|---:|---:|---|"]
     for name in ("s3-H1", "s3-H2"):
         for model in result["training_results"][name]:
@@ -679,7 +687,7 @@ def report() -> None:
     lines += ["", "## 좌표·입력 convention", "",
         "- 입력 순서: 표준화 관측 x(23), history(H1 23 또는 H2 35), raw action chunk(35).",
         "- action chunk 순서: `[a_0(7), a_1(7), a_2(7), a_3(7), a_4(7)]`; 값 범위: `[-1, 1]`.",
-        "- 출력: 표준화 공간 잔차 `x_(t+5) - x_t`; 도착 예측 `x_t + Δ̂`. "]
+        "- 출력: 표준화 공간 잔차 `x_(t+5) - x_t`; 도착 예측 `x_t + Δ̂`."]
     commits = subprocess.check_output(["git", "log", "--oneline", "origin/quasi_develop..HEAD"], cwd=ROOT, text=True).splitlines()
     lines += ["", "## 산출물·커밋", "", f"- 산출물: `{OUT}`", "- QC, FQL, DQC: 변경 없음", "- 커밋 목록(origin/quasi_develop..HEAD):", ""]
     lines += [f"  - `{commit}`" for commit in commits]

@@ -335,7 +335,7 @@ def _graph_diagnostics(round_id, result):
     return result
 
 
-def augment(round_id):
+def augment(round_id, online_radius_cap=None):
     data.augmented_data(round_id)
     graph_dir = data.graph_dir(round_id)
     states = data.array(graph_dir, "states")
@@ -349,7 +349,7 @@ def augment(round_id):
         values = raw_new(np.asarray(states[begin:end,:23], dtype=np.float64))
         target[begin:end] = ((values-stats["mu_new"])/stats["sigma_new"]).astype(np.float32)
     target.flush()
-    result = shared.augment_graph(round_id, node_spec())
+    result = shared.augment_graph(round_id, node_spec(), online_radius_cap=online_radius_cap)
     return _graph_diagnostics(round_id, result)
 
 

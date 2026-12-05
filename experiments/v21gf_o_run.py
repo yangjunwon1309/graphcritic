@@ -181,7 +181,7 @@ def relabel(round_id):
     return result
 
 
-def augment_graph(round_id, component_spec=None):
+def augment_graph(round_id, component_spec=None, online_radius_cap=None):
     """Shared Square/Can graph-extension path; component_spec changes geometry only."""
     from types import SimpleNamespace
     from experiments import v21b_local_rate_graph as old
@@ -206,6 +206,28 @@ def augment_graph(round_id, component_spec=None):
     # components, retain their freshly computed radii while restoring every
     # frozen offline component.
     graph["radii"][:len(offline_radii), :offline_radii.shape[1]] = offline_radii
+    radius_cap_result = None
+    if online_radius_cap is not None:
+        cap = np.asarray(online_radius_cap, dtype=np.float64).reshape(-1)
+        online_radii = np.asarray(graph["radii"][len(offline_radii):], dtype=np.float64)
+        if cap.shape != (online_radii.shape[1],):
+            raise ValueError(f"online radius cap shape {cap.shape} != {(online_radii.shape[1],)}")
+        if np.any(~np.isfinite(cap)) or np.any(cap <= 0.0):
+            raise ValueError("online radius cap must be finite and positive")
+        before = online_radii.copy()
+        # Store a representable float32 radius strictly no larger than the
+        # float64 cap, including when the cap lies between float32 values.
+        cap32 = np.nextafter(cap.astype(np.float32), np.float32(-np.inf)).astype(np.float64)
+        graph["radii"][len(offline_radii):] = np.minimum(before, cap32[None, :]).astype(graph["radii"].dtype)
+        after = np.asarray(graph["radii"][len(offline_radii):], dtype=np.float64)
+        radius_cap_result = {
+            "cap": cap.tolist(),
+            "online_nodes": int(len(after)),
+            "capped_fraction_by_component": np.mean(before > cap[None, :], axis=0).tolist(),
+            "pre_cap_online_p50": np.percentile(before, 50, axis=0).tolist(),
+            "post_cap_online_p50": np.percentile(after, 50, axis=0).tolist(),
+            "cap_violations": int(np.count_nonzero(after > cap[None, :])),
+        }
     np.save(directory / "local_radii.npy", graph["radii"].astype(np.float32), allow_pickle=False)
     scan = old._scan_edges(data.TASK, graph, directory, data.ScopeWatch(), component_spec, include_gsr_diagnostic=False,
                            include_motion_stats=False)
@@ -227,6 +249,8 @@ def augment_graph(round_id, component_spec=None):
               "monotonic_violations": int(np.count_nonzero(costs[:len(previous_cost)] > previous_cost)),
               "online_steps": len(states)-data.ROWS-50*round_id,
               "wall_seconds": time.perf_counter()-started}
+    if radius_cap_result is not None:
+        result["online_radius_cap"] = radius_cap_result
     data.write_json(directory / "summary.json", result)
     return result
 

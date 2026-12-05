@@ -9,6 +9,7 @@ import v21gf_learning as learning
 import v21oc_oracle_continuous_adv as oc
 
 WORKERS = 10
+TASK_DONE_HOOK = None
 
 
 def evaluate(round_id, mode, step, directory, *, collect=False, collect_seed_start=None):
@@ -49,6 +50,9 @@ def evaluate(round_id, mode, step, directory, *, collect=False, collect_seed_sta
                     raise
             elif kind == "task_done":
                 seed = payload["seed"]
+                phase_diagnostics = None
+                if TASK_DONE_HOOK is not None:
+                    phase_diagnostics = TASK_DONE_HOOK(payload, mode, round_id, directory)
                 if collect:
                     trajectory_dir = directory / "trajectories"
                     trajectory_dir.mkdir(exist_ok=True)
@@ -62,6 +66,8 @@ def evaluate(round_id, mode, step, directory, *, collect=False, collect_seed_sta
                     temporary.replace(target)
                 row = {key: payload[key] for key in ("seed", "success", "length", "decision_count", "decisions")}
                 row["success_frame"] = row["length"] if row["success"] else None
+                if phase_diagnostics is not None:
+                    row["phase_diagnostics"] = phase_diagnostics
                 oc._jsonl_append(path, row)
                 rows.append(row)
                 tasks.pop()

@@ -65,6 +65,8 @@ def render():
         f"- `0531c5f` 조상 여부: {gate.get('ancestor_0531c5f')}",
         f"- 네 저장소 시작 상태: clean = true",
         f"- 입력 게이트: passed = {gate.get('passed')}, missing = {len(gate.get('missing', []))}, mismatches = {len(gate.get('mismatches', {}))}",
+        "- 실행기: `.pixi/envs/bench/bin/python`, `XLA_PYTHON_CLIENT_PREALLOCATE=false`, systemd scope, `/usr/bin/time -v`, 1 s PSS 감시",
+        "- 단계별 `MemoryMax`: `MemAvailable × 0.80` (6절)",
         f"- `tau_new`: {f(gate.get('tau_new'), 12)}",
         f"- `kappa_new`: {f(gate.get('kappa_new'), 12)}",
         "- submodule:",
@@ -168,7 +170,7 @@ def render():
     can2_flow = [76, 66, 72, 72, 74]
     for r in range(5):
         p = p_results[r]
-        d1 = p.get("D1", {})
+        d1 = p.get("D1", p.get("episode_diagnostics", {}).get("D1", {}))
         if r == 0:
             collection_rate = "—"
             flow_cell = "76% / 121 (reference)"
@@ -196,7 +198,7 @@ def render():
         "| v2.1gf-can P success (%) | 84 | 64 | 52 | 64 | 44 |",
         "| v2.1gf-can2 flow N=1 success (%) | 76 | 66 | 72 | 72 | 74 |",
         "| v2.1gf-can2 collection success (%) | — | 82 | 74 | 66 | 82 |",
-        "| v2.1gf-can2 P success (%) | — | — | — | — | — |",
+        "| v2.1gf-can2 P success (%) | — | 0 (참조 제외) | 0 (참조 제외) | 0 (참조 제외) | 0 (참조 제외) |",
         "",
         "| round | time edges | online–offline bridges | same-episode online bridges | cross-episode online bridges | reachable fraction | monotonic offline / online | online `r_k` p50 (k=1…6) | offline `r_k` p50 (k=1…6) |",
         "|---:|---:|---:|---:|---:|---:|---:|---|---|",

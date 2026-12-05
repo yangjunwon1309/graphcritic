@@ -120,7 +120,7 @@ def input_gate():
               "hashes": hashes, "source_v21gf_can": str(CFG["source"]),
               "offline_graph": str(CFG["graph"]),
               "square_augmentation": {"commit": "36e8928", "file": "experiments/v21gf_o_run.py",
-                                      "function": "augment_graph"},
+                                      "function": "augment", "current_shared_helper": "augment_graph"},
               "head": data.git("rev-parse", "HEAD"),
               "b769ee3_ancestor": data.git("merge-base", "--is-ancestor", "b769ee3", "HEAD") == ""}
     data.write_json(CFG["out"] / "gates/input.json", result)

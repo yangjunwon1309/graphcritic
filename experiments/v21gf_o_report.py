@@ -98,7 +98,7 @@ def report():
         lines.append(row(rnd, r["common_unique_states"], r["top_changed_fraction"], r["mean_total_variation"]))
     lines += ["", "| 라운드 | 검증 위치 p50 | p90 | 그리퍼 p50 | p90 |",
               "|---:|---:|---:|---:|---:|"]
-    base = gf.read_json(gf.OUT / "logs/inverse_0.result.json")
+    base = gf.read_json(gf.ROOT / "outputs/robomimic/square_mh/v21gf/logs/inverse_0.result.json")
     for rnd in range(5):
         r = base if rnd == 0 else read(f"inverse_{rnd}")
         e = r["val_error"]

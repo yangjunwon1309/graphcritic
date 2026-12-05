@@ -385,7 +385,7 @@ def input_gate_and_prepare(runtime):
     return result
 
 
-def phase_unit_checks():
+def phase_unit_checks(output_dir=OUT):
     cases = [
         ([-1, -1, -1], [False, False, False]),
         ([1, 1, 1, 1, 1, 1, 1], [False, True, True, True, True, True, True]),
@@ -400,7 +400,7 @@ def phase_unit_checks():
         rows.append({"commands": commands, "expected": expected, "actual": actual,
                      "passed": actual == expected})
     result = {"cases": rows, "passed": all(row["passed"] for row in rows)}
-    write_json(OUT / "gates/phase_unit.json", result)
+    write_json(output_dir / "gates/phase_unit.json", result)
     if not result["passed"]:
         raise RuntimeError(f"phase unit cases failed: {result}")
     return result

@@ -56,8 +56,8 @@ def build_candidate_table(rows, episodes, C_row, *, offline_rows: int) -> CandTa
     observations = np.asarray(rows)
     costs = np.asarray(C_row, dtype=np.float64)
     episode_meta = np.asarray(episodes, dtype=np.int64)
-    if observations.ndim != 2 or observations.shape[1] != 23:
-        raise ValueError(f"rows must be [N,23], got {observations.shape}")
+    if observations.ndim != 2 or observations.shape[1] == 0:
+        raise ValueError(f"rows must be [N,D] with D > 0, got {observations.shape}")
     if episode_meta.shape != (len(observations), 3) or costs.shape != (len(observations),):
         raise ValueError("episodes/C_row do not match observation rows")
     row_index = np.arange(len(observations), dtype=np.int64)
@@ -137,8 +137,8 @@ def query_candidates(q_onew, table: CandTable, tau: float, kappa: float, k: int 
     query = np.asarray(q_onew, dtype=np.float32)
     if query.ndim == 1:
         query = query[None, :]
-    if query.ndim != 2 or query.shape[1] != 23:
-        raise ValueError(f"q_onew must be [Q,23], got {query.shape}")
+    if query.ndim != 2 or query.shape[1] != table.cand_onew.shape[1]:
+        raise ValueError(f"q_onew must be [Q,{table.cand_onew.shape[1]}], got {query.shape}")
     if len(table) < k:
         raise ValueError(f"candidate table size {len(table)} < k={k}")
     import jax

@@ -176,7 +176,7 @@ def augment(round_id, task_spec, component_spec, online_radius_cap):
                         ("node_cost", node), ("local_radii", graph["radii"]),
                         ("component_edges_upper", edges), ("cost_steps", row.astype(np.float32))):
         data.save(folder, key, values)
-    result = {"nodes": len(node), "online_env_steps": n - OFFLINE_ROWS - len(trajectories),
+    result = {"nodes": len(node), "workers": 8, "online_env_steps": n - OFFLINE_ROWS - len(trajectories),
               "reachable_node_fraction": float(np.mean(np.isfinite(node))), **radius,
               "bridges": {"online_offline": int(on_off.sum()), "online_same_episode": int((on_on & same).sum()),
                           "online_cross_episode": int((on_on & ~same).sum())},

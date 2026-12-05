@@ -250,7 +250,7 @@ def offline_graph():
     shorter = shortening > 0
     cap = np.percentile(graph["radii"], 90, axis=0)
     save(folder, "radius_cap", cap)
-    result = {"nodes": len(node), "pairs": len(edges), "same": len(edges)-cross, "cross": cross,
+    result = {"nodes": len(node), "workers": 10, "pairs": len(edges), "same": len(edges)-cross, "cross": cross,
               "shorter_rate": float(np.mean(shorter)),
               "shortening_p50_p90": np.percentile(shortening[shorter], [50, 90]).tolist() if np.any(shorter) else [],
               "row_difference_p50_p90_max": [*np.percentile(difference, [50, 90]).tolist(), float(difference.max())],

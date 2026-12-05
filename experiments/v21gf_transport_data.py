@@ -82,10 +82,10 @@ def offline_data():
         counts = [len(file["data"][d]["actions"]) for d in demos]
         offsets = np.r_[0, np.cumsum(counts)]
         masks = {g: set(file[f"mask/{g}"].asstr()[:]) for g in GROUPS[:-1]}
-        groups = np.asarray([next(g for g in range(3) if name in masks[GROUPS[g]]) for name in demos])
+        groups = np.asarray([next(g for g in range(6) if name in masks[GROUPS[g]]) for name in demos])
         val = np.zeros(len(demos), dtype=bool)
         val[np.random.default_rng(0).permutation(len(demos))[:30]] = True
-        states = allocate(folder, "observations", (OFFLINE_ROWS, 59))
+        states = allocate(folder, "observations", (OFFLINE_ROWS, 59), "float64")
         graph_obs = allocate(folder, "graph_observations", (OFFLINE_ROWS, 59))
         raw_s = allocate(folder, "raw_s", (OFFLINE_ROWS, STATE_DIM))
         actions = allocate(folder, "actions", (OFFLINE_ROWS, 14))
@@ -94,7 +94,7 @@ def offline_data():
         bad = {}
         for d, lo, hi in zip(demos, offsets[:-1], offsets[1:]):
             demo = file["data"][d]
-            obs = np.concatenate([demo["obs"][k][:] for k in SITE_KEYS], axis=1)
+            obs = np.concatenate([demo["obs"][k][:] for k in SITE_KEYS], axis=1).astype(np.float64)
             graph_obs[lo:hi] = np.concatenate([demo["obs"][k][:] for k in TRANSPORT_OBS_KEYS], axis=1)
             act = demo["actions"][:]
             traj, u, ph = trajectory(obs, act)

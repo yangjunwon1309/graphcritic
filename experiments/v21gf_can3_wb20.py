@@ -200,10 +200,12 @@ def choose(neighborhood, inverse, flow, mode, observation, previous, stats, seed
     if mode == "1":
         target = flow(state_norm, seed, decision)[0]
         mode_name, target_row = "flow", None
+        fallback = False
     else:
         mode_name, target_row = planner_decide(row, neighborhood.table)
         target = neighborhood.normalized_goals(state_raw, [target_row],
                                                phase_closed=np.asarray([phase_closed]))[0]
+        fallback = mode_name == "return"
     action = np.asarray(inverse(np.r_[state_norm, target][None])[0], dtype=np.float32)
     chunk = np.clip(action.reshape(5, 7), -1.0, 1.0)
     positions = row.idx16
@@ -215,6 +217,7 @@ def choose(neighborhood, inverse, flow, mode, observation, previous, stats, seed
         "e_online_fraction": (float(np.mean(neighborhood.table.cand_is_online[positions[row.in_E]]))
                                if row.E_size else 0.0),
         "nearest_dist": float(row.nearest_dist), "E_size": int(row.E_size),
+        "fallback": bool(fallback),
         "tau": float(neighborhood.stats["tau_new"]), "kappa": float(neighborhood.stats["kappa_new"]),
         "idx16": positions.astype(np.int64).tolist(), "candidate_rows16": cand_rows.astype(np.int64).tolist(),
         "q_onew": query.astype(np.float32).tolist(),

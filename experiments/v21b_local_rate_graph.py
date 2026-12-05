@@ -192,7 +192,8 @@ def _infer_eef_order(task: str, geometry_obs: np.ndarray, world_order: str) -> t
 
 
 def _node_graph(task: str, data, geom: np.ndarray, world_order: str, eef_order: str,
-                graph_dir: Path, watch: RSSWatch, component_spec: dict | None = None):
+                graph_dir: Path, watch: RSSWatch, component_spec: dict | None = None,
+                *, knn_workers: int = 1):
     component_names = COMPONENTS if component_spec is None else tuple(component_spec["names"])
     component_eps = EPS if component_spec is None else np.asarray(component_spec["eps"], dtype=np.float64)
     component_count = len(component_names)
@@ -262,7 +263,7 @@ def _node_graph(task: str, data, geom: np.ndarray, world_order: str, eef_order: 
                 delta[int(idx)] = ds.max(axis=0)
     delta.flush()
     tree = cKDTree(f)
-    _, nearest = tree.query(f, k=min(nn, neighbor_count + 1), workers=1)
+    _, nearest = tree.query(f, k=min(nn, neighbor_count + 1), workers=knn_workers)
     nearest = np.asarray(nearest, dtype=np.int64).reshape(nn, -1)
     nearest_no_self = np.empty((nn, min(neighbor_count, nn-1)), dtype=np.int64)
     for i in range(nn):

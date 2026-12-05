@@ -67,7 +67,7 @@ def build_offline(observations, offsets, skills, directory):
     # Original five-frame feature construction and temporal component rates.
     dataset = SimpleNamespace(observations=observations, demo_offsets=offsets, demo_skill=skills)
     return local._node_graph("transport", dataset, observations, "xyzw", "xyzw",
-                             directory, ScopeWatch(), COMPONENT_SPEC)
+                             directory, ScopeWatch(), COMPONENT_SPEC, knn_workers=10)
 
 
 def build_online(observations, normalized, offsets, prev, offline_radii, cap):

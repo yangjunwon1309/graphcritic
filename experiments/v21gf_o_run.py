@@ -323,6 +323,10 @@ def main():
     online.choose = choose
     if args.stage == "setup":
         result = setup()
+    elif args.stage == "report":
+        from v21gf_o_report import report
+        report()
+        return
     elif args.stage == "eval_0_planner":
         result = online.evaluate(0, "planner", None, OUT / "offline" / args.stage)
     elif args.stage == "label_0":

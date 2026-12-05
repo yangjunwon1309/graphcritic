@@ -202,7 +202,7 @@ def render():
         lines.append(f"| {stage} | {item.get('memory_max_bytes')} | {item.get('workers')} | {fmt(item.get('wall_seconds'), 2)} | {throughput} | {item.get('pss_bytes')} | {item.get('rss_bytes_record_only')} | {item.get('exit_code')} | {item.get('gpu')} |")
     attempts = []
     for directory in sorted(log_dir.glob("*.attempt.*")):
-        for code in directory.glob("*.exit-code"):
+        for code in directory.rglob("*.exit-code"):
             stage = code.name.removesuffix(".exit-code")
             attempts.append((stage, code.read_text().strip(), directory.name))
     lines += ["", "| failed attempt | exit | archive |", "|---|---:|---|"]

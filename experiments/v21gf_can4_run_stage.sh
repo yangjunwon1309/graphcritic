@@ -18,10 +18,29 @@ git merge-base --is-ancestor 99a4cb3 HEAD
 [[ -z $(git submodule status | awk '/^[+-U]/') ]]
 if [[ "$stage" == s0 ]]; then
     [[ "$OUT" == "$ROOT/outputs/robomimic/can_mh/v21gf_can4/wb20" ]]
+    archive=""
+    if [[ -d "$OUT/logs" ]] && { [[ -f "$OUT/logs/s0.exit-code" ]] || compgen -G "$OUT/logs/s0.attempt.*" >/dev/null; }; then
+        archive=$(mktemp -d "${TMPDIR:-/tmp}/v21gf-can4-s0.XXXXXX")
+        shopt -s nullglob
+        old_attempt_files=("$OUT"/logs/s0.* "$OUT"/logs/s0.attempt.*)
+        for item in "${old_attempt_files[@]}"; do
+            cp -a -- "$item" "$archive/"
+        done
+        shopt -u nullglob
+    fi
     rm -rf -- "$OUT"
 fi
 LOG=$OUT/logs
 mkdir -p "$LOG"
+if [[ -n "${archive:-}" ]]; then
+    attempt=1
+    while [[ -e "$LOG/s0.attempt.$attempt" ]]; do ((attempt+=1)); done
+    mkdir -p "$LOG/s0.attempt.$attempt"
+    shopt -s nullglob
+    for item in "$archive"/*; do mv -- "$item" "$LOG/s0.attempt.$attempt/"; done
+    shopt -u nullglob
+    rmdir "$archive"
+fi
 exec 9>"$LOG/stage.lock"
 flock -n 9
 cap=$("$PY" experiments/v21oc_memory.py --record "$LOG/memory_caps.jsonl" --print-cap)

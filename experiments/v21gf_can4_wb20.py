@@ -164,6 +164,7 @@ def phase_closed_for_rows(rows, offsets=None, actions=None):
     key = (str(filename) if filename is not None else f"id:{id(actions)}", len(actions))
     if key not in _PHASE_ARRAYS:
         offsets_array = np.asarray(offsets, dtype=np.int64)
+        (OUT / "phase").mkdir(parents=True, exist_ok=True)
         values = np.lib.format.open_memmap(OUT / "phase" / "phase_work.npy", mode="w+",
                                           dtype=np.bool_, shape=(len(actions),))
         for lo, hi in zip(offsets_array[:-1], offsets_array[1:]):

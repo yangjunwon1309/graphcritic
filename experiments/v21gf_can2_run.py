@@ -178,7 +178,6 @@ def prepare0():
 
 class Neighborhood:
     def __init__(self, round_id):
-        from scipy.spatial import cKDTree
         self.directory = data.graph_dir(round_id)
         self.raw = data.array(self.directory, "states")
         self.norm = data.array(self.directory, "normalized")
@@ -189,16 +188,14 @@ class Neighborhood:
         self.new_norm = data.array(self.directory, "neighbor_normalized")
         if len(self.new_norm) != len(self.raw):
             raise RuntimeError("ō_new row array and graph state rows differ")
-        all_rows = data.pair_rows(self.offsets)
-        self.sources = all_rows[np.isfinite(self.cost[all_rows+5])]
-        self.online_mask = self.sources >= data.ROWS
-        self.tree = cKDTree(np.asarray(self.new_norm[self.sources], dtype=np.float64))
-        self.offline_sources = self.sources[~self.online_mask]
-        self.online_sources = self.sources[self.online_mask]
-        self.offline_tree = (cKDTree(np.asarray(self.new_norm[self.offline_sources], dtype=np.float64))
-                             if len(self.offline_sources) else None)
-        self.online_tree = (cKDTree(np.asarray(self.new_norm[self.online_sources], dtype=np.float64))
-                            if len(self.online_sources) else None)
+        from v21gf_candidates import build_candidate_table, save_candidate_table
+        demo = np.repeat(np.arange(len(self.offsets)-1, dtype=np.int64), np.diff(self.offsets))
+        frame = np.arange(len(self.raw), dtype=np.int64) - np.repeat(self.offsets[:-1], np.diff(self.offsets))
+        length = np.repeat(np.diff(self.offsets), np.diff(self.offsets))
+        self.table = build_candidate_table(self.new_norm, np.column_stack((demo, frame, length)),
+                                           self.cost, offline_rows=data.ROWS)
+        self.table.kappa = float(self.stats["kappa_new"])
+        save_candidate_table(self.table, data.OUT / "candidates" / f"round_{round_id}" / "table.npz")
 
     def query_new(self, observation):
         raw = np.asarray(observation, dtype=np.float64)[:23]
@@ -206,19 +203,13 @@ class Neighborhood:
         return (value-np.asarray(self.stats["mu_new"], dtype=np.float64))/np.asarray(self.stats["sigma_new"], dtype=np.float64)
 
     def candidates(self, state37, *, bounded=False):
+        from v21gf_candidates import query_candidates
         query = self.query_new(np.asarray(state37)[:23])
-        k = min(16, len(self.sources))
-        dist, index = self.tree.query(query, k=k, workers=1)
-        dist, index = np.atleast_1d(dist), np.atleast_1d(index)
-        rows = self.sources[index]
-        energy = 5.0 + np.asarray(self.cost[rows+5], dtype=np.float64) + float(self.stats["kappa_new"])*dist
-        eligible = (dist <= float(self.stats["tau_new"])) & np.isfinite(energy)
-        return rows, dist, energy, eligible
-
-    def nearest_distances(self, query):
-        offline = float(self.offline_tree.query(query, k=1, workers=1)[0]) if self.offline_tree is not None else None
-        on = float(self.online_tree.query(query, k=1, workers=1)[0]) if self.online_tree is not None else None
-        return offline, on
+        self.last_result = query_candidates(np.asarray(query, dtype=np.float32), self.table,
+                                            float(self.stats["tau_new"]), float(self.stats["kappa_new"])).row(0)
+        positions = self.last_result.idx16
+        rows = self.table.cand_index[positions]
+        return rows, self.last_result.dist16, self.last_result.energy16, self.last_result.in_E
 
     def normalized_goals(self, state_rows, target_rows, phase_closed=None):
         raw_goal = data.goal(state_rows, self.raw[target_rows], phase_closed=phase_closed)
@@ -227,37 +218,27 @@ class Neighborhood:
 
 def choose(neighborhood, inverse, flow, mode, observation, previous, stats, seed, decision, frame,
            previous_action=None):
+    from v21gf_candidates import planner_decide
     state37 = data.state(observation, previous)
     norm = (state37-stats["mu_s"]) / stats["sigma_s"]
     rows, dist, energy, eligible = neighborhood.candidates(norm)
-    raw_query = neighborhood.query_new(observation)
-    nearest_offline, nearest_online = neighborhood.nearest_distances(raw_query)
     phase_closed = bool(previous_action is not None and float(previous_action[6]) > 0.0)
     phase = np.asarray([phase_closed])
     if mode == "1":
         target = flow(norm, seed, decision)[0]
         selected = None
         fallback = False
-    elif eligible.any():
-        positions = np.flatnonzero(eligible)
-        chosen = positions[np.lexsort((rows[positions], dist[positions], energy[positions]))[0]]
-        selected = int(rows[chosen] + 5)
-        target = neighborhood.normalized_goals(norm, [selected], phase_closed=phase)[0]
-        fallback = False
     else:
-        scores = float(stats["kappa_new"])*dist + neighborhood.cost[rows]
-        chosen = np.lexsort((rows, dist, scores))[0]
-        selected = int(rows[chosen])
-        target = neighborhood.normalized_goals(norm, [selected], phase_closed=phase)[0]
-        fallback = True
+        mode_name, selected = planner_decide(neighborhood.last_result, neighborhood.table)
+        target = neighborhood.normalized_goals(state37, [selected], phase_closed=phase)[0]
+        fallback = mode_name == "return"
     action = np.asarray(inverse(np.r_[norm, target][None])[0], dtype=np.float32)
     chunk = np.clip(action.reshape(5, 7), -1.0, 1.0)
     signs = np.sign(chunk[:, 6])
     detail = {"frame": int(frame), "eligible": int(eligible.sum()), "velocity_ratio": 0.0,
               "target_row": selected, "n16_online_fraction": float(np.mean(rows >= data.ROWS)),
               "e_online_fraction": float(np.mean(rows[eligible] >= data.ROWS)) if eligible.any() else 0.0,
-              "nearest_offline_distance": nearest_offline,
-              "nearest_online_distance": nearest_online,
+              "nearest_dist": float(neighborhood.last_result.nearest_dist),
               "fallback": bool(fallback), "phase_closed": bool(phase_closed),
               "chunk_gripper_sign_changed": bool(np.any(signs[1:] != signs[:-1]))}
     return action, detail
@@ -373,9 +354,7 @@ def augment(round_id):
 
 
 def relabel(round_id):
-    import jax
-    import jax.numpy as jnp
-
+    from v21gf_candidates import query_candidates
     neighborhood = Neighborhood(round_id)
     raw, norm, stats = neighborhood.raw, neighborhood.norm, neighborhood.stats
     offsets = neighborhood.offsets
@@ -388,16 +367,6 @@ def relabel(round_id):
         "weights": np.lib.format.open_memmap(directory/"weights.npy", mode="w+", dtype=np.float32, shape=(cap,16)),
         "goals": np.lib.format.open_memmap(directory/"goals.npy", mode="w+", dtype=np.float32, shape=(cap,16,8)),
     }
-    jax.config.update("jax_enable_x64", True)
-    ref = jnp.asarray(np.asarray(neighborhood.new_norm[neighborhood.sources], dtype=np.float64))
-    ref_norm = jnp.sum(ref*ref, axis=1)
-
-    @jax.jit
-    def nearest(query):
-        d2 = jnp.maximum(jnp.sum(query*query, axis=1, keepdims=True) + ref_norm[None,:] - 2*query@ref.T, 0.0)
-        values, indices = jax.lax.top_k(-d2, 16)
-        return jnp.sqrt(-values), indices
-
     written = 0
     per_variant = []
     goal_path_max = 0.0
@@ -415,33 +384,34 @@ def relabel(round_id):
                 raw_obs = sx[:,:23].astype(np.float64)*stats["sigma_s"][:23] + stats["mu_s"][:23]
             query_raw = raw_new(raw_obs)
             query = ((query_raw-stats["mu_new"])/stats["sigma_new"]).astype(np.float64)
-            d, idx = nearest(jnp.asarray(query))
-            d, idx = np.asarray(d), np.asarray(idx, dtype=np.int64)
-            rows = neighborhood.sources[idx]
-            energy = 5.0 + np.asarray(neighborhood.cost[rows+5], dtype=np.float64) + float(stats["kappa_new"])*d
-            valid = (d <= float(stats["tau_new"])) & np.isfinite(energy)
-            keep = valid.any(axis=1)
+            result = query_candidates(query.astype(np.float32), neighborhood.table,
+                                      float(stats["tau_new"]), float(stats["kappa_new"]))
+            valid = result.in_E
+            keep = result.E_size >= 1
             if not np.any(keep):
                 continue
-            sx, rows, energy, valid = sx[keep], rows[keep], energy[keep], valid[keep]
-            energy = np.where(valid, energy, np.inf)
+            sx, valid = sx[keep], valid[keep]
+            energy = result.energy16[keep]
             minimum = np.min(energy, axis=1, keepdims=True)
             weights = np.exp(-(energy-minimum))
             weights[~valid] = 0.0
             weights /= weights.sum(axis=1, keepdims=True)
-            qids = np.nonzero(valid)[0]
-            current = (sx*np.asarray(stats["sigma_s"])+np.asarray(stats["mu_s"]))[qids]
+            idx = result.idx16[keep]
+            candidate_rows = neighborhood.table.cand_index[idx]
+            successor_rows = neighborhood.table.cand_succ_index[idx]
+            current = (sx*np.asarray(stats["sigma_s"])+np.asarray(stats["mu_s"]))
             source_ids = begin + np.arange(end-begin, dtype=np.int64)
-            phase = data.phase_closed_for_rows(source_ids, offsets, data.array(neighborhood.directory,"actions"))[keep][qids]
-            targets = rows[valid]+5
-            goal_raw = data.goal(current, raw[targets], phase_closed=phase)
+            phase = data.phase_closed_for_rows(source_ids, offsets, data.array(neighborhood.directory,"actions"))[keep]
+            valid_rows, valid_cols = np.nonzero(valid)
+            targets = successor_rows[valid_rows, valid_cols]
+            goal_raw = data.goal(current[valid_rows], raw[targets], phase_closed=phase[valid_rows])
             goal_norm = ((goal_raw-np.asarray(stats["mu_z"])) / np.asarray(stats["sigma_z"])).astype(np.float32)
             goal_values = np.zeros((len(sx),16,8), dtype=np.float32)
             goal_values[valid] = goal_norm
             goal_path_max = max(goal_path_max, float(np.max(np.abs(goal_values[valid]-goal_norm))) if len(goal_norm) else 0.0)
             stop = written+len(sx)
             arrays["states"][written:stop] = sx
-            arrays["indices"][written:stop] = np.where(valid, rows, -1)
+            arrays["indices"][written:stop] = np.where(valid, candidate_rows, -1)
             arrays["weights"][written:stop] = weights.astype(np.float32)
             arrays["goals"][written:stop] = goal_values
             written = stop
@@ -450,7 +420,7 @@ def relabel(round_id):
         arr.flush()
     summary = {"rows": written, "counts": per_variant, "chunk_size": 4096,
                "goal_path_max": goal_path_max,
-               "devices": [str(device) for device in jax.devices()]}
+               "candidate_table_sha256": neighborhood.table.sha256}
     data.write_json(directory/"summary.json", summary)
     return summary
 
@@ -480,11 +450,7 @@ def _episode_diagnostics(path):
         result["D1"] = {
             "N16_online_fraction_mean": float(np.mean([x["n16_online_fraction"] for x in d1])),
             "E_online_fraction_mean": float(np.mean([x["e_online_fraction"] for x in d1])),
-            "nearest_offline_distance_p50": float(np.median([x["nearest_offline_distance"] for x in d1
-                                                              if x.get("nearest_offline_distance") is not None])),
-            "nearest_online_distance_p50": (float(np.median([x["nearest_online_distance"] for x in d1
-                                                               if x.get("nearest_online_distance") is not None]))
-                                              if any(x.get("nearest_online_distance") is not None for x in d1) else None),
+            "nearest_dist_p50": float(np.median([x["nearest_dist"] for x in d1])),
             "E_size_p50": float(np.median([x["eligible"] for x in d1])),
             "graph_fallback_fraction": float(np.mean([x["fallback"] for x in d1]))}
     return result

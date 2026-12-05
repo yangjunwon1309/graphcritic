@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 from types import SimpleNamespace
@@ -234,8 +235,13 @@ def augmented_data(round_id):
     offline, directory = graph_dir(0), graph_dir(round_id)
     directory.mkdir(parents=True, exist_ok=True)
     offline_demo_count = len(array(offline, "offsets")) - 1
-    sources = [path for r in range(1, round_id + 1)
-               for path in sorted((OUT / f"r{r}/collect/trajectories").glob("*.npz"))]
+    collection_layout = os.environ.get("V21GF_COLLECTION_LAYOUT", "legacy")
+    if collection_layout == "can3":
+        sources = [path for r in range(1, round_id + 1)
+                   for path in sorted((OUT / "collect" / f"round_{r}" / "trajectories").glob("*.npz"))]
+    else:
+        sources = [path for r in range(1, round_id + 1)
+                   for path in sorted((OUT / f"r{r}/collect/trajectories").glob("*.npz"))]
     if len(sources) != 50 * round_id:
         raise RuntimeError(f"expected {50 * round_id} collected episodes, got {len(sources)}")
     goals = array(offline, "goals").tolist()

@@ -189,7 +189,7 @@ def render():
             cumulative = collected_cumulative
         delta = flow_rate - can2_flow[r]
         pcell = f"{f(100*p.get('success_rate', 0), 1)}% / {f(p.get('success_length_p50'), 1)}"
-        lines.append(f"| {r} | {collection_rate} | {flow_cell} | {pcell} | {cumulative} | {f(p.get('T3', {}).get('E_size_ge_1_fraction'))} | {f(d1.get('E_size_p50'))} | {f(d1.get('graph_fallback_fraction'))} | {f(d1.get('nearest_dist_p50'))} | {f(d1.get('N16_online_fraction_mean'))} | {f(d1.get('E_online_fraction_mean'))} | {delta:+.1f} |")
+        lines.append(f"| {r} | {collection_rate} | {flow_cell} | {pcell} | {cumulative} | {f(p.get('T3', {}).get('E_size_ge_1_fraction'))} | {f(d1.get('E_size_p50'))} | {f(d1.get('graph_return_fraction'))} | {f(d1.get('nearest_dist_p50'))} | {f(d1.get('idx16_online_fraction_mean'))} | {f(d1.get('in_E_online_fraction_mean'))} | {delta:+.1f} |")
     lines += [
         "",
         "| 참조값 | round 0 | round 1 | round 2 | round 3 | round 4 |",

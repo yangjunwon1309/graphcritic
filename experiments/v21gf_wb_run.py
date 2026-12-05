@@ -113,6 +113,7 @@ def setup() -> dict:
     graph = data.graph_dir(0)
     graph.mkdir(parents=True, exist_ok=True)
     copies = {
+        OUT / "normalized37.npy": graph / "normalized.npy",
         GRAPH / "cost_steps.npy": graph / "cost_steps_v.npy",
         GRAPH / "node_rows.npy": graph / "node_rows.npy",
         GRAPH / "node_demos.npy": graph / "node_demos.npy",

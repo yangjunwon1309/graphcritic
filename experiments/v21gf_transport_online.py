@@ -139,7 +139,10 @@ def summarize(episodes, mode):
               "success_length_p50": float(np.median(lengths)) if lengths else None,
               "env_steps": sum(e["length"] for e in episodes), "workers": WORKERS, "decisions": len(decisions),
               "D3": {"phase_transitions_p50_p90": np.percentile([e["phase_transitions"] for e in episodes], [50, 90], axis=0).tolist(),
-                     "chunk_sign_change_fraction": np.mean([d["sign_change"] for d in decisions], axis=0).tolist()},
+                     "chunk_sign_change_fraction": np.mean([
+                         e["chunk_sign_change_fraction"] if "chunk_sign_change_fraction" in e else
+                         np.mean([d["sign_change"] for d in e["decisions"]], axis=0)
+                         for e in episodes], axis=0).tolist()},
               "progress": {}}
     for success in (True, False):
         subset = [e["progress"] for e in episodes if e["success"] == success]

@@ -1,5 +1,5 @@
 """Render the numeric Transport MH 300 report from completed stage records."""
-from pathlib import Path
+import json
 
 from v21gf_transport import OUT, ROOT, git, load
 
@@ -131,12 +131,16 @@ def render():
         ("그래프 선택 N=32, 3 seed 평균", "40.0%", 397.6, None, None)])
 
     section(lines, "6. 온라인 라운드")
+    online_eval_steps = {r: sum(planner[i]["env_steps"] + flow[i,100000+20000*i]["env_steps"]
+                                for i in range(1, r+1)) for r in range(5)}
     table(lines, ("라운드", "수집 성공률", "flow 성공률 / 성공 길이 p50", "P 성공률 / 성공 길이 p50",
-                  "누적 수집 env step", "노드", "가중치 1위 변경 비율", "가중치 평균 TV"), (
+                  "누적 수집 env step", "누적 온라인 env step (수집+평가)", "노드", "가중치 1위 변경 비율", "가중치 평균 TV"), (
         (r, pct(collect[r]["success_rate"]) if r else None,
          f"{pct(flow[r,100000+20000*r]['success_rate'])} / {num(flow[r,100000+20000*r]['success_length_p50'])}",
          f"{pct(planner[r]['success_rate'])} / {num(planner[r]['success_length_p50'])}",
-         augmentation[r]["online_env_steps"] if r else 0, augmentation[r]["nodes"] if r else graph["nodes"],
+         augmentation[r]["online_env_steps"] if r else 0,
+         augmentation[r]["online_env_steps"] + online_eval_steps[r] if r else 0,
+         augmentation[r]["nodes"] if r else graph["nodes"],
          compare[r]["top_changed_fraction"] if r else None, compare[r]["mean_total_variation"] if r else None)
         for r in range(5)))
     lines.append("")
@@ -163,12 +167,17 @@ def render():
            for r,i in inverse.items() for arm,values in i["val_error"].items()))
 
     section(lines, "7. 국면·기준 물체·진행 단계")
-    evaluations = [(f"P {r}", x) for r,x in planner.items()] + [
-        (f"flow {r}/{step//1000}k", x) for (r,step),x in flow.items()] + [
-        (f"수집 {r}", x) for r,x in collect.items()]
-    table(lines, ("평가", "팔", "국면 전환 p50 / p90", "chunk 부호 변경 비율"), (
-        (name, arm, [q[a] for q in x["D3"]["phase_transitions_p50_p90"]], x["D3"]["chunk_sign_change_fraction"][a])
-        for name,x in evaluations for a,arm in enumerate(("robot0", "robot1"))))
+    evaluations = [(f"P {r}", x, OUT / f"eval/round_{r}/P") for r,x in planner.items()] + [
+        (f"flow {r}/{step//1000}k", x, OUT / f"eval/round_{r}/flow_{step}") for (r,step),x in flow.items()] + [
+        (f"수집 {r}", x, OUT / f"round_{r}/collection") for r,x in collect.items()]
+    phase_rows = []
+    for name, item, directory in evaluations:
+        episodes = [json.loads(line) for line in (directory / "episodes.jsonl").read_text().splitlines()]
+        for a, arm in enumerate(("robot0", "robot1")):
+            fractions = [sum(d["sign_change"][a] for d in e["decisions"]) / len(e["decisions"]) for e in episodes]
+            phase_rows.append((name, arm, [q[a] for q in item["D3"]["phase_transitions_p50_p90"]],
+                               sum(fractions) / len(fractions)))
+    table(lines, ("평가", "팔", "국면 전환 p50 / p90", "chunk 부호 변경 비율"), phase_rows)
     lines.append("")
     table(lines, ("P 라운드", "팔", "payload", "trash", "lid_handle", "거리 p50/p90"),
           ((r, arm, *(x["D5"]["reference_fraction"][a][o] for o in ("payload", "trash", "lid_handle")),
@@ -177,7 +186,7 @@ def render():
     lines.append("")
     table(lines, ("평가", "결과", "에피소드", "lid 이동", "payload 접근", "payload bin", "trash bin"),
           ((name, label, x["episodes"], *(x["rates"] or [None]*4))
-           for name, item in evaluations for label,x in item["progress"].items()))
+           for name, item, _ in evaluations for label,x in item["progress"].items()))
 
     section(lines, "8. 일치 시험과 수집 메타데이터")
     table(lines, ("T1", "질의 수", "idx 불일치", "E 불일치", "energy 불일치"),

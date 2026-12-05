@@ -96,6 +96,7 @@ def run_episode(worker_id, env, task, messages, replies):
     result = {"seed": seed, "decisions": decisions, "length": len(actions), "success": success,
               "success_frame": len(actions) if success else None, "phase_mismatches": [int(v) for v in phase_checks],
               "phase_transitions": np.count_nonzero(phases[1:] != phases[:-1], axis=0).tolist(),
+              "chunk_sign_change_fraction": np.mean([d["sign_change"] for d in decisions], axis=0).tolist(),
               "progress": [bool(lid_moved), bool(payload_close), bool(np.any(observations[:, 45])),
                            bool(np.any(observations[:, 46]))]}
     if task["collect"]:

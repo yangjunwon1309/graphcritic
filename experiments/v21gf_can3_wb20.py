@@ -527,6 +527,9 @@ def collect_atomic(round_id, runtime):
 
 
 def run_stage(stage):
+    if stage == "report":
+        from v21gf_can3_report import render
+        return render()
     runtime = setup_runtime()
     data, can2, online, learning, shared = runtime[:5]
     if stage == "s0":

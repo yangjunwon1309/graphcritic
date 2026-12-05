@@ -510,12 +510,35 @@ def _evaluate(round_id, mode, step, *, collect=False):
         result["D1"] = result["episode_diagnostics"].get("D1", {})
     if collect:
         flow_path = data.OUT/f"flow/ema_{used_step}.msgpack"
+        if not flow_path.is_file() and round_id > 0:
+            flow_path = data.OUT/f"r{round_id}/flow/ema_{used_step}.msgpack"
         result["flow_sha256"] = sha(flow_path)
         trajectory_paths = sorted((directory/"trajectories").glob("*.npz"))
         result["collected_episodes"] = len(trajectory_paths)
         result["collection_seeds"] = [2000+50*round_id, 2000+50*round_id+49]
         result["collected_env_steps"] = int(sum(int(np.load(path, allow_pickle=False)["length"]) for path in trajectory_paths))
     result["stage_seconds"] = time.perf_counter()-start
+    return result
+
+
+def record_collection(round_id):
+    """Record metadata for a completed collection without rerunning its episodes."""
+    directory = data.OUT/f"r{round_id}/collect"
+    summary_path = directory/"summary.json"
+    if not summary_path.is_file():
+        raise FileNotFoundError(summary_path)
+    result = json.loads(summary_path.read_text())
+    used_step = 100000 + (round_id-1)*20000
+    flow_path = data.OUT/"flow"/f"ema_{used_step}.msgpack" if round_id == 1 else data.OUT/f"r{round_id-1}/flow"/f"ema_{used_step}.msgpack"
+    result.update({
+        "dataset": CFG["name"],
+        "flow_sha256": sha(flow_path),
+        "collection_seeds": [2000+50*(round_id-1), 2000+50*(round_id-1)+49],
+        "episode_diagnostics": _episode_diagnostics(directory/"episodes.jsonl"),
+        "collected_episodes": len(list((directory/"trajectories").glob("*.npz"))),
+        "collected_env_steps": int(sum(int(np.load(path, allow_pickle=False)["length"])
+                                        for path in (directory/"trajectories").glob("*.npz"))),
+    })
     return result
 
 
@@ -539,6 +562,9 @@ def main():
         result = _evaluate(0, "planner", None)
     elif stage == "label_0":
         result = relabel(0)
+    elif stage.startswith("collect_record_"):
+        round_id = int(stage.rsplit("_",1)[1])
+        result = record_collection(round_id)
     elif stage.startswith("collect_"):
         round_id = int(stage.rsplit("_",1)[1])
         result = _evaluate(round_id-1, "1", 100000+(round_id-1)*20000, collect=True)

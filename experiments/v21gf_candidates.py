@@ -151,19 +151,24 @@ def query_candidates(q_onew, table: CandTable, tau: float, kappa: float, k: int 
     count = len(query)
     idx16 = np.empty((count, k), dtype=np.int64)
     dist16 = np.empty((count, k), dtype=np.float64)
+    # Preserve the specified 4,096-query outer chunk while limiting each GPU
+    # distance matrix to 128 queries. This only tiles independent queries; the
+    # candidate axis and float32 shortlist calculation are unchanged.
     for start in range(0, count, 4096):
         end = min(start + 4096, count)
-        q32 = jnp.asarray(query[start:end], dtype=jnp.float32)
-        shortlist = np.asarray(nearest(q32, table._device_features, table._device_norm2), dtype=np.int64)
-        exact_query = query[start:end].astype(np.float64)
-        exact_features = table.cand_onew[shortlist].astype(np.float64)
-        exact = np.sqrt(np.sum((exact_query[:, None, :] - exact_features) ** 2, axis=2,
-                               dtype=np.float64))
-        for local in range(end-start):
-            global_indices = table.cand_index[shortlist[local]]
-            order = np.lexsort((global_indices, exact[local]))[:k]
-            idx16[start+local] = shortlist[local, order]
-            dist16[start+local] = exact[local, order]
+        for tile_start in range(start, end, 128):
+            tile_end = min(tile_start + 128, end)
+            q32 = jnp.asarray(query[tile_start:tile_end], dtype=jnp.float32)
+            shortlist = np.asarray(nearest(q32, table._device_features, table._device_norm2), dtype=np.int64)
+            exact_query = query[tile_start:tile_end].astype(np.float64)
+            exact_features = table.cand_onew[shortlist].astype(np.float64)
+            exact = np.sqrt(np.sum((exact_query[:, None, :] - exact_features) ** 2, axis=2,
+                                   dtype=np.float64))
+            for local in range(tile_end-tile_start):
+                global_indices = table.cand_index[shortlist[local]]
+                order = np.lexsort((global_indices, exact[local]))[:k]
+                idx16[tile_start+local] = shortlist[local, order]
+                dist16[tile_start+local] = exact[local, order]
     in_E = dist16 <= float(tau)
     energy16 = 5.0 + table.cand_C_succ[idx16] + float(kappa) * dist16
     energy16 = np.where(in_E, energy16, np.inf).astype(np.float64, copy=False)

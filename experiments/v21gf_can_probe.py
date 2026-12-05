@@ -73,7 +73,10 @@ def input_gate():
             lengths = [int(h5[f"data/{n}"].attrs["num_samples"]) for n in names]
             order = json.loads(h5["data"].attrs["env_args"])
         rows = sum(lengths)
-        quality = gates["G0"].get("composition", gates["G0"].get("quality_demo_counts", {}))
+        g0 = gates["G0"]
+        quality = g0.get("composition", g0.get("quality_demo_counts"))
+        if quality is None:
+            quality = {key: len(value) for key, value in g0.get("demo_ids_by_quality", {}).items()}
         errors = []
         if hashes["subset_hdf5"] != EXPECTED_SHA:
             errors.append(f"subset SHA-256 mismatch: {hashes['subset_hdf5']}")

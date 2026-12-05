@@ -21,6 +21,7 @@ OUT = ROOT / "outputs/robomimic/square_mh/v21gf"
 SPLIT = iq.fq.OUT / "split.json"
 ROWS = 48765
 K = 16
+TASK = "square"
 ANCESTOR = "8af3ee78b8093f34e8322959447ddec0362484e1"
 load = lambda path: np.load(path, mmap_mode="r", allow_pickle=False)
 save = iq._save_npy
@@ -95,10 +96,45 @@ def state(current, previous=None):
     previous = current if previous is None else np.atleast_2d(previous)
     diff = current - previous
     ee_angular = (rot(current[:, 3:7]) * rot(previous[:, 3:7]).inv()).as_rotvec()
-    nut_angular = (rot(current[:, 19:23]) * rot(previous[:, 19:23]).inv()).as_rotvec()
-    velocity = np.column_stack((diff[:, :3], ee_angular, diff[:, 7:9], diff[:, 16:19], nut_angular))
+    if TASK == "can":
+        can_angular = (can_tilt(current[:, 19:23]) * can_tilt(previous[:, 19:23]).inv()).as_rotvec()
+    else:
+        can_angular = (rot(current[:, 19:23]) * rot(previous[:, 19:23]).inv()).as_rotvec()
+    velocity = np.column_stack((diff[:, :3], ee_angular, diff[:, 7:9], diff[:, 16:19], can_angular))
     result = np.column_stack((current, velocity))
     return result[0] if single else result
+
+
+def can_tilt(quat_xyzw):
+    """Minimum rotation mapping world z onto the can's z axis (yaw removed)."""
+    q = np.asarray(quat_xyzw, dtype=np.float64).reshape(-1, 4)
+    target = rot(q).apply(np.broadcast_to(np.array([0., 0., 1.]), (len(q), 3)))
+    source = np.broadcast_to(np.array([0., 0., 1.]), target.shape)
+    cross = np.cross(source, target)
+    sine = np.linalg.norm(cross, axis=1)
+    cosine = np.clip(np.sum(source * target, axis=1), -1., 1.)
+    angle = np.arctan2(sine, cosine)
+    axis = cross / np.maximum(sine[:, None], 1e-15)
+    antipodal = (sine < 1e-15) & (cosine < 0.)
+    axis[antipodal] = np.array([1., 0., 0.])
+    rotvec = axis * angle[:, None]
+    return Rotation.from_rotvec(rotvec)
+
+
+def phase_closed_for_rows(rows, offsets=None, actions=None):
+    """Can's specified phase: previous executed gripper action is positive."""
+    if TASK != "can":
+        return None
+    rows = np.asarray(rows, dtype=np.int64).reshape(-1)
+    if offsets is None:
+        offsets = array(graph_dir(0), "offsets")
+    if actions is None:
+        actions = array(graph_dir(0), "actions")
+    phase = np.zeros(len(rows), dtype=bool)
+    demo = np.searchsorted(offsets, rows, side="right") - 1
+    valid = rows > np.asarray(offsets)[demo]
+    phase[valid] = np.asarray(actions)[rows[valid] - 1, 6] > 0
+    return phase
 
 
 def trajectory_states(obs):
@@ -106,17 +142,27 @@ def trajectory_states(obs):
     return state(obs, previous)
 
 
-def goal(current, target):
+def goal(current, target, phase_closed=None):
     """Return world OSC displacement, rotation vector, and target gripper qpos."""
     current = np.atleast_2d(current)
     target = np.atleast_2d(target)
     ee = rot(current[:, 3:7])
-    nut = rot(current[:, 19:23])
+    nut = can_tilt(current[:, 19:23]) if TASK == "can" else rot(current[:, 19:23])
     target_ee = rot(target[:, 3:7])
-    target_nut = rot(target[:, 19:23])
+    target_nut = can_tilt(target[:, 19:23]) if TASK == "can" else rot(target[:, 19:23])
     closed_transfer = target_nut * nut.inv()
     open_transfer = closed_transfer.inv()
-    open_mask = current[:, 7] >= 0.02
+    if TASK == "can":
+        if phase_closed is None:
+            raise ValueError("Can goal requires the previous-action phase mask")
+        closed = np.asarray(phase_closed, dtype=bool).reshape(-1)
+        if len(closed) == 1 and len(current) != 1:
+            closed = np.repeat(closed, len(current))
+        if len(closed) != len(current):
+            raise ValueError(f"Can phase count {len(closed)} != goal batch {len(current)}")
+        open_mask = ~closed
+    else:
+        open_mask = current[:, 7] >= 0.02
     position = target[:, 16:19] + closed_transfer.apply(current[:, :3] - current[:, 16:19])
     open_position = current[:, 16:19] + open_transfer.apply(target[:, :3] - target[:, 16:19])
     position[open_mask] = open_position[open_mask]
@@ -143,15 +189,26 @@ def offline_data():
                                             shape=(len(raw), 7))
         rewards = np.empty(len(raw), dtype=np.float32)
         a_error = 0.0
-        for name, lo, hi in zip(demos, offsets[:-1], offsets[1:]):
-            demo = h5[f"data/{name}"]
-            obs = obs_from_h5(demo)
-            raw[lo:hi] = trajectory_states(obs)
-            actions[lo:hi] = demo["actions"][:]
-            rewards[lo:hi] = demo["rewards"][:].reshape(-1)
-            for t, observation in enumerate(obs):
-                row = state(observation, obs[t-1] if t else None)
-                a_error = max(a_error, float(np.max(np.abs(row - raw[lo+t]))))
+        env = oc._make_light_env() if TASK == "can" else None
+        first_row_checks = {}
+        try:
+            for name, lo, hi in zip(demos, offsets[:-1], offsets[1:]):
+                demo = h5[f"data/{name}"]
+                obs = obs_from_h5(demo)
+                if env is not None:
+                    env.reset(options={"seed": 0})
+                    corrected = np.asarray(oc._reset_saved_state(env, demo["states"][0], 0), dtype=np.float64)
+                    first_row_checks[name] = float(np.max(np.abs(obs[0, 9:16] - corrected[9:16])))
+                    obs[0, 9:16] = corrected[9:16]
+                raw[lo:hi] = trajectory_states(obs)
+                actions[lo:hi] = demo["actions"][:]
+                rewards[lo:hi] = demo["rewards"][:].reshape(-1)
+                for t, observation in enumerate(obs):
+                    row = state(observation, obs[t-1] if t else None)
+                    a_error = max(a_error, float(np.max(np.abs(row - raw[lo+t]))))
+        finally:
+            if env is not None:
+                env.close()
         skills = _skill_by_demo(h5, demos)
     raw.flush()
     actions.flush()
@@ -162,6 +219,12 @@ def offline_data():
     save(directory / "skill.npy", skills)
     save(directory / "val_demo.npy", np.isin(demos, split["validation_demos"]))
     write_json(directory / "demos.json", {"names": demos})
+    if first_row_checks:
+        write_json(OUT / "first_row_correction.json", {
+            "corrected_rows": len(first_row_checks),
+            "stored_vs_env_max_abs_p50_p90_max": np.percentile(list(first_row_checks.values()), [50, 90]).tolist()
+                + [float(max(first_row_checks.values()))],
+            "per_demo_max_abs": first_row_checks})
     if a_error > 1e-6:
         raise RuntimeError(f"state path difference {a_error}; align the two paths before proceeding")
     return a_error
@@ -170,6 +233,7 @@ def offline_data():
 def augmented_data(round_id):
     offline, directory = graph_dir(0), graph_dir(round_id)
     directory.mkdir(parents=True, exist_ok=True)
+    offline_demo_count = len(array(offline, "offsets")) - 1
     sources = [path for r in range(1, round_id + 1)
                for path in sorted((OUT / f"r{r}/collect/trajectories").glob("*.npz"))]
     if len(sources) != 50 * round_id:
@@ -188,7 +252,8 @@ def augmented_data(round_id):
         mmap = np.lib.format.open_memmap(directory / f"{name}.npy", mode="w+", dtype=dtype,
                                          shape=(offsets[-1], width))
         mmap[:ROWS] = array(offline, name)
-        for path, lo, hi in zip(sources, offsets[150:-1], offsets[151:]):
+        for path, lo, hi in zip(sources, offsets[offline_demo_count:-1],
+                                 offsets[offline_demo_count+1:]):
             with np.load(path, allow_pickle=False) as episode:
                 if name == "states":
                     mmap[lo:hi] = trajectory_states(episode["observations"])
@@ -223,7 +288,7 @@ class ScopeWatch:
 
 
 def component_state(obs, world_order, eef_order):
-    original = old._component_state("square", obs[:23], world_order, eef_order)
+    original = old._component_state(TASK, obs[:23], world_order, eef_order)
     return np.r_[original, obs[23:29], obs[29] - obs[30], obs[31:37]]
 
 
@@ -231,6 +296,13 @@ def distance_one(x, i, j, component):
     if component == 1:
         return old.quaternion_angle(x[i, 3:7], x[j, 3:7])
     if component == 4:
+        if TASK == "can":
+            z = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            qi = old._rotation(x[i, 11:15], "xyzw")
+            qj = old._rotation(x[j, 11:15], "xyzw")
+            zi = old.rotate_vector_xyzw(qi, np.broadcast_to(z, (len(i), 3)))
+            zj = old.rotate_vector_xyzw(qj, np.broadcast_to(z, (len(i), 3)))
+            return np.arccos(np.clip(np.sum(zi * zj, axis=1), -1.0, 1.0))
         return old.quaternion_angle(x[i, 11:15], x[j, 11:15])
     if component in (2, 8):
         col = 7 if component == 2 else 24
@@ -245,15 +317,16 @@ def graph_build(round_id):
     states = array(directory, "states")
     offsets = array(directory, "offsets")
     dataset = SimpleNamespace(observations=states, demo_offsets=offsets, demo_skill=array(directory, "skill"))
-    spec = {"names": old.COMPONENTS + ("ee_linear", "ee_angular", "gripper_speed", "nut_linear", "nut_angular"),
+    obj_name = "can" if TASK == "can" else "nut"
+    spec = {"names": old.COMPONENTS + ("ee_linear", "ee_angular", "gripper_speed", f"{obj_name}_linear", f"{obj_name}_angular"),
             "eps": np.r_[old.EPS, .0006, np.deg2rad(.6), .0004, .0006, np.deg2rad(.6)],
             "state_fn": component_state, "state_dim": 31, "feature_obs_dim": 23,
             "feature_fn": lambda obs, lo, row: old._canonical_full_window(obs[:, :23], lo, row),
             "distance_fn": lambda x, i, j: np.column_stack([distance_one(x, i, j, c) for c in range(11)]),
             "distance_one_fn": distance_one, "fail_order": old.FAIL_ORDER + tuple(range(6, 11))}
     watch = ScopeWatch()
-    graph = old._node_graph("square", dataset, states, "xyzw", "xyzw", directory, watch, spec)
-    edges = old._scan_edges("square", graph, directory, watch, spec, include_gsr_diagnostic=False,
+    graph = old._node_graph(TASK, dataset, states, "xyzw", "xyzw", directory, watch, spec)
+    edges = old._scan_edges(TASK, graph, directory, watch, spec, include_gsr_diagnostic=False,
                             include_motion_stats=False)
     success, goals = array(directory, "success"), array(directory, "goals")
     node_cost, _ = old._graph_costs(graph, edges["component_edges"], goals, offsets, 5, "local",
@@ -307,7 +380,8 @@ def constants():
     raw, offsets = array(directory, "states"), array(directory, "offsets")
     pairs = pair_rows(offsets)
     current, target = raw[pairs], raw[pairs+5]
-    z = goal(current, target)
+    phase = phase_closed_for_rows(pairs, offsets, array(directory, "actions"))
+    z = goal(current, target, phase_closed=phase)
     mu_z, sigma_z = scale(z)
     mu_s, sigma_s = scale(raw)
     normalized = (raw - mu_s) / sigma_s
@@ -320,7 +394,7 @@ def constants():
     save(OUT / "tau_cross16.npy", tau)
     save(OUT / "perturbation_nearest.npy", near)
     ds = np.linalg.norm(normalized[pairs+5] - normalized[pairs], axis=1)
-    dz = np.linalg.norm((z - goal(current, current)) / sigma_z, axis=1)
+    dz = np.linalg.norm((z - goal(current, current, phase_closed=phase)) / sigma_z, axis=1)
     with np.errstate(divide="ignore"):
         value = {"mu_s": mu_s.tolist(), "sigma_s": sigma_s.tolist(),
                  "mu_z": mu_z.tolist(), "sigma_z": sigma_z.tolist(),
@@ -357,11 +431,12 @@ def goal_check():
     raw = array(directory, "states")
     rows = pair_rows(array(directory, "offsets"))
     current, target = raw[rows], raw[rows+5]
-    z = goal(current, target)
+    phase = phase_closed_for_rows(rows, array(directory, "offsets"), array(directory, "actions"))
+    z = goal(current, target, phase_closed=phase)
     dp = np.linalg.norm(z[:, :3] - (target[:, :3] - current[:, :3]), axis=1)
     direct_r = rot(target[:, 3:7]) * rot(current[:, 3:7]).inv()
     dr = (Rotation.from_rotvec(z[:, 3:6]) * direct_r.inv()).magnitude()
-    is_open = current[:, 7] >= 0.02
+    is_open = ~phase if TASK == "can" else current[:, 7] >= 0.02
     return {name: {"count": int(mask.sum()), "position_m": np.percentile(dp[mask], [50, 90]).tolist(),
                    "rotation_rad": np.percentile(dr[mask], [50, 90]).tolist()}
             for name, mask in (("open", is_open), ("closed", ~is_open))}
@@ -387,8 +462,9 @@ class Neighborhood:
         valid = valid_idx & (d <= self.stats["tau_s"]) & np.isfinite(energy)
         return rows, d, energy, valid
 
-    def normalized_goals(self, state_rows, target_rows):
-        return (goal(state_rows, self.raw[target_rows]) - self.stats["mu_z"]) / self.stats["sigma_z"]
+    def normalized_goals(self, state_rows, target_rows, phase_closed=None):
+        return (goal(state_rows, self.raw[target_rows], phase_closed=phase_closed)
+                - self.stats["mu_z"]) / self.stats["sigma_z"]
 
 
 def relabel(round_id):
@@ -420,9 +496,14 @@ def relabel(round_id):
             w /= w.sum(axis=1, keepdims=True)
             targets = np.zeros((*valid.shape, 8), dtype=np.float64)
             current = (sx * stats["sigma_s"] + stats["mu_s"])[np.nonzero(valid)[0]]
-            targets[valid] = neighborhood.normalized_goals(current, rows[valid] + 5)
+            source_rows = start + np.arange(len(norm[start:start+512]), dtype=np.int64)
+            source_phase = phase_closed_for_rows(source_rows, array(graph_dir(round_id), "offsets"),
+                                                   array(graph_dir(round_id), "actions"))
+            current_phase = source_phase[keep][np.nonzero(valid)[0]] if source_phase is not None else None
+            targets[valid] = neighborhood.normalized_goals(current, rows[valid] + 5,
+                                                            phase_closed=current_phase)
             # The evaluator builds goals in raw coordinates and normalizes once.
-            actual_raw_goals = goal(current, raw[rows[valid] + 5])
+            actual_raw_goals = goal(current, raw[rows[valid] + 5], phase_closed=current_phase)
             evaluation = (actual_raw_goals - stats["mu_z"]) / stats["sigma_z"]
             path_error = max(path_error, float(np.max(np.abs(evaluation - targets[valid].astype(np.float32)))))
             end = begin + len(sx)

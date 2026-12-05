@@ -34,27 +34,32 @@ class Neighborhood:
         obs_norm = (raw_obs - self.obs_mean) / self.obs_std
         distances, index = self.tree.query(obs_norm, k=16, workers=1)
         rows = self.sources[index]
-        energy = 5.0 + self.cost[rows + 5] + KAPPA * distances
-        return rows, distances, energy, (distances <= TAU) & np.isfinite(energy)
+        energy = 5.0 + self.cost[rows + 5] + float(self.stats["kappa"]) * distances
+        return rows, distances, energy, (distances <= float(self.stats["tau_s"])) & np.isfinite(energy)
 
-    def normalized_goals(self, state_rows, target_rows):
-        return (data.goal(state_rows, self.raw[target_rows]) - self.stats["mu_z"]) / self.stats["sigma_z"]
+    def normalized_goals(self, state_rows, target_rows, phase_closed=None):
+        return (data.goal(state_rows, self.raw[target_rows], phase_closed=phase_closed)
+                - self.stats["mu_z"]) / self.stats["sigma_z"]
 
 
-def choose(neighborhood, inverse, flow, mode, obs, previous, stats, seed, decision, frame):
+def choose(neighborhood, inverse, flow, mode, obs, previous, stats, seed, decision, frame,
+           previous_action=None):
     raw = data.state(obs, previous)
     norm = (raw - stats["mu_s"]) / stats["sigma_s"]
     rows, dist, energy, eligible = neighborhood.candidates(norm)
+    phase_closed = None
+    if data.TASK == "can":
+        phase_closed = np.asarray([previous_action is not None and float(previous_action[6]) > 0.0])
     if mode == "1":
         target = flow(norm, seed, decision)[0]
     elif eligible.any():
         positions = np.flatnonzero(eligible)
         chosen = positions[np.lexsort((rows[positions], dist[positions], energy[positions]))[0]]
-        target = neighborhood.normalized_goals(raw, [rows[chosen] + 5])[0]
+        target = neighborhood.normalized_goals(raw, [rows[chosen] + 5], phase_closed=phase_closed)[0]
     else:
-        scores = KAPPA * dist + neighborhood.cost[rows]
+        scores = float(stats["kappa"]) * dist + neighborhood.cost[rows]
         chosen = np.lexsort((rows, dist, scores))[0]
-        target = neighborhood.normalized_goals(raw, [rows[chosen]])[0]
+        target = neighborhood.normalized_goals(raw, [rows[chosen]], phase_closed=phase_closed)[0]
     action = inverse(np.r_[norm, target][None])[0].astype(np.float32)
     return action, {"frame": frame, "eligible": int(eligible.sum()), "velocity_ratio": 0.0}
 
@@ -141,8 +146,8 @@ def relabel(round_id):
             distances, indices = nearest(jnp.asarray(o))
             distances, indices = np.asarray(distances), np.asarray(indices)
             rows = neighborhood.sources[indices]
-            energy = 5 + neighborhood.cost[rows+5] + KAPPA * distances
-            valid = distances <= TAU
+            energy = 5 + neighborhood.cost[rows+5] + float(stats["kappa"]) * distances
+            valid = (distances <= float(stats["tau_s"])) & np.isfinite(energy)
             keep = valid.any(axis=1)
             sx, rows, energy, valid = sx[keep], rows[keep], energy[keep], valid[keep]
             if not len(sx):
@@ -152,7 +157,13 @@ def relabel(round_id):
             weights /= weights.sum(axis=1, keepdims=True)
             goals = np.zeros((*valid.shape, 8), dtype=np.float32)
             state = (sx * stats["sigma_s"] + stats["mu_s"])[np.nonzero(valid)[0]]
-            raw_goals = neighborhood.normalized_goals(state, rows[valid] + 5)
+            source_rows = begin + np.arange(len(norm[begin:begin+256]), dtype=np.int64)
+            source_phase = data.phase_closed_for_rows(source_rows, data.array(neighborhood.directory, "offsets"),
+                                                       data.array(neighborhood.directory, "actions"))
+            phase_for_goals = (source_phase[keep][np.nonzero(valid)[0]]
+                               if source_phase is not None else None)
+            raw_goals = neighborhood.normalized_goals(state, rows[valid] + 5,
+                                                       phase_closed=phase_for_goals)
             goals[valid] = raw_goals
             goal_path_max = max(goal_path_max, float(np.max(np.abs(raw_goals - goals[valid]))))
             end = written + len(sx)
@@ -187,12 +198,19 @@ def augment(round_id):
     previous_cost = data.load(iq.GRAPH / "cost_steps.npy")[previous_rows] if round_id == 1 else data.array(previous, "node_cost")
     # v2.1b's five-frame feature path consumes the first 23 dimensions.
     dataset = SimpleNamespace(observations=states, demo_offsets=offsets, demo_skill=data.array(directory, "skill"))
-    graph = old._node_graph("square", dataset, states[:, :23], "xyzw", "xyzw", directory, data.ScopeWatch())
+    spec = {"names": old.COMPONENTS + ("ee_linear", "ee_angular", "gripper_speed", "can_linear", "can_angular"),
+            "eps": np.r_[old.EPS, .0006, np.deg2rad(.6), .0004, .0006, np.deg2rad(.6)],
+            "state_fn": data.component_state, "state_dim": 31, "feature_obs_dim": 23,
+            "feature_fn": lambda obs, lo, row: old._canonical_full_window(obs[:, :23], lo, row),
+            "distance_fn": lambda x, i, j: np.column_stack([data.distance_one(x, i, j, c) for c in range(11)]),
+            "distance_one_fn": data.distance_one, "fail_order": old.FAIL_ORDER + tuple(range(6, 11))}
+    graph = old._node_graph(data.TASK, dataset, states, "xyzw", "xyzw", directory,
+                            data.ScopeWatch(), spec)
     if not np.array_equal(graph["node_rows"][:len(previous_rows)], previous_rows):
         raise RuntimeError("graph node ordering changed across rounds")
     graph["radii"][:len(offline_radii)] = offline_radii
     np.save(directory / "local_radii.npy", graph["radii"].astype(np.float32), allow_pickle=False)
-    scan = old._scan_edges("square", graph, directory, data.ScopeWatch(), include_gsr_diagnostic=False,
+    scan = old._scan_edges(data.TASK, graph, directory, data.ScopeWatch(), spec, include_gsr_diagnostic=False,
                            include_motion_stats=False)
     fresh = np.asarray(scan["component_edges"])
     # Keep all existing edges; add accepted bridges with at least one new endpoint.

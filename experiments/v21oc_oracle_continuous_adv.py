@@ -487,6 +487,7 @@ def _worker_main(worker_id, task_queue, messages, reply_queue):
                 if task["kind"] == "eval":
                     seed = int(task["seed"])
                     observation, _ = env.reset(options={"seed": seed})
+                    last_executed_action = None
                     capture_trajectory = task.get("capture_trajectory", False)
                     if capture_trajectory:
                         observations, executed_actions = [np.asarray(observation).copy()], []
@@ -499,8 +500,12 @@ def _worker_main(worker_id, task_queue, messages, reply_queue):
                         else:
                             flat = _flatten_obs(observation)
                         previous = observations[-2] if capture_trajectory and frames else None
-                        messages.put(("action_request", worker_id, req, task["eval_id"], seed,
-                                      len(decisions), frames, flat, previous if capture_trajectory else state))
+                        request_message = ("action_request", worker_id, req, task["eval_id"], seed,
+                                           len(decisions), frames, flat,
+                                           previous if capture_trajectory else state)
+                        if task.get("include_last_action"):
+                            request_message += (last_executed_action,)
+                        messages.put(request_message)
                         reply = reply_queue.get(timeout=180.0)
                         if reply[0] != req or reply[1] != "ok":
                             raise RuntimeError(f"actor reply mismatch/error: {reply[1:]}")
@@ -517,6 +522,7 @@ def _worker_main(worker_id, task_queue, messages, reply_queue):
                             if done or frames >= HORIZON:
                                 break
                             observation, reward, terminated, truncated, info = env.step(action)
+                            last_executed_action = np.asarray(action, dtype=np.float32).copy()
                             if capture_trajectory:
                                 observations.append(np.asarray(observation).copy())
                                 executed_actions.append(action.copy())

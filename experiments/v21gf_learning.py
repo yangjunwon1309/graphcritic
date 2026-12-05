@@ -54,7 +54,8 @@ def inverse_arrays(round_id):
                                       dtype="float32", shape=(len(use),35))
         for start in range(0, len(use), 4096):
             idx = use[start:start+4096]
-            z = (data.goal(raw[idx], raw[idx+5]) - mu_z) / sigma_z
+            phase = data.phase_closed_for_rows(idx, offsets, actions)
+            z = (data.goal(raw[idx], raw[idx+5], phase_closed=phase) - mu_z) / sigma_z
             x[start:start+len(idx)] = np.column_stack((norm[idx], z))
             y[start:start+len(idx)] = actions[idx[:,None] + np.arange(5)].reshape(-1,35)
         x.flush()
@@ -117,7 +118,8 @@ def train_inverse(round_id):
     rows = data.array(path, "val_rows")
     raw_s = raw[rows]
     eval_s = (raw_s - norm_stats["mu_s"]) / norm_stats["sigma_s"]
-    raw_z = data.goal(raw_s, raw[rows+5])
+    phase = data.phase_closed_for_rows(rows, data.array(graph, "offsets"), data.array(graph, "actions"))
+    raw_z = data.goal(raw_s, raw[rows+5], phase_closed=phase)
     eval_z = (raw_z - norm_stats["mu_z"]) / norm_stats["sigma_z"]
     eval_x = np.column_stack((eval_s, eval_z)).astype(np.float32)
     predict = inverse_predictor(round_id)

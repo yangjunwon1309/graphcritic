@@ -20,11 +20,12 @@ def evaluate(round_id, mode, step, directory, *, collect=False):
     path = directory / "episodes.jsonl"
     rows = oc._jsonl_read(path)
     name = directory.relative_to(data.OUT).as_posix()
-    start_seed = 2000 + 50 * round_id if collect else 1000
+    start_seed = (2000 + 50 * (round_id - 1 if data.TASK == "can" else round_id)) if collect else 1000
     seeds = set(range(start_seed, start_seed + 50))
     completed = {row["seed"] for row in rows}
     tasks = [{"kind": "eval", "eval_id": name, "seed": seed, "max_frames": 400,
-              "capture_trajectory": True, "raw_observation": True}
+              "capture_trajectory": True, "raw_observation": True,
+              "include_last_action": data.TASK == "can"}
              for seed in sorted(seeds - completed)]
     launched = len(tasks)
     pool = oc.WorkerPool(WORKERS) if tasks else None
@@ -35,10 +36,11 @@ def evaluate(round_id, mode, step, directory, *, collect=False):
             message = pool.messages.get(timeout=180)
             kind, worker, payload = message[:3]
             if kind == "action_request":
-                _, _, request, _, seed, decision, frame, obs, previous = message
+                _, _, request, _, seed, decision, frame, obs, previous = message[:9]
+                previous_action = message[9] if len(message) > 9 else None
                 try:
                     action, detail = choose(neighborhood, inverse, flow, mode, obs, previous,
-                                            stats, seed, decision, frame)
+                                            stats, seed, decision, frame, previous_action=previous_action)
                     pool.replies[worker].put((request, "ok", action, detail))
                 except Exception as exc:
                     pool.replies[worker].put((request, "error", str(exc)))
@@ -83,10 +85,14 @@ def evaluate(round_id, mode, step, directory, *, collect=False):
     return result
 
 
-def choose(neighborhood, inverse, flow, mode, observation, previous, stats, seed, decision, frame):
+def choose(neighborhood, inverse, flow, mode, observation, previous, stats, seed, decision, frame,
+           previous_action=None):
     raw = data.state(observation, previous)
     norm = (raw - stats["mu_s"]) / stats["sigma_s"]
     rows, dist, energy, eligible = neighborhood.candidates(norm)
+    phase_closed = None
+    if data.TASK == "can":
+        phase_closed = np.asarray([previous_action is not None and float(previous_action[6]) > 0.0])
     delta = norm - neighborhood.norm[rows[0]]
     norm2 = float(delta @ delta)
     fraction = float(delta[23:] @ delta[23:] / norm2) if norm2 else 0.0
@@ -96,10 +102,11 @@ def choose(neighborhood, inverse, flow, mode, observation, previous, stats, seed
     elif not eligible.any():
         scores = stats["kappa"] * dist + neighborhood.cost[rows]
         selected_row = int(rows[np.lexsort((rows, dist, scores))[0]])
-        target = neighborhood.normalized_goals(raw, [selected_row])[0]
+        target = neighborhood.normalized_goals(raw, [selected_row], phase_closed=phase_closed)[0]
     else:
         rows, energy, dist = rows[eligible], energy[eligible], dist[eligible]
-        targets = neighborhood.normalized_goals(np.broadcast_to(raw, (len(rows),37)), rows+5)
+        targets = neighborhood.normalized_goals(np.broadcast_to(raw, (len(rows),37)), rows+5,
+                                                phase_closed=np.repeat(phase_closed, len(rows)) if phase_closed is not None else None)
         if mode == "planner":
             index = np.lexsort((rows, dist, energy))[0]
             selected_row = int(rows[index] + 5)

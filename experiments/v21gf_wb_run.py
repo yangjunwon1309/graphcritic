@@ -155,6 +155,11 @@ def main() -> None:
         result = prepare()
     elif stage == "setup":
         result = setup()
+    elif stage == "inverse_0":
+        # WB50 starts a fresh five-seed inverse ensemble; v2.1gf-o's run-stage
+        # helper is for online rounds and therefore restores the prior round.
+        import v21gf_learning as learning
+        result = learning.train_inverse(0)
     else:
         # All remaining stages are the same committed v2.1gf-o functions/protocol.
         shared.setup = setup

@@ -108,7 +108,7 @@ def attempts_table(lines: list[str], dataset: str):
 
 def report():
     gates = {d: result(d, "input_gate") for d in DATASETS}
-    probes = {d: result(d, "coordinate_probe") for d in DATASETS}
+    probes = {d: read(BASE / d / "coordinates.json") for d in DATASETS}
     preps = {d: read(BASE / d / "prepare.json") for d in DATASETS}
     constants = {d: read(BASE / d / "constants.json") for d in DATASETS}
     setups = {d: read(BASE / d / "setup.json") for d in DATASETS}

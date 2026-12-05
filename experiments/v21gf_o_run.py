@@ -181,7 +181,8 @@ def relabel(round_id):
     return result
 
 
-def augment(round_id):
+def augment_graph(round_id, component_spec=None):
+    """Shared Square/Can graph-extension path; component_spec changes geometry only."""
     from types import SimpleNamespace
     from experiments import v21b_local_rate_graph as old
     import time
@@ -196,24 +197,17 @@ def augment(round_id):
     offline_radii = data.load(iq.GRAPH / "local_radii.npy")
     previous_edges = data.load(iq.GRAPH / "component_edges_upper.npy") if round_id == 1 else data.array(previous, "component_edges_upper")
     previous_cost = data.load(iq.GRAPH / "cost_steps.npy")[previous_rows] if round_id == 1 else data.array(previous, "node_cost")
-    # v2.1b's five-frame feature path consumes the first 23 dimensions.
     dataset = SimpleNamespace(observations=states, demo_offsets=offsets, demo_skill=data.array(directory, "skill"))
-    spec = {"names": old.COMPONENTS + ("ee_linear", "ee_angular", "gripper_speed", "can_linear", "can_angular"),
-            "eps": np.r_[old.EPS, .0006, np.deg2rad(.6), .0004, .0006, np.deg2rad(.6)],
-            "state_fn": data.component_state, "state_dim": 31, "feature_obs_dim": 23,
-            "feature_fn": lambda obs, lo, row: old._canonical_full_window(obs[:, :23], lo, row),
-            "distance_fn": lambda x, i, j: np.column_stack([data.distance_one(x, i, j, c) for c in range(11)]),
-            "distance_one_fn": data.distance_one, "fail_order": old.FAIL_ORDER + tuple(range(6, 11))}
     graph = old._node_graph(data.TASK, dataset, states, "xyzw", "xyzw", directory,
-                            data.ScopeWatch(), spec)
+                            data.ScopeWatch(), component_spec)
     if not np.array_equal(graph["node_rows"][:len(previous_rows)], previous_rows):
         raise RuntimeError("graph node ordering changed across rounds")
-    # The frozen offline Can graph stores radii for its six pose/gripper
-    # components. The extended graph adds five motion components; retain the
-    # radii computed for those components from the combined states.
+    # Offline radii and edges remain fixed; if a task adds graph-only motion
+    # components, retain their freshly computed radii while restoring every
+    # frozen offline component.
     graph["radii"][:len(offline_radii), :offline_radii.shape[1]] = offline_radii
     np.save(directory / "local_radii.npy", graph["radii"].astype(np.float32), allow_pickle=False)
-    scan = old._scan_edges(data.TASK, graph, directory, data.ScopeWatch(), spec, include_gsr_diagnostic=False,
+    scan = old._scan_edges(data.TASK, graph, directory, data.ScopeWatch(), component_spec, include_gsr_diagnostic=False,
                            include_motion_stats=False)
     fresh = np.asarray(scan["component_edges"])
     # Keep all existing edges; add accepted bridges with at least one new endpoint.
@@ -235,6 +229,17 @@ def augment(round_id):
               "wall_seconds": time.perf_counter()-started}
     data.write_json(directory / "summary.json", result)
     return result
+
+
+def augment(round_id):
+    from experiments import v21b_local_rate_graph as old
+    spec = {"names": old.COMPONENTS + ("ee_linear", "ee_angular", "gripper_speed", "can_linear", "can_angular"),
+            "eps": np.r_[old.EPS, .0006, np.deg2rad(.6), .0004, .0006, np.deg2rad(.6)],
+            "state_fn": data.component_state, "state_dim": 31, "feature_obs_dim": 23,
+            "feature_fn": lambda obs, lo, row: old._canonical_full_window(obs[:, :23], lo, row),
+            "distance_fn": lambda x, i, j: np.column_stack([data.distance_one(x, i, j, c) for c in range(11)]),
+            "distance_one_fn": data.distance_one, "fail_order": old.FAIL_ORDER + tuple(range(6, 11))}
+    return augment_graph(round_id, spec)
 
 
 def train_inverse(round_id):

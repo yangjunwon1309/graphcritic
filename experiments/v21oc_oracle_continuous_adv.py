@@ -519,10 +519,12 @@ def _worker_main(worker_id, task_queue, messages, reply_queue):
                             decisions.append(detail)
                         else:
                             decisions.append(detail)
+                        executed_gripper_commands = []
                         for action in np.clip(actions, -1.0, 1.0):
                             if done or frames >= HORIZON:
                                 break
                             observation, reward, terminated, truncated, info = env.step(action)
+                            executed_gripper_commands.append(float(action[6]))
                             last_executed_action = np.asarray(action, dtype=np.float32).copy()
                             if capture_trajectory:
                                 observations.append(np.asarray(observation).copy())
@@ -530,6 +532,8 @@ def _worker_main(worker_id, task_queue, messages, reply_queue):
                             frames += 1
                             success = bool(success or float(reward) > 0.0 or float(info.get("success", 0.0)) > 0.0)
                             done = bool(terminated or truncated)
+                        signs = np.sign(np.asarray(executed_gripper_commands, dtype=np.float64))
+                        decisions[-1]["chunk_gripper_sign_changed"] = bool(np.any(signs[1:] != signs[:-1]))
                     result = {**task, "success": bool(success), "length": int(frames),
                               "decision_count": len(decisions), "last_info_success": float(info.get("success", 0.0)),
                               "decisions": decisions, "worker_id": int(worker_id)}

@@ -160,6 +160,9 @@ def main() -> None:
         # helper is for online rounds and therefore restores the prior round.
         import v21gf_learning as learning
         result = learning.train_inverse(0)
+    elif stage == "report":
+        from v21gf_wb_report import report
+        result = report()
     else:
         # All remaining stages are the same committed v2.1gf-o functions/protocol.
         shared.setup = setup

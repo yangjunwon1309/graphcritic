@@ -115,11 +115,11 @@ def report() -> dict:
         lines.append(row((name, fmt(check["max_abs"]), fmt(check["frames_1_49_max_abs"]), check["frames_1_49_nonzero"])))
     lines += ["", f"- τₛ {fmt(constants['tau_s'])}; κ {fmt(constants['kappa'])}; σₚ,₂₃ {fmt(constants['sigma_p'])}",
               f"- WB50 graph rows {setup['rows']}; nodes {setup['nodes']}; finite C rows {setup['finite_cost_rows']}; augmentation edges {setup['augmentation_edges']}",
-              "- EMA step `max(0,n−1)`; decay `clip(1−(1+step)^(-0.75), 0, 0.9999)`; step=0이면 decay 0",
+              "- EMA update index n is zero-based; `step=max(0,n−1)`; checkpoint N records update n=N−1; step=0 decay=0",
               "", "| EMA step | 25k | 50k | 75k | 100k | 120k | 140k | 160k | 180k |",
               "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
     decay_steps = (25000, 50000, 75000, 100000, 120000, 140000, 160000, 180000)
-    lines.append(row(("decay", *(fmt(1-n**(-0.75), 9) for n in decay_steps))))
+    lines.append(row(("decay", *(fmt(1-(n-1)**(-0.75), 9) for n in decay_steps))))
 
     lines += ["", "## 3. gθ 학습", "",
               "| round | train rows | val rows | masked online rows | seed 0–4 best step | seed 0–4 val MSE | seed 0–4 parameter SHA-256 |",

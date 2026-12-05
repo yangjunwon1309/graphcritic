@@ -147,7 +147,7 @@ def render():
     retry_path = OUT / "logs/collection_retries.jsonl"
     retries = [json.loads(line) for line in retry_path.read_text().splitlines() if line.strip()] if retry_path.is_file() else []
     lines += ["", f"- collection retries: {len(retries)}", "", "## 6. 라운드 0–4 결과", "",
-              "| round | Can3 collection success | Can4 collection success | Can3 flow N=1 | Can4 flow N=1 rate / length p50 | Can3 P | Can4 P rate / length p50 | cumulative collection env steps | D1 decisions / E≥1 / |E| p50 / return / nearest p50 / N16 online / E online | D4 top changed / TV / val pos p50-p90 / rot p50-p90 / grip p50-p90 | Can3 flow sign change | Can3 cross-episode bridges | Can3 P online candidates |",
+              "| round | Can3 collection success | Can4 collection success | Can3 flow N=1 | Can4 flow N=1 rate / length p50 | Can3 P | Can4 P rate / length p50 | cumulative online env steps (collection + flow/P eval) | D1 decisions / E≥1 / |E| p50 / return / nearest p50 / N16 online / E online | D4 top changed / TV / val pos p50-p90 / rot p50-p90 / grip p50-p90 | Can3 flow sign change | Can3 cross-episode bridges | Can3 P online candidates |",
               "|---:|---:|---:|---:|---|---:|---|---:|---|---|---:|---:|---:|"]
     cumulative = 0
     for r in range(5):
@@ -201,20 +201,33 @@ def render():
         throughput = f"{quantity_name}={quantity}/{fmt(item.get('wall_seconds'), 2)}s → {fmt(item.get('throughput_per_second'), 3)}/s" if quantity is not None else "—"
         lines.append(f"| {stage} | {item.get('memory_max_bytes')} | {item.get('workers')} | {fmt(item.get('wall_seconds'), 2)} | {throughput} | {item.get('pss_bytes')} | {item.get('rss_bytes_record_only')} | {item.get('exit_code')} | {item.get('gpu')} |")
     attempts = []
-    for directory in sorted(log_dir.glob("*.attempt.*")):
-        for code in directory.rglob("*.exit-code"):
-            stage = code.name.removesuffix(".exit-code")
-            attempts.append((stage, code.read_text().strip(), directory.name))
-    lines += ["", "| failed attempt | exit | archive |", "|---|---:|---|"]
+    for code in sorted(log_dir.glob("*.attempt.*/**/*.exit-code")):
+        stage = code.name.removesuffix(".exit-code")
+        resource_path = code.with_name(f"{stage}.resources.json")
+        item = read(resource_path)
+        archive = code.parent.relative_to(log_dir)
+        attempts.append((stage, code.read_text().strip(), str(archive), item))
+    lines += ["", "### 실패한 시도", "",
+              "| stage | MemoryMax bytes | W | wall seconds | max PSS bytes | max RSS bytes (record only) | exit | GPU | archive |",
+              "|---|---:|---:|---:|---:|---:|---:|---|---|"]
     if attempts:
-        lines.extend(f"| {stage} | {code} | `{archive}` |" for stage, code, archive in attempts)
+        for stage, code, archive, item in attempts:
+            lines.append(f"| {stage} | {item.get('memory_max_bytes')} | {item.get('workers')} | {fmt(item.get('wall_seconds'), 2)} | {item.get('pss_bytes')} | {item.get('rss_bytes_record_only')} | {code} | {item.get('gpu')} | `{archive}` |")
     else:
-        lines.append("| none | — | — |")
+        lines.append("| none | — | — | — | — | — | — | — | — |")
     lines += ["", "## 9. 산출물, 커밋, push 명령", "",
               f"- 산출물 경로: `{OUT.relative_to(ROOT)}`",
-              "- 구현 커밋은 아래 보고서 커밋보다 앞에 있다. 보고서 커밋 해시는 최종 응답의 git log에 기록한다.",
               "- 저장소 수정: 루트만; QC/FQL/DQC 변경 없음.",
-              "- push될 Can4 변경 commit: 아래 push 명령의 `git log` 결과를 사용한다.", "",
+              "- 이번 작업의 구현 커밋:"]
+    commits = subprocess.check_output(
+        ["git", "-C", str(ROOT), "log", "--format=%h %s", "origin/v2.1oc..HEAD"],
+        text=True,
+    ).splitlines()
+    if commits:
+        lines.extend(f"  - `{entry}`" for entry in commits)
+    else:
+        lines.append("  - 변경 없음")
+    lines += ["- 이 보고서는 아래 push 대상에 포함하는 보고서 커밋으로 저장한다.", "",
               "### push 명령", "",
               "- QC: 변경 없음",
               "- FQL: 변경 없음",

@@ -45,7 +45,7 @@ exec 9>"$LOG/stage.lock"
 flock -n 9
 cap=$("$PY" experiments/v21oc_memory.py --record "$LOG/memory_caps.jsonl" --print-cap)
 prefix=$LOG/$stage
-if [[ -f "$prefix.exit-code" ]]; then
+if [[ -f "$prefix.exit-code" && "$stage" != report ]]; then
     old_attempt=$(mktemp -d "$LOG/$stage.attempt.XXXX")
     for file in "$prefix".{exit-code,watch.json,abort.json,time.txt,resources.json,result.json,nvidia-smi.txt,commit}; do
         [[ ! -f "$file" ]] || mv -- "$file" "$old_attempt/"

@@ -22,11 +22,12 @@ def node_layout(offsets):
             "demo_nodes": demo_nodes}
 
 
-def scan(graph, minimum_endpoint=0, *, block_rows=512):
+def scan(graph, minimum_endpoint=0, *, component_spec=COMPONENT_SPEC, block_rows=512):
     """Exact upper-triangle scan with the original component rejection order."""
     x, radii = graph["components"], graph["radii"]
     frames, demo = graph["node_frames"], graph["node_demo"]
     n = len(x)
+    distance_one = component_spec["distance_one_fn"]
     chunks = []
     for start in range(0, n, block_rows):
         stop = min(n, start + block_rows)
@@ -37,10 +38,10 @@ def scan(graph, minimum_endpoint=0, *, block_rows=512):
             i, j = rows[ai], cols[aj]
             allowed = ~((demo[i] == demo[j]) & (frames[j] - frames[i] == 5))
             i, j = i[allowed], j[allowed]
-            for component in transport.FAIL_ORDER:
+            for component in component_spec["fail_order"]:
                 if not len(i):
                     break
-                distance = transport._transport_distance_one(x, i, j, component)
+                distance = distance_one(x, i, j, component)
                 keep = distance <= np.minimum(radii[i, component], radii[j, component])
                 i, j = i[keep], j[keep]
             if len(i):
@@ -70,28 +71,30 @@ def build_offline(observations, offsets, skills, directory):
                              directory, ScopeWatch(), COMPONENT_SPEC, knn_workers=10)
 
 
-def build_online(observations, normalized, offsets, prev, offline_radii, cap):
+def build_online(observations, normalized, offsets, prev, offline_radii, cap, component_spec):
     graph = node_layout(offsets)
     rows, demos = graph["node_rows"], graph["node_demo"]
     previous_count = len(prev["node_rows"])
     if not np.array_equal(rows[:previous_count], prev["node_rows"]):
         raise RuntimeError("Previously recorded graph nodes changed order")
-    graph["components"] = transport._transport_component_state(observations[rows], "xyzw", "xyzw")
+    graph["components"] = component_spec["state_fn"](observations[rows], "xyzw", "xyzw")
     x = graph["components"]
-    delta = np.zeros((len(rows), len(EPS)))
+    eps = np.asarray(component_spec["eps"])
+    count = int(component_spec["M"])
+    delta = np.zeros((len(rows), len(eps)))
     src = np.flatnonzero(demos[:-1] == demos[1:])
-    distances = transport._transport_distances(x, src, src + 1)
+    distances = component_spec["distance_fn"](x, src, src + 1)
     delta[src] = distances
     delta[src+1] = np.maximum(delta[src+1], distances)
     indexes = np.maximum(rows[:, None] - np.arange(4, -1, -1), offsets[demos, None])
     features = normalized[indexes].reshape(len(rows), -1)
     tree = cKDTree(features)
-    _, nearest = tree.query(features[len(offline_radii):], k=17, workers=8)
+    _, nearest = tree.query(features[len(offline_radii):], k=count+1, workers=8)
     online_ids = np.arange(len(offline_radii), len(rows))
     nearest = np.where(nearest == online_ids[:, None], len(rows), nearest)
-    idx = np.argsort(nearest == len(rows), axis=1, kind="stable")[:, :16]
+    idx = np.argsort(nearest == len(rows), axis=1, kind="stable")[:, :count]
     nearest = np.take_along_axis(nearest, idx, axis=1)
-    online, info = radius_cap(np.maximum(delta[nearest].mean(axis=1), EPS), cap)
+    online, info = radius_cap(np.maximum(delta[nearest].mean(axis=1), eps), cap)
     graph["radii"] = np.concatenate((offline_radii, online))
     return graph, info
 
@@ -104,7 +107,7 @@ def costs(graph, edges, offsets, success, goals):
 
 def augment(round_id, task_spec, component_spec, online_radius_cap):
     """Extend the offline graph without recomputing any offline bridge or radius."""
-    from v21gf_transport import OFFLINE_ROWS, OUT, load, write
+    from v21gf_transport import OUT, load, write
     import v21gf_transport_data as data
 
     folder = data.graph_dir(round_id)
@@ -114,6 +117,8 @@ def augment(round_id, task_spec, component_spec, online_radius_cap):
                                           ("observations", "graph_observations", "actions")]
     offsets, skill, val, goals, successes = [data.array(offline, k).tolist() for k in
                                              ("offsets", "skill", "val_demo", "goals", "success")]
+    offline_demos = len(offsets)-1
+    offline_rows = offsets[-1]
     trajectories = []
     for r in range(1, round_id+1):
         collection = OUT / f"round_{r}/collection"
@@ -137,9 +142,9 @@ def augment(round_id, task_spec, component_spec, online_radius_cap):
     actions = data.allocate(folder, "actions", (n, task_spec.action_dim))
     phases = data.allocate(folder, "phase", (n, len(task_spec.arms)), "bool")
     raw = data.allocate(folder, "raw_s", (n, data.STATE_DIM))
-    obs[:OFFLINE_ROWS], graph_obs[:OFFLINE_ROWS], actions[:OFFLINE_ROWS] = old_obs, old_graph_obs, old_actions
-    phases[:OFFLINE_ROWS], raw[:OFFLINE_ROWS] = [data.array(offline, k) for k in ("phase", "raw_s")]
-    for (path, episode), lo, hi in zip(trajectories, offsets[300:-1], offsets[301:]):
+    obs[:offline_rows], graph_obs[:offline_rows], actions[:offline_rows] = old_obs, old_graph_obs, old_actions
+    phases[:offline_rows], raw[:offline_rows] = [data.array(offline, k) for k in ("phase", "raw_s")]
+    for (path, episode), lo, hi in zip(trajectories, offsets[offline_demos:-1], offsets[offline_demos+1:]):
         with np.load(path, allow_pickle=False) as saved:
             site_obs = saved["observations"]
             arm_commands = np.vstack((saved["executed_actions"], np.zeros((1, task_spec.action_dim))))
@@ -157,12 +162,10 @@ def augment(round_id, task_spec, component_spec, online_radius_cap):
     stats = load(OUT / "constants.json")
     data.normalize_storage(folder, stats)
     prev = {key: data.array(previous, key) for key in ("node_rows", "node_cost", "component_edges_upper")}
-    if component_spec is not COMPONENT_SPEC:
-        raise ValueError("Transport augmentation requires the Transport physical component definition")
     graph, radius = build_online(graph_obs, data.array(folder, "neighbor_normalized"), offsets, prev,
-                                 data.array(offline, "local_radii"), online_radius_cap)
+                                 data.array(offline, "local_radii"), online_radius_cap, component_spec)
     before = len(prev["node_rows"])
-    added = scan(graph, before)
+    added = scan(graph, before, component_spec=component_spec)
     edges = np.unique(np.concatenate((prev["component_edges_upper"], added)), axis=0)
     c0, node, row = costs(graph, edges, offsets, successes, goals)
     n_offline = len(data.array(offline, "node_rows"))
@@ -176,7 +179,7 @@ def augment(round_id, task_spec, component_spec, online_radius_cap):
                         ("node_cost", node), ("local_radii", graph["radii"]),
                         ("component_edges_upper", edges), ("cost_steps", row.astype(np.float32))):
         data.save(folder, key, values)
-    result = {"nodes": len(node), "workers": 8, "online_env_steps": n - OFFLINE_ROWS - len(trajectories),
+    result = {"nodes": len(node), "workers": 8, "online_env_steps": n - offline_rows - len(trajectories),
               "reachable_node_fraction": float(np.mean(np.isfinite(node))), **radius,
               "bridges": {"online_offline": int(on_off.sum()), "online_same_episode": int((on_on & same).sum()),
                           "online_cross_episode": int((on_on & ~same).sum())},

@@ -11,7 +11,7 @@ import v21oc_oracle_continuous_adv as oc
 WORKERS = 10
 
 
-def evaluate(round_id, mode, step, directory, *, collect=False):
+def evaluate(round_id, mode, step, directory, *, collect=False, collect_seed_start=None):
     neighborhood = data.Neighborhood(round_id)
     stats = neighborhood.stats
     inverse = learning.inverse_predictor(round_id)
@@ -20,7 +20,9 @@ def evaluate(round_id, mode, step, directory, *, collect=False):
     path = directory / "episodes.jsonl"
     rows = oc._jsonl_read(path)
     name = directory.relative_to(data.OUT).as_posix()
-    start_seed = (2000 + 50 * (round_id - 1 if data.TASK == "can" else round_id)) if collect else 1000
+    start_seed = ((int(collect_seed_start) if collect_seed_start is not None else
+                   2000 + 50 * (round_id - 1 if data.TASK == "can" else round_id))
+                  if collect else 1000)
     seeds = set(range(start_seed, start_seed + 50))
     completed = {row["seed"] for row in rows}
     tasks = [{"kind": "eval", "eval_id": name, "seed": seed, "max_frames": 400,

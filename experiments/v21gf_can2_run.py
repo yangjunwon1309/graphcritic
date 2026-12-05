@@ -503,7 +503,8 @@ def _evaluate(round_id, mode, step, *, collect=False):
         directory = data.OUT/f"r{round_id}/eval_{round_id}_1"
         used_step = step
     start = time.perf_counter()
-    result = online.evaluate(round_id, mode, used_step, directory, collect=collect)
+    result = online.evaluate(round_id, mode, used_step, directory, collect=collect,
+                             collect_seed_start=(2000+50*round_id if collect else None))
     result["episode_diagnostics"] = _episode_diagnostics(directory/"episodes.jsonl")
     if mode == "planner":
         result["D1"] = result["episode_diagnostics"].get("D1", {})
@@ -512,6 +513,7 @@ def _evaluate(round_id, mode, step, *, collect=False):
         result["flow_sha256"] = sha(flow_path)
         trajectory_paths = sorted((directory/"trajectories").glob("*.npz"))
         result["collected_episodes"] = len(trajectory_paths)
+        result["collection_seeds"] = [2000+50*round_id, 2000+50*round_id+49]
         result["collected_env_steps"] = int(sum(int(np.load(path, allow_pickle=False)["length"]) for path in trajectory_paths))
     result["stage_seconds"] = time.perf_counter()-start
     return result

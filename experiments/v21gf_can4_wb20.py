@@ -67,6 +67,10 @@ def write_json(path: Path, value) -> None:
     temp.replace(path)
 
 
+def read_json(path: Path):
+    return json.loads(Path(path).read_text())
+
+
 def append_jsonl(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as stream:

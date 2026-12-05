@@ -278,6 +278,38 @@ def train_inverse(round_id):
             "seconds": time.perf_counter()-started}
 
 
+def compare_weights(round_id):
+    """Align identical stored training states and compare weights by source-row identity."""
+    old_dir = data.graph_dir(round_id-1).parent / "labels"
+    new_dir = data.graph_dir(round_id).parent / "labels"
+    old_count = data.read_json(old_dir / "summary.json")["rows"]
+    new_count = data.read_json(new_dir / "summary.json")["rows"]
+    old_states = np.asarray(data.array(old_dir, "states")[:old_count])
+    new_states = np.asarray(data.array(new_dir, "states")[:new_count])
+    width = old_states.dtype.itemsize * old_states.shape[1]
+    old_keys = np.ascontiguousarray(old_states).view(f"V{width}").reshape(-1)
+    new_keys = np.ascontiguousarray(new_states).view(f"V{width}").reshape(-1)
+    _, old_ids, new_ids = np.intersect1d(old_keys, new_keys, assume_unique=False, return_indices=True)
+    old_indices = data.array(old_dir, "indices")[old_ids]
+    new_indices = data.array(new_dir, "indices")[new_ids]
+    old_weights = data.array(old_dir, "weights")[old_ids].astype(np.float64)
+    new_weights = data.array(new_dir, "weights")[new_ids].astype(np.float64)
+    old_top = old_indices[np.arange(len(old_ids)), np.argmax(old_weights, axis=1)]
+    new_top = new_indices[np.arange(len(new_ids)), np.argmax(new_weights, axis=1)]
+    total_variation = 0.0
+    for start in range(0, len(old_ids), 4096):
+        end = start + 4096
+        oi, ni = old_indices[start:end], new_indices[start:end]
+        ow, nw = old_weights[start:end], new_weights[start:end]
+        # Probability mass on common rows plus each side's unmatched mass.
+        matches = (oi[:, :, None] == ni[:, None, :]) & (oi[:, :, None] >= 0)
+        common = np.minimum(ow[:, :, None], nw[:, None, :]) * matches
+        total_variation += float(np.sum(1.0 - common.sum(axis=(1, 2))))
+    return {"common_unique_states": len(old_ids), "old_states": old_count, "new_states": new_count,
+            "top_changed_fraction": float(np.mean(old_top != new_top)) if len(old_ids) else None,
+            "mean_total_variation": total_variation / len(old_ids) if len(old_ids) else None}
+
+
 def main():
     import v21gf_learning as learning
     import v21gf_online as online
@@ -312,6 +344,8 @@ def main():
         result = learning.train_flow(int(args.stage.rsplit("_", 1)[1]))
     elif args.stage.startswith("inverse_"):
         result = train_inverse(int(args.stage.rsplit("_", 1)[1]))
+    elif args.stage.startswith("compare_"):
+        result = compare_weights(int(args.stage.rsplit("_", 1)[1]))
     elif args.stage.startswith("eval_"):
         parts = args.stage.split("_")
         round_id = int(parts[1])

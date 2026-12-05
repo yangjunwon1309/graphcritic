@@ -118,13 +118,14 @@ def input_gate():
 def can_body_pose(env):
     raw = env.env
     objects = getattr(raw, "objects", [])
-    possible = []
-    for obj in objects:
-        name = getattr(obj, "root_body", None)
-        if name:
-            possible.append(str(name))
-    possible.extend(name for name in getattr(raw.sim.model, "body_names", [])
-                    if "can" in str(name).lower())
+    # PickPlaceCan keeps all four objects in its MuJoCo model and disables
+    # three of them. Select the active object by object_id instead of taking
+    # objects[0] (Milk), which is only the first model object.
+    object_id = getattr(raw, "object_id", None)
+    active = objects[object_id] if object_id is not None and object_id < len(objects) else None
+    possible = [str(getattr(active, "root_body"))] if active is not None else []
+    possible.extend(str(getattr(obj, "root_body")) for obj in objects
+                    if "can" in str(getattr(obj, "name", "")).lower())
     for name in possible:
         try:
             body_id = raw.sim.model.body_name2id(name)
@@ -150,8 +151,16 @@ def coordinate_probe():
               "rotation_update": "R_delta @ R_current",
               "output_max": [0.05, 0.05, 0.05, 0.5, 0.5, 0.5],
               "horizon": 400, "body_comparisons": [], "first_row_checks": {},
-              "phase_distribution": {}}
+              "phase_distribution": {}, "observable_order": []}
     try:
+        raw = env.env
+        env.reset(options={"seed": 0})
+        for key, observable in raw._observables.items():
+            if not observable.is_enabled() or not observable.is_active():
+                continue
+            value = np.asarray(observable._current_observed_value)
+            record["observable_order"].append({"key": key, "shape": list(value.shape),
+                                               "modality": observable.modality})
         with h5py.File(DATA, "r") as h5:
             names = sorted(h5["data"], key=lambda n: int(n.removeprefix("demo_")))
             first_names = names[:3]

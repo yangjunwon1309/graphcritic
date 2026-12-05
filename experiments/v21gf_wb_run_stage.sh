@@ -66,7 +66,7 @@ if timing.is_file():
         wall = 0.0
         for part in match[1].split(":"):
             wall = wall * 60 + float(part)
-metrics = {"memory_max_bytes": int(cap), "workers": result.get("workers", 10),
+metrics = {"memory_max_bytes": int(cap), "workers": result.get("workers", 1),
            "wall_seconds": wall,
            "steps_per_second": result["steps"]/wall if wall and "steps" in result else None,
            "episodes_per_second": result["new_episodes"]/wall if wall and "new_episodes" in result else None,

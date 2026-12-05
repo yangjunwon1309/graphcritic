@@ -208,7 +208,10 @@ def augment(round_id):
                             data.ScopeWatch(), spec)
     if not np.array_equal(graph["node_rows"][:len(previous_rows)], previous_rows):
         raise RuntimeError("graph node ordering changed across rounds")
-    graph["radii"][:len(offline_radii)] = offline_radii
+    # The frozen offline Can graph stores radii for its six pose/gripper
+    # components. The extended graph adds five motion components; retain the
+    # radii computed for those components from the combined states.
+    graph["radii"][:len(offline_radii), :offline_radii.shape[1]] = offline_radii
     np.save(directory / "local_radii.npy", graph["radii"].astype(np.float32), allow_pickle=False)
     scan = old._scan_edges(data.TASK, graph, directory, data.ScopeWatch(), spec, include_gsr_diagnostic=False,
                            include_motion_stats=False)

@@ -123,16 +123,16 @@ def report():
     lines += [row("QC", "graph-critic", "d2d6234", "0 / 0", 1),
               row("FQL", "detached", "e8cd16e", "0 / 0", 1),
               row("DQC", "graph-critic", "f9ba3c7", "0 / 0", 1), "",
-              "| dataset | copied | demos | worse | okay | better | rows | subset SHA-256 | graph cost SHA-256 | graph nodes SHA-256 | graph edges SHA-256 | memmap obs SHA-256 | memmap actions SHA-256 | memmap chunks SHA-256 |", 
-              "|---|---:|---:|---:|---:|---:|---:|---|---|---|---|---|---|---|"]
+              "| dataset | copied | demos | worse | okay | better | rows | subset SHA-256 | graph cost SHA-256 | graph nodes SHA-256 | graph edges SHA-256 | memmap metadata SHA-256 | memmap obs SHA-256 | memmap actions SHA-256 | memmap chunks SHA-256 |",
+              "|---|---:|---:|---:|---:|---:|---:|---|---|---|---|---|---|---|---|"]
     for d in DATASETS:
         g = gates[d]
         h = g["hashes"]
         q = g["quality_demo_counts"]
         lines.append(row(d, int(g["copied"]), g["demo_count"], q.get("worse", 0), q.get("okay", 0),
                          q.get("better", 0), g["rows"], h["subset_hdf5"], h["graph_cost_steps"],
-                         h["graph_node_rows"], h["graph_edges"], h["memmap_observations"],
-                         h["memmap_actions"], h["memmap_action_chunks"]))
+                         h["graph_node_rows"], h["graph_edges"], h["memmap_metadata"],
+                         h["memmap_observations"], h["memmap_actions"], h["memmap_action_chunks"]))
     lines += ["", "| data | graph nodes | finite cost rows | initial augmentation edges | horizon | input gate |",
               "|---|---:|---:|---:|---:|---:|"]
     for d in DATASETS:
@@ -142,7 +142,7 @@ def report():
     nvidia_path = BASE / "wo20/logs/inverse_0.nvidia-smi.txt"
     gpu_header = next((line.strip("| ") for line in nvidia_path.read_text().splitlines()
                        if "NVIDIA-SMI" in line), "")
-    gpu_name = next((line.strip("| ").split("  ")[0] for line in nvidia_path.read_text().splitlines()
+    gpu_name = next((line.strip().strip("| ") for line in nvidia_path.read_text().splitlines()
                      if "GeForce" in line or "RTX" in line), "")
     lines += ["", f"- nvidia-smi: `{gpu_header}`; GPU `{gpu_name}`",
               "- nvidia-smi files: `outputs/robomimic/can_mh/v21gf_can/{wo20,wb20}/logs/*.nvidia-smi.txt`",
@@ -185,6 +185,13 @@ def report():
               row("robot0_gripper_qpos", "7:9"), row("Can_to_robot0_eef_pos", "9:12"),
               row("Can_to_robot0_eef_quat_xyzw", "12:16"), row("Can_pos", "16:19"),
               row("Can_quat_xyzw", "19:23"), ""]
+    lines += ["| s̄37 velocity component | indices | rule |", "|---|---|---|"]
+    lines += [row("EE linear", "23:26", "position difference"),
+              row("EE angular", "26:29", "rotation matrix log"),
+              row("gripper", "29:31", "qpos difference"),
+              row("Can linear", "31:34", "position difference"),
+              row("Can angular", "34:37", "tilt rotation matrix log"),
+              row("first step velocity", "23:37", "0"), ""]
     lines += ["## 3. 상수, EMA, gθ", "",
               "| dataset | τs | κ | σp,23 | train demos | val demos | train rows | val rows | zero observation displacements |",
               "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
@@ -195,7 +202,7 @@ def report():
                          result(d, "inverse_0")["validation_rows"], c["zero_observation_displacements"]))
     lines += ["", "| EMA checkpoint | 25k | 50k | 75k | 100k | 120k | 140k | 160k | 180k |",
               "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
-    decays = [max(0.0, min(0.9999, 1.0 - (1 + max(0, n - 1)) ** -0.75)) for n in
+    decays = [max(0.0, min(0.9999, 1.0 - (1 + max(0, n - 2)) ** -0.75)) for n in
               (25000, 50000, 75000, 100000, 120000, 140000, 160000, 180000)]
     lines.append(row("decay", *decays))
     lines += ["", "| dataset | round | train rows | val rows | masked online rows | best step seed 0–4 | val MSE seed 0–4 | input path max | prediction path max | position p50 | position p90 | rotation p50 | rotation p90 | gripper command p50 | gripper command p90 |",

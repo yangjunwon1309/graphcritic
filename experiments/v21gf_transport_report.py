@@ -41,6 +41,7 @@ def render():
     comparison = load(ROOT / "outputs/robomimic/transport_mh/v21t_mh_gc/graph/graph_report.json")
     inverse = {r: stage(f"inverse_{r}") for r in range(5)}
     flow_train = {r: stage(f"flow_train_{r}") for r in range(5)}
+    labels = {r: stage(f"label_{r}") for r in range(5)}
     planner = {r: stage(f"p_{r}") for r in range(5)}
     flow = {(0, step): stage(f"flow_eval_0_{step}") for step in (25000, 50000, 75000, 100000)}
     flow.update({(r, 100000+20000*r): stage(f"flow_eval_{r}_{100000+20000*r}") for r in range(1, 5)})
@@ -112,6 +113,10 @@ def render():
     table(lines, ("라운드", "gθ 입력 최대 차이", "gθ 출력 최대 차이", "flow 최대 차이", "flow step", "EMA SHA256"),
           ((r, inverse[r]["path_input_max"], inverse[r]["path_prediction_max"], f["path_max"], step, f"`{h}`")
            for r,f in flow_train.items() for step,h in f["checkpoints"].items()))
+
+    lines.append("")
+    table(lines, ("라운드", "원본 라벨", "섭동 1 라벨", "섭동 2 라벨", "합계"),
+          ((r, *values["counts"], values["rows"]) for r, values in labels.items()))
 
     section(lines, "5. 오프라인 평가")
     def offline_row(name, item, d):

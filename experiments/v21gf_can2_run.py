@@ -452,7 +452,8 @@ def _episode_diagnostics(path):
             "E_online_fraction_mean": float(np.mean([x["e_online_fraction"] for x in d1])),
             "nearest_dist_p50": float(np.median([x["nearest_dist"] for x in d1])),
             "E_size_p50": float(np.median([x["eligible"] for x in d1])),
-            "graph_fallback_fraction": float(np.mean([x["fallback"] for x in d1]))}
+            "graph_fallback_fraction": float(np.mean([x.get("fallback", x.get("mode") == "return")
+                                                       for x in d1]))}
     return result
 
 

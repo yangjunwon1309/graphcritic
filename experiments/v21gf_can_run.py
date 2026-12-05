@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import sys
 import time
@@ -47,6 +48,8 @@ def configure(dataset):
     data.ROWS = CFG["rows"]
     data.SPLIT = data.OUT / "split.json"
     data.TASK = "can"
+    os.environ["V21GF_CAN_DATASET"] = dataset
+    os.environ["V21GF_CAN_DATA_PATH"] = str(CFG["data"])
     iq.DATA, iq.GRAPH = CFG["data"], CFG["graph"]
     iq.META_PATH = CFG["memmap"] / "metadata.json"
     iq.OUT = data.OUT / "inverse"

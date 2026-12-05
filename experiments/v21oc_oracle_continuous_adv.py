@@ -450,7 +450,8 @@ def _make_light_env():
     import h5py
     import json
     import robosuite
-    with h5py.File(DATA, "r") as source:
+    data_path = Path(os.environ.get("V21GF_CAN_DATA_PATH", str(DATA)))
+    with h5py.File(data_path, "r") as source:
         metadata = json.loads(source["data"].attrs["env_args"])
     kwargs = dict(metadata["env_kwargs"])
     kwargs["has_renderer"] = False

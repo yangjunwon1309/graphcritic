@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -11,9 +12,9 @@ import h5py
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-DATASET = sys.argv[1]
+DATASET = os.environ.get("V21GF_CAN_DATASET")
 if DATASET not in ("wo20", "wb20"):
-    raise SystemExit("dataset must be wo20 or wb20")
+    DATASET = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("wo20", "wb20") else "wo20"
 BASE = ROOT / "outputs/robomimic/can_mh"
 if DATASET == "wo20":
     DATA = BASE / "v21/data/gsr_subset.hdf5"

@@ -53,7 +53,8 @@ def canonical_stages():
 
 
 def throughput(dataset: str, stage: str, res: dict):
-    r = result(dataset, stage)
+    result_path = BASE / dataset / "logs" / f"{stage}.result.json"
+    r = read(result_path) if result_path.is_file() else {}
     wall = res.get("wall_seconds") or r.get("stage_seconds")
     steps = r.get("steps")
     episodes = r.get("new_episodes") if "new_episodes" in r else r.get("episodes")

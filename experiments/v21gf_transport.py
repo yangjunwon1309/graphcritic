@@ -179,6 +179,7 @@ def table_for(round_id):
     table = CandTable(**{key: array(folder, key) for key in
         ("cand_index", "cand_onew", "cand_C_self", "cand_C_succ", "cand_succ_index", "cand_is_online")})
     table.kappa = load(OUT / "constants.json")["kappa_T"]
+    table.highest_precision = True
     return table
 
 
@@ -275,8 +276,40 @@ def main():
     elif stage == "calibration":
         from v21gf_transport_data import calibration
         result = calibration()
-    elif stage == "table_0":
-        result = build_table(0)
+    elif stage.startswith("table_"):
+        result = build_table(int(stage.split("_")[1]))
+    elif stage.startswith("inverse_"):
+        from v21gf_transport_learning import train_inverse
+        result = train_inverse(int(stage.split("_")[1]))
+    elif stage.startswith("p_"):
+        from v21gf_transport_online import eval_policy
+        result = eval_policy(int(stage.split("_")[1]), "planner")
+    elif stage.startswith("label_"):
+        from v21gf_transport_learning import relabel
+        result = relabel(int(stage.split("_")[1]))
+    elif stage.startswith("flow_train_"):
+        from v21gf_transport_learning import shared_flow
+        result = shared_flow().train_flow(int(stage.split("_")[2]))
+    elif stage.startswith("flow_eval_"):
+        from v21gf_transport_online import eval_policy
+        _, _, r, step = stage.split("_")
+        result = eval_policy(int(r), "flow", int(step))
+    elif stage.startswith("collect_"):
+        from v21gf_transport_online import collect_atomic
+        result = collect_atomic(int(stage.split("_")[1]))
+    elif stage.startswith("graph_"):
+        from v21gf_o_run import augment_graph
+        from v21gf_task import TRANSPORT
+        from v21gf_transport_data import array, graph_dir
+        from v21gf_transport_graph import COMPONENT_SPEC
+        result = augment_graph(int(stage.split("_")[1]), COMPONENT_SPEC, array(graph_dir(0), "radius_cap"),
+                               task_spec=TRANSPORT)
+    elif stage.startswith("compare_"):
+        from v21gf_transport_learning import compare
+        result = compare(int(stage.split("_")[1]))
+    elif stage == "report":
+        from v21gf_transport_report import render
+        result = render()
     else:
         raise ValueError(f"Unknown stage {stage}")
     write(OUT / "logs" / f"{stage}.result.json", result)

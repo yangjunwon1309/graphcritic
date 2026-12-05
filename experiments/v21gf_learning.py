@@ -151,9 +151,11 @@ def inverse_predictor(round_id):
 
 
 def flow_model():
-    model = ActorAdaLNZeroVectorField(hidden_dim=512, action_dim=8)
-    template = model.init(jax.random.PRNGKey(0), jnp.zeros((1,37)),
-                          actions=jnp.zeros((1,8)), times=jnp.zeros((1,1)))["params"]
+    state_dim = getattr(data, "STATE_DIM", 37)
+    goal_dim = getattr(data, "GOAL_DIM", 8)
+    model = ActorAdaLNZeroVectorField(hidden_dim=512, action_dim=goal_dim)
+    template = model.init(jax.random.PRNGKey(0), jnp.zeros((1, state_dim)),
+                          actions=jnp.zeros((1, goal_dim)), times=jnp.zeros((1, 1)))["params"]
     return model, template
 
 
@@ -233,11 +235,14 @@ def flow_predictor(round_id, step, count):
     model, template = flow_model()
     params = serial.from_bytes(template, flow_path(round_id, step).read_bytes())
 
+    state_dim = getattr(data, "STATE_DIM", 37)
+    goal_dim = getattr(data, "GOAL_DIM", 8)
+
     @jax.jit
     def sample(s, key):
         keys = jax.random.split(key, count)
-        initial = jax.vmap(lambda k: jax.random.normal(k, (8,)))(keys)
-        observations = jnp.broadcast_to(s, (count,37))
+        initial = jax.vmap(lambda k: jax.random.normal(k, (goal_dim,)))(keys)
+        observations = jnp.broadcast_to(s, (count, state_dim))
 
         def integrate(t, z):
             times = jnp.full((count,1), t / FLOW_STEPS, dtype=jnp.float32)

@@ -100,3 +100,94 @@ def costs(graph, edges, offsets, success, goals):
     node, _ = local._graph_costs(graph, edges, goals, offsets, 5, "local", success_by_demo=success)
     c0, row = local._row_costs(node, graph, goals, offsets, int(offsets[-1]), success_by_demo=success)
     return c0, node, row
+
+
+def augment(round_id, task_spec, component_spec, online_radius_cap):
+    """Extend the offline graph without recomputing any offline bridge or radius."""
+    from v21gf_transport import OFFLINE_ROWS, OUT, load, write
+    import v21gf_transport_data as data
+
+    folder = data.graph_dir(round_id)
+    offline = data.graph_dir(0)
+    previous = data.graph_dir(round_id-1)
+    old_obs, old_graph_obs, old_actions = [data.array(offline, k) for k in
+                                          ("observations", "graph_observations", "actions")]
+    offsets, skill, val, goals, successes = [data.array(offline, k).tolist() for k in
+                                             ("offsets", "skill", "val_demo", "goals", "success")]
+    trajectories = []
+    for r in range(1, round_id+1):
+        collection = OUT / f"round_{r}/collection"
+        meta = load(collection / "meta_post.json")
+        if meta["episodes"] != 50:
+            raise RuntimeError(f"Incomplete collection round {r}")
+        for episode in (load_episodes(collection / "episodes.jsonl")):
+            seed = episode["seed"]
+            file = collection / f"{seed}.npz"
+            trajectories.append((file, episode))
+            # Include the terminal observation so successful episodes can reach it.
+            offsets.append(offsets[-1]+episode["length"]+1)
+            skill.append(6)
+            val.append(False)
+            successes.append(episode["success"])
+            goals.append(offsets[-1]-1 if episode["success"] else offsets[-1])
+    offsets = np.asarray(offsets)
+    n = int(offsets[-1])
+    obs = data.allocate(folder, "observations", (n, task_spec.obs_dim), "float64")
+    graph_obs = data.allocate(folder, "graph_observations", obs.shape)
+    actions = data.allocate(folder, "actions", (n, task_spec.action_dim))
+    phases = data.allocate(folder, "phase", (n, len(task_spec.arms)), "bool")
+    raw = data.allocate(folder, "raw_s", (n, data.STATE_DIM))
+    obs[:OFFLINE_ROWS], graph_obs[:OFFLINE_ROWS], actions[:OFFLINE_ROWS] = old_obs, old_graph_obs, old_actions
+    phases[:OFFLINE_ROWS], raw[:OFFLINE_ROWS] = [data.array(offline, k) for k in ("phase", "raw_s")]
+    for (path, episode), lo, hi in zip(trajectories, offsets[300:-1], offsets[301:]):
+        with np.load(path, allow_pickle=False) as saved:
+            site_obs = saved["observations"]
+            arm_commands = np.vstack((saved["executed_actions"], np.zeros((1, task_spec.action_dim))))
+            body_obs = site_obs.copy()
+            for a, arm in enumerate(task_spec.arms):
+                body_obs[:, arm.quaternion] = saved["body_quaternions"][:, a]
+        sr, u, closed = data.trajectory(site_obs, arm_commands)
+        obs[lo:hi], graph_obs[lo:hi] = site_obs, body_obs
+        raw[lo:hi], actions[lo:hi], phases[lo:hi] = np.column_stack((sr, u)), arm_commands, closed
+    for item in (obs, graph_obs, actions, raw, phases):
+        item.flush()
+    for key, values in (("offsets", offsets), ("skill", skill), ("val_demo", val),
+                        ("goals", goals), ("success", successes)):
+        data.save(folder, key, np.asarray(values))
+    stats = load(OUT / "constants.json")
+    data.normalize_storage(folder, stats)
+    prev = {key: data.array(previous, key) for key in ("node_rows", "node_cost", "component_edges_upper")}
+    if component_spec is not COMPONENT_SPEC:
+        raise ValueError("Transport augmentation requires the Transport physical component definition")
+    graph, radius = build_online(graph_obs, data.array(folder, "neighbor_normalized"), offsets, prev,
+                                 data.array(offline, "local_radii"), online_radius_cap)
+    before = len(prev["node_rows"])
+    added = scan(graph, before)
+    edges = np.unique(np.concatenate((prev["component_edges_upper"], added)), axis=0)
+    c0, node, row = costs(graph, edges, offsets, successes, goals)
+    n_offline = len(data.array(offline, "node_rows"))
+    old_cost = prev["node_cost"]
+    higher = node[:before] > old_cost
+    same = graph["node_demo"][edges[:, 0]] == graph["node_demo"][edges[:, 1]]
+    online_edges = edges[:, 1] >= n_offline
+    on_off = (edges[:, 0] < n_offline) & online_edges
+    on_on = edges[:, 0] >= n_offline
+    for key, values in (("node_rows", graph["node_rows"]), ("node_demos", graph["node_demo"]),
+                        ("node_cost", node), ("local_radii", graph["radii"]),
+                        ("component_edges_upper", edges), ("cost_steps", row.astype(np.float32))):
+        data.save(folder, key, values)
+    result = {"nodes": len(node), "online_env_steps": n - OFFLINE_ROWS - len(trajectories),
+              "reachable_node_fraction": float(np.mean(np.isfinite(node))), **radius,
+              "bridges": {"online_offline": int(on_off.sum()), "online_same_episode": int((on_on & same).sum()),
+                          "online_cross_episode": int((on_on & ~same).sum())},
+              "monotonic_violations": {"offline": int(higher[:n_offline].sum()),
+                                       "online": int(higher[n_offline:].sum())}}
+    write(folder / "summary.json", result)
+    if radius["cap_violations"] or np.any(higher):
+        raise RuntimeError(f"Online graph check failed: {result}")
+    return result
+
+
+def load_episodes(path):
+    import json
+    return sorted((json.loads(line) for line in path.read_text().splitlines()), key=lambda value: value["seed"])

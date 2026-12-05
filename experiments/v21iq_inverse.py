@@ -431,7 +431,7 @@ def _gate_passed() -> dict:
     return result
 
 
-def _model_factory():
+def _model_factory(action_dim=35):
     from flax import linen as nn
 
     class InverseMLP(nn.Module):
@@ -441,7 +441,7 @@ def _model_factory():
                 x = nn.Dense(512)(x)
                 x = nn.LayerNorm()(x)
                 x = nn.gelu(x)
-            return nn.Dense(35)(x)
+            return nn.Dense(action_dim)(x)
     return InverseMLP()
 
 

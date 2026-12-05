@@ -19,6 +19,7 @@ class CandTable:
     cand_is_online: np.ndarray
     sha256: str = ""
     kappa: float | None = None
+    highest_precision: bool = False
     _device_features: object = field(default=None, repr=False)
     _device_norm2: object = field(default=None, repr=False)
 
@@ -119,14 +120,16 @@ def load_candidate_table(path: Path) -> CandTable:
 
 
 @lru_cache(maxsize=4)
-def _topk_function(count: int):
+def _topk_function(count: int, highest_precision: bool = False):
     import jax
     import jax.numpy as jnp
 
     @jax.jit
     def nearest(query, features, feature_norm2):
         query_norm2 = jnp.sum(query * query, axis=1, keepdims=True)
-        d2 = jnp.maximum(query_norm2 + feature_norm2[None, :] - 2.0 * query @ features.T, 0.0)
+        product = (jnp.matmul(2.0 * query, features.T, precision="highest")
+                   if highest_precision else (2.0 * query) @ features.T)
+        d2 = jnp.maximum(query_norm2 + feature_norm2[None, :] - product, 0.0)
         values, indices = jax.lax.top_k(-d2, count)
         return indices
     return nearest
@@ -147,7 +150,7 @@ def query_candidates(q_onew, table: CandTable, tau: float, kappa: float, k: int 
         table._device_features = jnp.asarray(table.cand_onew, dtype=jnp.float32)
         table._device_norm2 = jnp.sum(table._device_features * table._device_features, axis=1)
     top_count = min(k + 16, len(table))
-    nearest = _topk_function(top_count)
+    nearest = _topk_function(top_count, table.highest_precision)
     count = len(query)
     idx16 = np.empty((count, k), dtype=np.int64)
     dist16 = np.empty((count, k), dtype=np.float64)

@@ -610,12 +610,12 @@ def _worker_main(worker_id, task_queue, messages, reply_queue):
 
 
 class WorkerPool:
-    def __init__(self, workers: int):
+    def __init__(self, workers: int, *, target=_worker_main, schema=None):
         self.workers = int(workers)
         ctx = mp.get_context("spawn")
         self.tasks, self.messages = ctx.Queue(), ctx.Queue()
         self.replies = [ctx.Queue() for _ in range(self.workers)]
-        self.procs = [ctx.Process(target=_worker_main,
+        self.procs = [ctx.Process(target=target,
             args=(i, self.tasks, self.messages, self.replies[i]), name=f"v21oc-env-{i}")
             for i in range(self.workers)]
         self.memory = [{"worker_id": i, "maximum_pss_bytes": 0, "maximum_rss_bytes": 0}
@@ -634,7 +634,8 @@ class WorkerPool:
                 self.ready[int(wid)] = payload
         if any(row["torch_loaded"] or row["jax_loaded"] for row in self.ready.values()):
             raise RuntimeError(f"env worker imported forbidden framework: {self.ready}")
-        if any(row["horizon"] != HORIZON or row["action_dim"] != 7 or row["observation_dim"] != 23
+        schema = (HORIZON, 7, 23) if schema is None else schema
+        if any((row["horizon"], row["action_dim"], row["observation_dim"]) != schema
                for row in self.ready.values()):
             raise RuntimeError(f"environment worker schema mismatch: {self.ready}")
 

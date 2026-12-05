@@ -237,3 +237,6 @@ def regression():
     if any(max(result[name]["max_abs"].values()) > 1e-12 for name in ("can", "square")):
         raise RuntimeError(f"Task geometry regression failed: {result}")
     return result
+
+
+read_json = load

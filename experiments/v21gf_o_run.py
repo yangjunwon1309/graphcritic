@@ -181,8 +181,12 @@ def relabel(round_id):
     return result
 
 
-def augment_graph(round_id, component_spec=None, online_radius_cap=None):
-    """Shared Square/Can graph-extension path; component_spec changes geometry only."""
+def augment_graph(round_id, component_spec=None, online_radius_cap=None, *, task_spec=None):
+    """Extend the graph using the study's task geometry and storage layout."""
+    if task_spec is not None:
+        from v21gf_transport_graph import augment
+        return augment(round_id, task_spec, component_spec, online_radius_cap)
+
     from types import SimpleNamespace
     from experiments import v21b_local_rate_graph as old
     import time

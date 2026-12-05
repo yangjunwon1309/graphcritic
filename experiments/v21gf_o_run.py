@@ -182,7 +182,7 @@ def augment(round_id):
     offsets = data.array(directory, "offsets")
     previous = data.graph_dir(round_id-1)
     previous_rows = data.load(iq.GRAPH / "node_rows.npy") if round_id == 1 else data.array(previous, "node_rows")
-    previous_radii = data.load(iq.GRAPH / "local_radii.npy") if round_id == 1 else data.array(previous, "local_radii")
+    offline_radii = data.load(iq.GRAPH / "local_radii.npy")
     previous_edges = data.load(iq.GRAPH / "component_edges_upper.npy") if round_id == 1 else data.array(previous, "component_edges_upper")
     previous_cost = data.load(iq.GRAPH / "cost_steps.npy")[previous_rows] if round_id == 1 else data.array(previous, "node_cost")
     # v2.1b's five-frame feature path consumes the first 23 dimensions.
@@ -190,7 +190,7 @@ def augment(round_id):
     graph = old._node_graph("square", dataset, states[:, :23], "xyzw", "xyzw", directory, data.ScopeWatch())
     if not np.array_equal(graph["node_rows"][:len(previous_rows)], previous_rows):
         raise RuntimeError("graph node ordering changed across rounds")
-    graph["radii"][:len(previous_radii)] = previous_radii
+    graph["radii"][:len(offline_radii)] = offline_radii
     np.save(directory / "local_radii.npy", graph["radii"].astype(np.float32), allow_pickle=False)
     scan = old._scan_edges("square", graph, directory, data.ScopeWatch(), include_gsr_diagnostic=False,
                            include_motion_stats=False)

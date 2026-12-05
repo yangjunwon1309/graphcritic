@@ -20,6 +20,13 @@ mkdir -p "$LOG"
 exec 9>"$LOG/stage.lock"
 flock -n 9
 cap=$("$PY" experiments/v21oc_memory.py --record "$LOG/memory_caps.jsonl" --print-cap)
+prefix=$LOG/$stage
+if [[ -f "$prefix.exit-code" ]]; then
+    old_attempt=$(mktemp -d "$LOG/$stage.attempt.XXXX")
+    for file in "$prefix".{exit-code,watch.json,abort.json,time.txt,resources.json,result.json,nvidia-smi.txt,commit}; do
+        if [[ -f "$file" ]]; then mv -- "$file" "$old_attempt/"; fi
+    done
+fi
 platform=cpu
 if [[ "$mode" == gpu ]]; then
     if nvidia-smi > "$LOG/$stage.nvidia-smi.txt" 2>&1; then
@@ -27,13 +34,6 @@ if [[ "$mode" == gpu ]]; then
     else
         platform=cpu
     fi
-fi
-prefix=$LOG/$stage
-if [[ -f "$prefix.exit-code" ]]; then
-    old_attempt=$(mktemp -d "$LOG/$stage.attempt.XXXX")
-    for file in "$prefix".{exit-code,watch.json,abort.json,time.txt,resources.json,result.json,nvidia-smi.txt,commit}; do
-        if [[ -f "$file" ]]; then mv -- "$file" "$old_attempt/"; fi
-    done
 fi
 git rev-parse HEAD > "$prefix.commit"
 set +e

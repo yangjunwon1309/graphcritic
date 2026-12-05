@@ -36,7 +36,7 @@ def eval_policy(round_id, mode, step=None, *, collect_round=None):
     table = table_for(round_id) if mode == "planner" else None
     raw = data.array(folder, "observations") if table is not None else None
     offset, groups = ([data.array(folder, k) for k in ("offsets", "skill")] if table is not None else (None, None))
-    histories = {seed: [] for seed in remaining}
+    histories = {seed: (np.empty((0, 14)), [False, False]) for seed in remaining}
     measure_flow = mode == "flow" and round_id == 0 and not collection
     pool = WorkerPool(WORKERS, target=worker, schema=(TRANSPORT.horizon, TRANSPORT.action_dim, TRANSPORT.obs_dim)) if remaining else None
     memory = []
@@ -47,10 +47,13 @@ def eval_policy(round_id, mode, step=None, *, collect_round=None):
             kind, wid, payload = pool.messages.get(timeout=180.)
             if kind == "action_request":
                 req, seed, decision, frame, observation, previous, commands = payload
-                history = histories[seed]
-                history.extend(commands)
-                closed = [bool(phase_sequence(np.r_[np.asarray(history)[:, i], 0.])[-1])
-                          for i in (6, 13)] if history else [False, False]
+                tail, closed = histories[seed]
+                if commands:
+                    last = np.asarray(commands)
+                    closed = [bool(phase_sequence(np.r_[last[:, i], 0.], preceding=tail[:, i],
+                                                  initial=closed[arm])[-1])
+                              for arm, i in enumerate((6, 13))]
+                    histories[seed] = (last[-4:], closed)
                 ns = choose_inputs(observation, previous, stats)
                 detail = {"phase": closed, "frame": frame, "decision": decision}
                 if mode == "planner":

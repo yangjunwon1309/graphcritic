@@ -14,7 +14,7 @@ SOURCE = Path("/home/yjw/.robomimic/transport/mh/low_dim_v15.hdf5")
 CAN = ROOT / "outputs/robomimic/can_mh"
 SQUARE = ROOT / "outputs/robomimic/square_mh/v21/data/gsr_subset.hdf5"
 OFFLINE_ROWS = 195800
-WORKERS = 10
+WORKERS = 13
 
 
 def sha(path):

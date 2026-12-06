@@ -473,7 +473,10 @@ def replay_saved_queries() -> dict:
         query = query_candidates(np.asarray(saved["query"], dtype=np.float32), table,
                                  float(stats["tau_T"]), table.kappa).row(0)
         mode, target = planner_decide(query, table)
-        idx16_diff = int(not np.array_equal(query.idx16, np.asarray(saved["idx16"], dtype=np.int64)))
+        # Saved rollout logs store source row IDs, while query.idx16 contains
+        # positions inside the candidate table.
+        idx16_diff = int(not np.array_equal(
+            table.cand_index[query.idx16], np.asarray(saved["idx16"], dtype=np.int64)))
         mode_diff = int(mode != saved["mode"])
         target_diff = int(int(target) != int(saved["target"]))
         idx16_mismatches += idx16_diff

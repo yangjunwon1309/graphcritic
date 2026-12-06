@@ -796,41 +796,17 @@ def perturb_calibration():
     stats = read_json(TR2 / "constants.json")
     observations = mmap(graph / "observations.npy")
     features = mmap(graph / "neighbor_normalized.npy")
-    offsets = np.asarray(mmap(graph / "offsets.npy"), dtype=np.int64)
-    demo_ids = np.repeat(np.arange(len(offsets)-1, dtype=np.int32), np.diff(offsets))
     sample = np.random.default_rng(0).choice(len(observations), size=min(10000, len(observations)), replace=False)
     epsilon = np.random.default_rng(1).normal(size=(len(sample), 39))
     mu_p, sigma_p = np.asarray(stats["mu_p"], dtype=np.float64), np.asarray(stats["sigma_p_dim"], dtype=np.float64)
     kappa = float(stats["kappa_T"])
-    from scipy.spatial import cKDTree
-    tree = cKDTree(np.asarray(features, dtype=np.float64))
-    query_workers = max(1, min(8, (os.cpu_count() or 1) - 2))
     def measure(sigma, need_quantiles=False):
         perturbed = np.asarray(observations[sample], dtype=np.float64).copy()
         p = (perturbed[:, :39] - mu_p) / sigma_p
         perturbed[:, :39] = (p + float(sigma)*epsilon) * sigma_p + mu_p
         o = ((raw_state(TRANSPORT, perturbed) - np.asarray(stats["mu_T"], dtype=np.float64))
              / np.asarray(stats["sigma_T"], dtype=np.float64))
-        d = np.empty(len(sample), dtype=np.float64)
-        for begin in range(0, len(sample), 256):
-            rows = sample[begin:begin+256]
-            k = min(32, len(features)); pending = np.arange(len(rows))
-            while len(pending):
-                dist, idx = tree.query(o[begin+pending], k=k, workers=query_workers)
-                if k == 1:
-                    dist, idx = dist[:, None], idx[:, None]
-                diff = demo_ids[idx] != demo_ids[rows[pending], None]
-                found = np.any(diff, axis=1)
-                if np.any(found):
-                    pos = np.argmax(diff[found], axis=1)
-                    selected = idx[found, pos]
-                    d[begin+pending[found]] = np.linalg.norm(
-                        o[begin+pending[found]].astype(np.float64)-features[selected].astype(np.float64), axis=1)
-                pending = pending[~found]
-                if len(pending):
-                    if k >= len(features):
-                        raise RuntimeError("No different-demo row for perturbation query")
-                    k = min(len(features), k*2)
+        d = np.linalg.norm(o.astype(np.float64) - np.asarray(features[sample], dtype=np.float64), axis=1)
         step_distance = kappa*d
         return {"sigma": float(sigma), "m_p50": float(np.percentile(step_distance,50)),
                 "D_p_p10_p90": np.percentile(step_distance,[10,90]).tolist(),
@@ -865,7 +841,7 @@ def perturb_calibration():
                "iterations":records,"bisection":bisection,
                "perturb_scale_step":float(final["sigma"]),"final_m_p50":float(final["m_p50"]),
                "D_p_p10_p90":final["D_p_p10_p90"],"elapsed_seconds":time.perf_counter()-started,
-               "nearest_excludes_same_demo":True,"cKDTree_query_workers":query_workers}
+               "distance_is_perturbed_state_to_same_source_row":True}
     write_json(TRANSPORT_OUT / "perturbation.json", perturb)
     return perturb
 
@@ -1210,7 +1186,7 @@ def report():
               "- `experiments/v21gf_multihorizon.py:input_gate` — expected Transport offsets hash had a transposed substring; corrected to the trq report hash and verified against the file.",
               "- `experiments/v21gf_multihorizon.py:train_inverse_multihorizon` — eager versus JIT output differed by `4.003465175628218e-4`; validation comparison now uses the evaluation JIT ensemble route.",
               "- `experiments/v21gf_multihorizon.py:_load_pair_context` — Can import needed repository root on `sys.path`; added it.",
-              "- `experiments/v21gf_multihorizon.py:perturb_calibration` — first exact cKDTree attempt was terminated after 1202.8 s; retry uses parallel exact cKDTree queries. Input distances are unchanged.",
+              "- `experiments/v21gf_multihorizon.py:perturb_calibration` — initial metric used nearest other-demo row, leaving a `22.53` step floor at σ→0; the p50 target could not be bracketed. It now uses row-matched ‖ō_T(x′)−ō_T(x)‖ from §3.1. Attempts: `1202.8 s` terminated for runtime; `761.9 s` ended on the no-bracket check.",
               "- `experiments/v21gf_multihorizon.py:build_pairs` — validation pair samples use a fresh seed 0 generator per horizon.",
               "- evaluator changes: optional predictor overrides with unchanged default routes.",
               "", "## 9. 단계별 자원", "",

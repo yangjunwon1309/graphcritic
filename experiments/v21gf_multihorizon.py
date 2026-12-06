@@ -1028,14 +1028,25 @@ def eval_transport(name, mode, step=None):
     ranges = read_json(TRANSPORT_OUT / "gates/z_ranges.json")
     predictor = inverse_predictor_from(TRANSPORT_OUT / "inverse", "transport_mh300", clip=False)
     flow = None
+    loaded_flow_hash = None
+    loaded_flow_path = None
     if mode == "flow":
-        flow_path = (TR2 / "flow/ema_100000.msgpack" if name == "T-F0" else
-                     TRANSPORT_OUT / f"flow/ema_{step}.msgpack")
+        loaded_flow_path = (TR2 / "flow/ema_100000.msgpack" if name == "T-F0" else
+                            TRANSPORT_OUT / f"flow/ema_{step}.msgpack")
         expected = EXPECTED["transport_flow"] if name == "T-F0" else \
             read_json(TRANSPORT_OUT / "gates/flow_training.json")["checkpoint_sha256"][str(step)]
-        if sha(flow_path) != expected:
+        loaded_flow_hash = sha(loaded_flow_path)
+        if loaded_flow_hash != expected:
             raise RuntimeError(f"flow hash mismatch before {name}")
-        flow = flow_learning.flow_predictor(0, 100000 if name == "T-F0" else step, 1)
+        if name == "T-F0":
+            evaluation_out = data.OUT
+            data.OUT = TR2
+            try:
+                flow = flow_learning.flow_predictor(0, 100000, 1)
+            finally:
+                data.OUT = evaluation_out
+        else:
+            flow = flow_learning.flow_predictor(0, step, 1)
     destination = TRANSPORT_OUT / "eval" / name
     result = online.eval_policy(0, "planner" if mode == "planner" else "flow",
                                 None if mode == "planner" else (100000 if name == "T-F0" else step),
@@ -1046,8 +1057,8 @@ def eval_transport(name, mode, step=None):
     result["trk_decision_summary"] = diagnostics
     result["transport_progress_reached_fraction"] = _transport_progress(episodes)
     result["inverse_sha256"] = predictor.parameter_sha256
-    result["flow_sha256"] = (None if flow is None else sha(TR2 / "flow/ema_100000.msgpack"
-                              if name == "T-F0" else TRANSPORT_OUT / f"flow/ema_{step}.msgpack"))
+    result["flow_sha256"] = loaded_flow_hash
+    result["flow_source_path"] = str(loaded_flow_path) if loaded_flow_path is not None else None
     result["elapsed_seconds"] = time.perf_counter()-started
     write_json(destination / "trk_summary.json", result)
     return result
@@ -1187,6 +1198,7 @@ def report():
               "- `experiments/v21gf_multihorizon.py:train_inverse_multihorizon` — eager versus JIT output differed by `4.003465175628218e-4`; validation comparison now uses the evaluation JIT ensemble route.",
               "- `experiments/v21gf_multihorizon.py:_load_pair_context` — Can import needed repository root on `sys.path`; added it.",
               "- `experiments/v21gf_multihorizon.py:perturb_calibration` — initial metric used nearest other-demo row, leaving a `22.53` step floor at σ→0; the p50 target could not be bracketed. It now uses row-matched ‖ō_T(x′)−ō_T(x)‖ from §3.1. Attempts: `1202.8 s` terminated for runtime; `761.9 s` ended on the no-bracket check.",
+              "- `experiments/v21gf_multihorizon.py:eval_transport` — T-F0 initially resumed `22` episodes using the new local flow instead of the verified existing flow; partial files preserved under `logs/invalid_T-F0_wrong_flow_attempt/`. The loader now switches to the TR2 flow path before constructing the predictor.",
               "- `experiments/v21gf_multihorizon.py:build_pairs` — validation pair samples use a fresh seed 0 generator per horizon.",
               "- evaluator changes: optional predictor overrides with unchanged default routes.",
               "", "## 9. 단계별 자원", "",

@@ -34,26 +34,45 @@ def relabel(round_id):
     weights = data.allocate(dest, "weights", (capacity, 16))
     goals = data.allocate(dest, "goals", (capacity, 16, data.GOAL_DIM))
     row_ids = data.allocate(dest, "source_ids", (capacity, 2), "int32")
-    mu_p, std_p = map(np.asarray, (stats["mu_p"], stats["sigma_p"]))
+    mu_p, sigma_p_dim = map(np.asarray, (stats["mu_p"], stats["sigma_p_dim"]))
+    perturb_scale = float(stats["perturb_scale"])
     rngs = [None, np.random.default_rng(0), np.random.default_rng(0)]
     # The offset is frozen so common rows have the same perturbations each round.
-    rngs[2].normal(0., stats["sigma_p"], size=(OFFLINE_ROWS, 39))
+    rngs[2].normal(0., perturb_scale, size=(OFFLINE_ROWS, 39))
     written, counts, goal_path_max = 0, [], 0.
+    neighbor_rows = data.array(folder, "neighbor_normalized")
+    offsets = data.array(folder, "offsets")
+    weight_mass = np.zeros(4, dtype=np.float64)
+    weight_queries = 0
+    self_ge_09 = 0
+    perturb_checks = {1: {"nearest": [], "distance_to_original": []},
+                      2: {"nearest": [], "distance_to_original": []}}
+    noise_sample = []
+    raw_noise_sample = []
     for variant, rng in enumerate(rngs):
         previous = written
         for lo in range(0, len(obs), 4096):
             hi = min(lo+4096, len(obs))
             source = np.array(obs[lo:hi])
             if rng is not None:
-                p = (source[:, :39] - mu_p) / std_p
-                p += rng.normal(0., stats["sigma_p"], size=p.shape)
-                source[:, :39] = p * std_p + mu_p
+                p = (source[:, :39] - mu_p) / sigma_p_dim
+                noise = rng.normal(0., perturb_scale, size=p.shape)
+                p += noise
+                source[:, :39] = p * sigma_p_dim + mu_p
+                if variant == 1 and lo < 10000:
+                    take = min(hi, 10000) - lo
+                    noise_sample.append(noise[:take].copy())
+                    raw_noise_sample.append((source[:take, :39] - obs[lo:lo+take, :39]).copy())
                 raw = raw_state(TRANSPORT, source).astype(np.float32)
                 sx = data.normalize(np.column_stack((raw, raw_s[lo:hi, 85:])), stats, "s")
             else:
                 raw, sx = raw_s[lo:hi, :85], normalized[lo:hi]
             q = data.normalize(raw, stats, "T")
             candidates = query_candidates(q, table, stats["tau_T"], stats["kappa_T"])
+            if rng is not None:
+                perturb_checks[variant]["nearest"].append(np.asarray(candidates.nearest_dist, dtype=np.float64))
+                perturb_checks[variant]["distance_to_original"].append(
+                    np.linalg.norm(q.astype(np.float64) - neighbor_rows[lo:hi].astype(np.float64), axis=1))
             keep = candidates.E_size > 0
             if not np.any(keep):
                 continue
@@ -65,21 +84,73 @@ def relabel(round_id):
             u, v = np.nonzero(valid)
             target = obs[table.cand_succ_index[chosen[u, v]]]
             source_phase = phases[lo:hi][keep][u]
-            z = data.normalize(goal(TRANSPORT, source[keep][u], target, source_phase)[0], stats, "z")
+            z_raw = goal(TRANSPORT, source[keep][u], target, source_phase,
+                         reference_distance=0.10)[0]
+            z = data.normalize(z_raw, stats, "z")
             goal_path_max = max(goal_path_max, roundtrip(z, stats["mu_z"], stats["sigma_z"]))
             result = np.zeros((int(keep.sum()), 16, data.GOAL_DIM), dtype=np.float32)
             result[u, v] = z
             end = written + len(result)
-            states[written:end], indices[written:end] = sx[keep], np.where(valid, table.cand_index[chosen], -1)
+            candidate_rows = np.where(valid, table.cand_index[chosen], -1)
+            states[written:end], indices[written:end] = sx[keep], candidate_rows
             weights[written:end], goals[written:end] = mass, result
             row_ids[written:end, 0] = variant
             row_ids[written:end, 1] = np.arange(lo, hi)[keep]
+            if variant == 0:
+                source_rows = np.arange(lo, hi)[keep]
+                offline_query = source_rows < OFFLINE_ROWS
+                if np.any(offline_query):
+                    ids = candidate_rows[offline_query]
+                    mass_rows = mass[offline_query]
+                    query_rows = source_rows[offline_query]
+                    q_demo = np.searchsorted(offsets, query_rows, side="right") - 1
+                    safe_ids = np.maximum(ids, 0)
+                    c_demo = np.searchsorted(offsets, safe_ids, side="right") - 1
+                    online = ids >= OFFLINE_ROWS
+                    same_demo = (c_demo == q_demo[:, None]) & ~online & (ids >= 0)
+                    self_row = (ids == query_rows[:, None])
+                    weight_mass[0] += np.sum(np.where(self_row, mass_rows, 0.0))
+                    weight_mass[1] += np.sum(np.where(same_demo & ~self_row, mass_rows, 0.0))
+                    weight_mass[2] += np.sum(np.where(~same_demo & ~online & (ids >= 0), mass_rows, 0.0))
+                    weight_mass[3] += np.sum(np.where(online, mass_rows, 0.0))
+                    self_ge_09 += int(np.count_nonzero(np.sum(np.where(self_row, mass_rows, 0.0), axis=1) >= .9))
+                    weight_queries += len(query_rows)
             written = end
         counts.append(written-previous)
         print(f"label pass {variant}: {counts[-1]} rows", flush=True)
     for values in (states, indices, weights, goals, row_ids):
         values.flush()
     output = {"rows": written, "counts": counts, "goal_path_max": goal_path_max, "queries_per_block": 4096}
+    output["M3_2_weight_origin"] = {
+        "query_count": weight_queries,
+        "mean_mass": (weight_mass / weight_queries).tolist() if weight_queries else None,
+        "self_mass_ge_0_9_fraction": self_ge_09 / weight_queries if weight_queries else None,
+        "groups": ["self row", "same demo other row", "other demo", "online candidate"],
+    }
+    if round_id == 0:
+        standardized_noise = np.concatenate(noise_sample, axis=0)
+        raw_noise = np.concatenate(raw_noise_sample, axis=0)
+        std_ratio = np.std(standardized_noise, axis=0, ddof=0) / perturb_scale
+        raw_ratio = np.std(raw_noise, axis=0, ddof=0) / (perturb_scale * sigma_p_dim)
+        result = {str(k): {
+            "nearest_dist_p50_p90": np.percentile(np.concatenate(v["nearest"]), [50, 90]).tolist(),
+            "distance_to_original_o_bar_p50_p90": np.percentile(
+                np.concatenate(v["distance_to_original"]), [50, 90]).tolist(),
+        } for k, v in perturb_checks.items()}
+        output["M1_5"] = {
+            "checked_rows": int(len(standardized_noise)),
+            "standardized_noise_std": np.std(standardized_noise, axis=0, ddof=0).tolist(),
+            "standardized_noise_std_ratio": std_ratio.tolist(),
+            "raw_noise_std_ratio_by_dimension": raw_ratio.tolist(),
+            "standardized_noise_ratio_min_max": [float(std_ratio.min()), float(std_ratio.max())],
+            "raw_noise_ratio_min_max": [float(raw_ratio.min()), float(raw_ratio.max())],
+            "perturbed_state_distances": result,
+            "perturbation_label_counts": counts[1:3],
+        }
+        if (len(standardized_noise) != 10000 or np.any(std_ratio < .97) or np.any(std_ratio > 1.03)
+                or np.any(raw_ratio < .97) or np.any(raw_ratio > 1.03)
+                or min(counts[1:3]) <= 0):
+            raise RuntimeError(f"M1-5 perturbation checks failed: {output['M1_5']}")
     write(dest / "summary.json", output)
     return output
 
@@ -112,7 +183,8 @@ def inverse_inputs(round_id, rows):
     folder = data.graph_dir(round_id)
     observations = data.array(folder, "observations")
     phase = data.array(folder, "phase")
-    z = goal(TRANSPORT, observations[rows], observations[rows+5], phase[rows])[0]
+    z = goal(TRANSPORT, observations[rows], observations[rows+5], phase[rows],
+             reference_distance=0.10)[0]
     stats = load(OUT / "constants.json")
     return np.column_stack((data.array(folder, "normalized")[rows], data.normalize(z, stats, "z")))
 

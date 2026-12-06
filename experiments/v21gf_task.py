@@ -127,24 +127,34 @@ def velocity(spec, current, previous=None):
     return np.concatenate(parts, axis=-1)
 
 
-def goal(spec, current, target, closed):
-    """Return the world OSC goal, reference-object indices, and reference distances."""
+def goal(spec, current, target, closed, reference_distance=None):
+    """Return a world OSC goal and its closest reference object.
+
+    When ``reference_distance`` is supplied, arms whose closest target object is
+    farther away use the target end-effector pose directly.  The default path
+    retains the original Can/Square goal calculation; the final return value
+    also reports the per-arm world-mode flags.
+    """
     cur, tgt = np.broadcast_arrays(np.asarray(current, dtype=np.float64), np.asarray(target, dtype=np.float64))
     shape = cur.shape[:-1]
     cur, tgt = cur.reshape(-1, spec.obs_dim), tgt.reshape(-1, spec.obs_dim)
     closed = np.broadcast_to(closed, (*shape, len(spec.arms))).reshape(-1, len(spec.arms))
-    goals, choices, distances = [], [], []
+    goals, choices, distances, world_modes = [], [], [], []
     for a, arm in enumerate(spec.arms):
         candidates = sorted(o for i, o in spec.pairs if i == a)
         d = np.column_stack([np.linalg.norm(tgt[:, spec.objects[o].position] - tgt[:, arm.position], axis=1)
                              for o in candidates])
         choice = np.argmin(d, axis=1)
         choices.append(np.asarray(candidates)[choice])
-        distances.append(d[np.arange(len(cur)), choice])
+        distance = d[np.arange(len(cur)), choice]
+        distances.append(distance)
+        world = (distance > float(reference_distance)) if reference_distance is not None else None
         angle = np.empty((len(cur), 3))
         position = np.empty_like(angle)
         for local, o in enumerate(candidates):
             use = choice == local
+            if world is not None:
+                use &= ~world
             if not np.any(use):
                 continue
             obj = spec.objects[o]
@@ -160,7 +170,16 @@ def goal(spec, current, target, closed):
                 end[:, obj.position] + apply(forward, start[:, arm.position] - start[:, obj.position]),
                 start[:, obj.position] + apply(backward, end[:, arm.position] - end[:, obj.position]))
             angle[use] = log_rotation(np.where(grasp[:, None, None], forward, backward @ rw @ transpose(re)))
+        if world is not None:
+            re = quat_to_mat(cur[:, arm.quaternion], arm.order)
+            rw = quat_to_mat(tgt[:, arm.quaternion], arm.order)
+            position[world] = tgt[world, arm.position] - cur[world, arm.position]
+            angle[world] = log_rotation(rw[world] @ transpose(re[world]))
+            world_modes.append(world)
+        else:
+            world_modes.append(np.zeros(len(cur), dtype=bool))
         goals.append(np.column_stack((position - cur[:, arm.position], angle, tgt[:, arm.gripper])))
     return (np.concatenate(goals, axis=1).reshape(*shape, 8 * len(spec.arms)),
             np.stack(choices, axis=1).reshape(*shape, len(spec.arms)),
-            np.stack(distances, axis=1).reshape(*shape, len(spec.arms)))
+            np.stack(distances, axis=1).reshape(*shape, len(spec.arms)),
+            np.stack(world_modes, axis=1).reshape(*shape, len(spec.arms)))

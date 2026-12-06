@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "outputs/robomimic/transport_mh/v21gf_tr/mh300"
+OUT = Path(os.environ.get("V21GF_TRANSPORT_OUT",
+                         ROOT / "outputs/robomimic/transport_mh/v21gf_tr/mh300"))
 OLD = ROOT / "outputs/robomimic/transport_mh/v21t_mh_gc/graph"
 SOURCE = Path("/home/yjw/.robomimic/transport/mh/low_dim_v15.hdf5")
 CAN = ROOT / "outputs/robomimic/can_mh"

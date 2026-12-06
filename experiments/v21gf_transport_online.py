@@ -60,7 +60,8 @@ def eval_policy(round_id, mode, step=None, *, collect_round=None):
                     q = data.normalize(raw_state(TRANSPORT, observation).astype(np.float32), stats, "T")
                     query = query_candidates(q, table, stats["tau_T"], table.kappa).row(0)
                     choice, target = planner_decide(query, table)
-                    z, refs, distance = goal(TRANSPORT, observation, raw[target], closed)
+                    z, refs, distance, world_modes = goal(
+                        TRANSPORT, observation, raw[target], closed, reference_distance=0.10)
                     nz = data.normalize(z, stats, "z")
                     ids = table.cand_index[query.idx16]
                     selected = target if choice == "return" else target - 5
@@ -69,7 +70,8 @@ def eval_policy(round_id, mode, step=None, *, collect_round=None):
                                    "E": query.E_size, "nearest": query.nearest_dist,
                                    "N16_online_fraction": float(np.mean(ids >= OFFLINE_ROWS)),
                                    "E_online_fraction": float(np.mean(ids[query.in_E] >= OFFLINE_ROWS)) if query.E_size else None,
-                                   "objects": refs.tolist(), "object_distance": distance.tolist(), "quality": group})
+                                   "objects": refs.tolist(), "object_distance": distance.tolist(),
+                                   "world_modes": world_modes.tolist(), "quality": group})
                     detail["query"] = q.tolist()
                 else:
                     if measure_flow:
@@ -98,6 +100,26 @@ def eval_policy(round_id, mode, step=None, *, collect_round=None):
     result = summarize(episodes, mode)
     result["worker_memory"] = memory
     if mode == "planner":
+        decisions = [d for episode in episodes for d in episode["decisions"]]
+        object_ids = np.asarray([d["objects"] for d in decisions], dtype=np.int64)
+        object_distance = np.asarray([d["object_distance"] for d in decisions], dtype=np.float64)
+        world_modes = np.asarray([d["world_modes"] for d in decisions], dtype=bool)
+        object_mode_fraction = []
+        object_mode_selection = []
+        for arm_index in range(len(TRANSPORT.arms)):
+            object_mask = ~world_modes[:, arm_index]
+            object_mode_fraction.append(float(np.mean(object_mask)))
+            denom = max(1, int(object_mask.sum()))
+            object_mode_selection.append({o.name: float(np.count_nonzero(
+                object_mask & (object_ids[:, arm_index] == oi))/denom)
+                for oi, o in enumerate(TRANSPORT.objects)})
+        result["M3_3"] = {
+            "world_mode_fraction_by_arm": np.mean(world_modes, axis=0).tolist(),
+            "object_mode_fraction_by_arm": object_mode_fraction,
+            "object_mode_selection_fraction_by_arm": object_mode_selection,
+            "reference_distance_p50_p90_by_arm": np.percentile(object_distance, [50, 90], axis=0).tolist(),
+            "decisions": len(decisions),
+        }
         check = []
         for e in sorted(episodes, key=lambda ep: ep["seed"]):
             check.extend((d["query"], d) for d in e["decisions"])

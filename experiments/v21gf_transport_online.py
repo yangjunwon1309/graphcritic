@@ -26,7 +26,8 @@ def normalize_goal(raw_goal, stats, goal_projection=None):
 
 def eval_policy(round_id, mode, step=None, *, collect_round=None, goal_projection=None,
                 output_dir=None, inverse_predictor_override=None,
-                flow_predictor_override=None, inverse_z_ranges=None):
+                flow_predictor_override=None, inverse_z_ranges=None,
+                inverse_input_builder=None, flow_output_parser=None):
     from v21gf_transport_env import worker
     from v21oc_oracle_continuous_adv import WorkerPool, _jsonl_append, _jsonl_read
 
@@ -70,6 +71,7 @@ def eval_policy(round_id, mode, step=None, *, collect_round=None, goal_projectio
                     histories[seed] = (last[-4:], closed)
                 ns = choose_inputs(observation, previous, stats)
                 detail = {"phase": closed, "frame": frame, "decision": decision}
+                flow_kbar = None
                 if mode == "planner":
                     q = data.normalize(raw_state(TRANSPORT, observation).astype(np.float32), stats, "T")
                     query = query_candidates(q, table, stats["tau_T"], table.kappa).row(0)
@@ -87,19 +89,42 @@ def eval_policy(round_id, mode, step=None, *, collect_round=None, goal_projectio
                                    "objects": refs.tolist(), "object_distance": distance.tolist(),
                                    "world_modes": world_modes.tolist(), "quality": group})
                     detail["query"] = q.tolist()
-                    if inverse_predictor_override is not None:
+                    if inverse_input_builder is not None:
+                        selected_positions = np.flatnonzero(ids == selected)
+                        if len(selected_positions) != 1:
+                            raise RuntimeError(f"selected candidate row {selected} is not unique in idx16")
+                        selected_distance = float(query.dist16[int(selected_positions[0])])
+                        detail.update({"selected_candidate_row": int(selected),
+                                       "selected_distance16": selected_distance,
+                                       "d_step": float(stats["kappa_T"] * selected_distance)})
+                    elif inverse_predictor_override is not None:
                         detail["d_step"] = float(stats["kappa_T"] * np.linalg.norm(
                             q.astype(np.float64) - neighbor_rows[target].astype(np.float64)))
                 else:
                     if measure_flow:
                         detail["query"] = data.normalize(
                             raw_state(TRANSPORT, observation).astype(np.float32), stats, "T").tolist()
-                    nz = flow(ns, seed, decision)[0]
+                    flow_output = flow(ns, seed, decision)[0]
+                    if flow_output_parser is None:
+                        nz = flow_output
+                    else:
+                        nz, flow_kbar = flow_output_parser(flow_output, detail)
                     if goal_projection is not None:
                         nz, projection_info = goal_projection.project_normalized(nz, stats)
                     else:
                         projection_info = None
-                raw_action = predict(np.concatenate((ns, nz))[None])[0]
+                inverse_input = (np.concatenate((ns, nz)) if inverse_input_builder is None else
+                                 inverse_input_builder(ns, nz,
+                                                       "planner" if mode == "planner" else "flow",
+                                                       detail, flow_kbar))
+                raw_action = predict(np.asarray(inverse_input, dtype=np.float32)[None])[0]
+                if inverse_input_builder is not None and commands:
+                    previous_gripper = np.sign(np.asarray(commands[-1], dtype=np.float64)[[6, 13]])
+                    current_gripper = np.sign(np.asarray(raw_action).reshape(5, 14)[0, [6, 13]])
+                    detail["previous_decision_gripper_sign_changed_by_arm"] = (
+                        previous_gripper != current_gripper).tolist()
+                elif inverse_input_builder is not None:
+                    detail["previous_decision_gripper_sign_changed_by_arm"] = [None, None]
                 if inverse_predictor_override is not None:
                     from v21gf_multihorizon import action_diagnostics
                     detail.update(action_diagnostics(nz, raw_action, inverse_z_ranges, 8, 2))

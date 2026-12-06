@@ -14,7 +14,8 @@ TASK_DONE_HOOK = None
 
 def evaluate(round_id, mode, step, directory, *, collect=False, collect_seed_start=None,
              goal_projection=None, inverse_predictor_override=None,
-             flow_predictor_override=None, inverse_z_ranges=None):
+             flow_predictor_override=None, inverse_z_ranges=None,
+             inverse_input_builder=None):
     neighborhood = data.Neighborhood(round_id)
     stats = neighborhood.stats
     inverse = (learning.inverse_predictor(round_id, clip=goal_projection is None)
@@ -54,6 +55,8 @@ def evaluate(round_id, mode, step, directory, *, collect=False, collect_seed_sta
                                      "goal_projection": goal_projection}
                     if inverse_z_ranges is not None:
                         choose_kwargs["inverse_z_ranges"] = inverse_z_ranges
+                    if inverse_input_builder is not None:
+                        choose_kwargs["inverse_input_builder"] = inverse_input_builder
                     action, detail = choose(neighborhood, inverse, flow, mode, obs, previous,
                                             stats, seed, decision, frame, **choose_kwargs)
                     pool.replies[worker].put((request, "ok", action, detail))

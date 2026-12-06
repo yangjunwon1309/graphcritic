@@ -648,8 +648,12 @@ def render_report() -> dict:
     for path in sorted((OUT / "logs").glob("*.resources.json")):
         resources.append((path.stem.removesuffix(".resources"), read_json(path)))
     failed_attempts = []
-    for path in sorted((OUT / "logs").glob("*.attempt.*/resources.json")):
-        failed_attempts.append((path.parent.name, read_json(path)))
+    attempt_resources = list((OUT / "logs").glob("*.attempt.*/resources.json"))
+    attempt_resources += list((OUT / "logs").glob("*.attempt.*/*.resources.json"))
+    for path in sorted(attempt_resources):
+        metrics = read_json(path)
+        if int(metrics.get("exit_code", 0)) != 0:
+            failed_attempts.append((path.parent.name, metrics))
     smi_rows = []
     for stage in ("q1", "q2", "q3"):
         smi_path = OUT / "logs" / f"{stage}.nvidia-smi.txt"

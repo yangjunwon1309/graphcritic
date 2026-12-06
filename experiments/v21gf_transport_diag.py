@@ -152,7 +152,7 @@ def stage_gate():
         with h5py.File(SOURCE, "r") as h5:
             demos = sorted(h5["data"], key=lambda x: int(x.removeprefix("demo_")))
             shape = [len(demos), sum(len(h5[f"data/{d}/actions"]) for d in demos),
-                     sum(h5[f"data/{d}/obs/{k}"].shape[1] for k in TRANSPORT_OBS_KEYS),
+                     sum(h5[f"data/{demos[0]}/obs/{k}"].shape[1] for k in TRANSPORT_OBS_KEYS),
                      h5[f"data/{demos[0]}/actions"].shape[1]]
         if shape != [300, 195800, 59, 14]:
             mismatches["source_shape"] = [[300, 195800, 59, 14], shape]

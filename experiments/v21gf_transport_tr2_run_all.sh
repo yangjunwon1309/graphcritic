@@ -11,7 +11,7 @@ if [[ ${V21GF_TR2_SLEEP_HELD:-0} != 1 ]]; then
     if command -v systemd-inhibit >/dev/null 2>&1; then
         set +e
         systemd-inhibit --what=sleep:idle --who=graphcritic --why=v2.1gf-tr2 --mode=block \
-            env V21GF_TR2_SLEEP_HELD=1 "$0" "$@"
+            env V21GF_TR2_SLEEP_HELD=1 V21GF_TR2_SLEEP_METHOD=systemd-inhibit "$0" "$@"
         status=$?
         set -e
         if [[ -f "$LOG/sleep_inhibit_started" ]]; then exit "$status"; fi
@@ -20,7 +20,7 @@ if [[ ${V21GF_TR2_SLEEP_HELD:-0} != 1 ]]; then
     if command -v gnome-session-inhibit >/dev/null 2>&1; then
         set +e
         gnome-session-inhibit --inhibit suspend:idle --reason 'v2.1gf-tr2' \
-            env V21GF_TR2_SLEEP_HELD=1 "$0" "$@"
+            env V21GF_TR2_SLEEP_HELD=1 V21GF_TR2_SLEEP_METHOD=gnome-session-inhibit "$0" "$@"
         status=$?
         set -e
         if [[ -f "$LOG/sleep_inhibit_started" ]]; then exit "$status"; fi
@@ -79,7 +79,7 @@ started=$(<"$LOG/pipeline_started_at")
 journalctl --user --since "$started" --no-pager -o short-iso > "$LOG/journal_user_since_start.txt" 2> "$LOG/journal_user_error.txt" || true
 journalctl --since "$started" --no-pager -o short-iso > "$LOG/journal_system_since_start.txt" 2> "$LOG/journal_system_error.txt" || true
 rg -i 'suspend|suspending|sleeping|entering sleep|systemd-sleep|resum' "$LOG/journal_user_since_start.txt" "$LOG/journal_system_since_start.txt" > "$LOG/suspend_events.txt" || true
-"$ROOT/.pixi/envs/bench/bin/python" - "$LOG" "${V21GF_TR2_SLEEP_HELD:-failed}" <<'PY'
+"$ROOT/.pixi/envs/bench/bin/python" - "$LOG" "${V21GF_TR2_SLEEP_METHOD:-failed}" <<'PY'
 import json, sys
 from pathlib import Path
 logs, method = Path(sys.argv[1]), sys.argv[2]

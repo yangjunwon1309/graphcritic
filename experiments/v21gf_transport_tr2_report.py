@@ -230,9 +230,19 @@ def render():
         r = load(path)
         unit = r["throughput_unit"]
         throughput = f"{num(r['throughput_per_second'])} {unit}/s" if unit else None
-        return (str(path.relative_to(logs)).removesuffix(".resources.json"), r["memory_max_bytes"], r["workers"],
-                r["wall_seconds"], throughput, r["pss_bytes"], r["rss_bytes_record_only"], r["exit_code"], r["gpu"])
+        stage_name = path.name.removesuffix(".resources.json")
+        workers = int(r["workers"])
+        if stage_name.startswith(("collect_", "p_", "flow_eval_")) and workers <= 1:
+            workers = int(r.get("worker_budget_selected") or workers)
+            abort_path = path.with_name(path.name.removesuffix(".resources.json") + ".abort.json")
+            if workers <= 1 and r["exit_code"] == 75 and abort_path.exists():
+                workers = max(1, len(load(abort_path).get("process_tree_pids", [])) - 3)
+        return (str(path.relative_to(logs)).removesuffix(".resources.json"), r["memory_max_bytes"],
+                workers, r["wall_seconds"], throughput, r["pss_bytes"], r["rss_bytes_record_only"],
+                r["exit_code"], r["gpu"])
     table(lines, headings, (resource_row(p) for p in sorted(logs.glob("*.resources.json")) if load(p)["exit_code"] == 0))
+    max_worker_pss = max(item["maximum_pss_bytes"] for item in planner[0]["worker_memory"])
+    lines.append(f"- W 예산: P0 작업자 최대 PSS `{max_worker_pss}` bytes, 작업자당 예산 `1200000000` bytes, `W=min(13, floor(0.8×MemoryMax/1200000000))`.")
     lines.extend(("", "### 실패한 시도", ""))
     table(lines, headings, (resource_row(p) for p in sorted(logs.rglob("*.resources.json")) if load(p)["exit_code"] != 0))
 

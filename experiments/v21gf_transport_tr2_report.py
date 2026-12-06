@@ -248,7 +248,7 @@ def render():
 
     section(lines, "11. 산출물·커밋")
     lines.append(f"- `{OUT.relative_to(ROOT)}`")
-    lines.extend(f"- `{commit}`" for commit in git("log", "--oneline", "2aad362..HEAD").splitlines())
+    lines.extend(f"- `{commit}`" for commit in git("log", "--oneline", "origin/quasi_develop..HEAD").splitlines())
     section(lines, "push 명령")
     lines.extend(("- QC: 변경 없음", "- FQL: 변경 없음", "- DQC: 변경 없음", "", "```bash",
                   "cd /home/yjw/graphcritic && git status -sb && git log --oneline origin/quasi_develop..HEAD && git push -u origin v2.1oc",

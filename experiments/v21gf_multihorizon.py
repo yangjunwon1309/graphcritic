@@ -646,6 +646,10 @@ def train_inverse_multihorizon(task):
     def val_loss(params, xb, yb):
         return jnp.mean((model.apply({"params": params}, xb) - yb) ** 2)
 
+    @jax.jit
+    def training_ensemble(params_tuple, xb):
+        return jnp.stack([model.apply({"params": params}, xb) for params in params_tuple])
+
     def batches(rows, zbar, begin, end):
         r = np.asarray(rows[begin:end], dtype=np.int64)
         x = np.column_stack((np.asarray(states[r], dtype=np.float32), np.asarray(zbar[begin:end], dtype=np.float32)))
@@ -726,8 +730,7 @@ def train_inverse_multihorizon(task):
             end = min(begin+512, len(rows))
             x, y = batches(rows, zbar, begin, end)
             # Direct training-parameter route and the saved evaluation path must agree.
-            direct = np.stack([np.asarray(model.apply({"params": p}, jnp.asarray(x)))
-                               for p in all_best_params]).mean(axis=0)
+            direct = np.asarray(training_ensemble(tuple(all_best_params), jnp.asarray(x))).mean(axis=0)
             direct = np.clip(direct, -1., 1.)
             routed = predictor(x)
             path_check = max(path_check, float(np.max(np.abs(direct-routed))))

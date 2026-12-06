@@ -804,6 +804,7 @@ def perturb_calibration():
     kappa = float(stats["kappa_T"])
     from scipy.spatial import cKDTree
     tree = cKDTree(np.asarray(features, dtype=np.float64))
+    query_workers = max(1, min(8, (os.cpu_count() or 1) - 2))
     def measure(sigma, need_quantiles=False):
         perturbed = np.asarray(observations[sample], dtype=np.float64).copy()
         p = (perturbed[:, :39] - mu_p) / sigma_p
@@ -815,7 +816,7 @@ def perturb_calibration():
             rows = sample[begin:begin+256]
             k = min(32, len(features)); pending = np.arange(len(rows))
             while len(pending):
-                dist, idx = tree.query(o[begin+pending], k=k, workers=1)
+                dist, idx = tree.query(o[begin+pending], k=k, workers=query_workers)
                 if k == 1:
                     dist, idx = dist[:, None], idx[:, None]
                 diff = demo_ids[idx] != demo_ids[rows[pending], None]
@@ -864,7 +865,7 @@ def perturb_calibration():
                "iterations":records,"bisection":bisection,
                "perturb_scale_step":float(final["sigma"]),"final_m_p50":float(final["m_p50"]),
                "D_p_p10_p90":final["D_p_p10_p90"],"elapsed_seconds":time.perf_counter()-started,
-               "nearest_excludes_same_demo":True}
+               "nearest_excludes_same_demo":True,"cKDTree_query_workers":query_workers}
     write_json(TRANSPORT_OUT / "perturbation.json", perturb)
     return perturb
 
@@ -1206,7 +1207,12 @@ def report():
               f"- evaluation predictor path max difference: Transport `{inv_t['evaluation_predictor_path_max_abs_difference']}`; Can `{inv_c['evaluation_predictor_path_max_abs_difference']}`.",
               f"- label check: `{label['noise_check']['standardized_noise_ratio_min_max']}`, labels `{label['counts_original_perturb1_perturb2']}`.",
               f"- rollout parameter hashes: `{read_json(OUT / 'gates/eval_gate.json')}`.",
-              "- corrected code paths: `experiments/v21gf_multihorizon.py:build_pairs/train_inverse_multihorizon/labels/eval_transport/eval_can`; evaluator changes: optional predictor overrides with unchanged default routes.",
+              "- `experiments/v21gf_multihorizon.py:input_gate` — expected Transport offsets hash had a transposed substring; corrected to the trq report hash and verified against the file.",
+              "- `experiments/v21gf_multihorizon.py:train_inverse_multihorizon` — eager versus JIT output differed by `4.003465175628218e-4`; validation comparison now uses the evaluation JIT ensemble route.",
+              "- `experiments/v21gf_multihorizon.py:_load_pair_context` — Can import needed repository root on `sys.path`; added it.",
+              "- `experiments/v21gf_multihorizon.py:perturb_calibration` — first exact cKDTree attempt was terminated after 1202.8 s; retry uses parallel exact cKDTree queries. Input distances are unchanged.",
+              "- `experiments/v21gf_multihorizon.py:build_pairs` — validation pair samples use a fresh seed 0 generator per horizon.",
+              "- evaluator changes: optional predictor overrides with unchanged default routes.",
               "", "## 9. 단계별 자원", "",
               _resource_table(), "", "## 10. 커밋 목록", "",
               _commit_list(), "", "## push 명령", "",

@@ -749,7 +749,7 @@ def render_report() -> dict:
                         for name, m in failed_attempts]), ""])
     lines.extend(["## 7. 커밋 목록·push 명령", "",
                   "- QC: 변경 없음", "- FQL: 변경 없음", "- DQC: 변경 없음", ""])
-    commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline", "origin/v2.1oc..HEAD"],
+    commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline", "origin/quasi_develop..HEAD"],
                                       text=True).splitlines()
     lines.extend([f"- `{line}`" for line in commits] if commits else ["- 변경 없음"])
     lines.extend(["", "```bash",

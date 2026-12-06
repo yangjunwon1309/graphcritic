@@ -413,9 +413,9 @@ def build_pairs(task):
         data.OUT, data.TASK = CAN4, "can"
     pair_root = task_out / "pairs"
     pair_root.mkdir(parents=True, exist_ok=True)
-    rng_val = np.random.default_rng(0)
     records, used = {}, []
     for k in requested:
+        rng_val = np.random.default_rng(0)
         rows = np.concatenate([np.arange(int(lo), max(int(lo), int(hi)-k), dtype=np.int64)
                                for lo, hi in zip(offsets[:-1], offsets[1:])])
         demo = np.searchsorted(offsets, rows, side="right") - 1
@@ -957,6 +957,8 @@ def _setup_transport_eval():
 def _setup_can_eval():
     import v21gf_can4_wb20 as can4
     runtime = can4.setup_runtime()
+    import v21gf_online as online
+    online.WORKERS = max(1, min(13, int(os.environ.get("V21GF_WORKERS", str(can4.WORKERS)))))
     # Protect the precomputed hysteresis phases: all online phases are driven by issued actions.
     return can4, runtime
 

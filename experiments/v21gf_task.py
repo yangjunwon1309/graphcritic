@@ -173,7 +173,7 @@ def goal(spec, current, target, closed, reference_distance=None):
         if world is not None:
             re = quat_to_mat(cur[:, arm.quaternion], arm.order)
             rw = quat_to_mat(tgt[:, arm.quaternion], arm.order)
-            position[world] = tgt[world, arm.position] - cur[world, arm.position]
+            position[world] = tgt[world, arm.position]
             angle[world] = log_rotation(rw[world] @ transpose(re[world]))
             world_modes.append(world)
         else:

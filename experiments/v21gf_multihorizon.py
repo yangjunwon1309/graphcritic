@@ -31,7 +31,7 @@ EXPECTED = {
     "transport_constants": "f6466fd8cd95603500229031fdaaabbb861a602058226fc3d239249af35f0e6d",
     "transport_cost": "53d823d7fa780283bcb84a86de1b06987c2a46e4af35febc7a39daa884ff5cde",
     "transport_observations": "7a50c44c53a754425c1dc5ae0ff424d834a212e84ccc22b34daede0a26481bf6",
-    "transport_offsets": "02c9f743e582b15d30e0e8095110493169e97be989a603498a3c9b2fc682380",
+    "transport_offsets": "02c9f743e582b15d30e0e8095110493169e97be989a6034983a9c9b2fc682380",
     "transport_phase": "a4f77b846b3a93c77fa57313226b5a494a455515c47044ee5bb21105839766d5",
     "transport_val_demo": "3db3705bb53c651b4f0e6248cf3bee614b0b9758afd528fe49df75da233c809b",
     "transport_candidates": {

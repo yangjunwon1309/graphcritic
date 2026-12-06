@@ -1279,7 +1279,7 @@ def stage_report():
           [(f"Transport perturbation {variant}", v.get("rows"), None, None, None, None, None,
             v.get("z_out_rate_w_gt_0_01"),
             v.get("distance_to_source_p50_p90"), v.get("distance_to_top_weight_goal_p50_p90"))
-           for variant,v in l2["transport"]["variants"].items()] +
+           for variant,v in l2["transport"]["variants"].items() if variant != "0"] +
           ([("Can WB20 original", l2["can_wb20"]["analysis"]["variants"]["0"].get("rows"),
              l2["can_wb20"]["analysis"]["same_demo_weighted_k_queries"],
              l2["can_wb20"]["analysis"]["same_demo_weighted_k_p10_p50_p90"],

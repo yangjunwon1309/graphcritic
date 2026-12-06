@@ -1120,6 +1120,8 @@ def report():
     kt = read_json(LOGS / "k_task.json")
     inv_t = read_json(TRANSPORT_OUT / "gates/inverse_training.json")
     inv_c = read_json(CAN_OUT / "gates/inverse_training.json")
+    pairs_t = read_json(TRANSPORT_OUT / "gates/pairs.json")
+    pairs_c = read_json(CAN_OUT / "gates/pairs.json")
     perturb = read_json(TRANSPORT_OUT / "perturbation.json")
     label = read_json(TRANSPORT_OUT / "labels/trk_summary.json")
     flow = read_json(TRANSPORT_OUT / "gates/flow_training.json")
@@ -1143,13 +1145,16 @@ def report():
                        [[task,*[f"{x:.8g}" for x in item["D1_p10_p50_p90_p99"]],item["K_task"],item["clamped_at_60"],len(item["H"])]
                         for task,item in kt.items()]),
              "", "## 3. gθ — 쌍, 학습, 검증", ""]
-    for task,result in (("Transport",inv_t),("Can WB20",inv_c)):
+    for task,result,pair_info in (("Transport",inv_t,pairs_t),("Can WB20",inv_c,pairs_c)):
+        pair_records = pair_info["k"]
         lines += [f"### {task}", "",
                   _md_table(["k", "train pairs", "val pairs", "val sample", "train ‖Δp‖/‖ω‖ p50/p90"],
-                            [[k,v["train_pairs"],v["val_pairs"],v["val_sample_pairs"],
-                              json.dumps({"train":v["train_goal_magnitudes"],"val":v["val_goal_magnitudes"]},
+                            [[k,pair_records[str(k)]["train_pairs"],pair_records[str(k)]["val_pairs"],
+                              pair_records[str(k)]["val_sample_pairs"],
+                              json.dumps({"train":pair_records[str(k)]["train_goal_magnitudes"],
+                                          "val":pair_records[str(k)]["val_goal_magnitudes"]},
                                          separators=(",",":"))]
-                             for k,v in result["pair_counts"].items()]),
+                             for k in pair_info["used_H"]]),
                   _md_table(["seed", "best step", "executed step", "best val MSE", "SHA256"],
                             [[m["seed"],m["best_step"],m["executed_step"],m["best_val_mse"],m["sha256"]]
                              for m in result["models"]]),
@@ -1199,6 +1204,7 @@ def report():
               "- `experiments/v21gf_multihorizon.py:_load_pair_context` — Can import needed repository root on `sys.path`; added it.",
               "- `experiments/v21gf_multihorizon.py:perturb_calibration` — initial metric used nearest other-demo row, leaving a `22.53` step floor at σ→0; the p50 target could not be bracketed. It now uses row-matched ‖ō_T(x′)−ō_T(x)‖ from §3.1. Attempts: `1202.8 s` terminated for runtime; `761.9 s` ended on the no-bracket check.",
               "- `experiments/v21gf_multihorizon.py:eval_transport` — T-F0 initially resumed `22` episodes using the new local flow instead of the verified existing flow; partial files preserved under `logs/invalid_T-F0_wrong_flow_attempt/`. The loader now switches to the TR2 flow path before constructing the predictor.",
+              "- `experiments/v21gf_multihorizon.py:report` — the pair summary table read counts from a count-only object; it now reads per-horizon counts and magnitude percentiles from each task's `gates/pairs.json`.",
               "- `experiments/v21gf_multihorizon.py:build_pairs` — validation pair samples use a fresh seed 0 generator per horizon.",
               "- evaluator changes: optional predictor overrides with unchanged default routes.",
               "", "## 9. 단계별 자원", "",

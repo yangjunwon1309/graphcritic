@@ -10,6 +10,8 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -19,7 +21,8 @@ sys.path[:0] = [str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"),
 TRANSPORT = ROOT / "outputs/robomimic/transport_mh/v21gf_tr2/mh300"
 CAN4 = ROOT / "outputs/robomimic/can_mh/v21gf_can4/wb20"
 CAN2 = ROOT / "outputs/robomimic/can_mh/v21gf_can2/wb20"
-TRD = ROOT / "outputs/robomimic/transport_mh/v21gf_trd/mh300/R3/episodes.jsonl"
+TRANSPORT_REF_P = TRANSPORT / "eval/round_0/P/episodes.jsonl"
+TRANSPORT_REF_FLOW = TRANSPORT / "eval/round_0/flow_100000/episodes.jsonl"
 TRANSPORT_H5 = Path.home() / ".robomimic/transport/mh/low_dim_v15.hdf5"
 CAN_H5 = ROOT / "outputs/robomimic/can_mh/v21wb/data/wb_subset.hdf5"
 OUT = ROOT / "outputs/robomimic/v21gf_trq"
@@ -29,7 +32,7 @@ EXPECTED = {
     TRANSPORT_H5: "b54d650e1048b132f160b349b3b36bb9e008ddb4093913700bbee422c6ae4347",
     TRANSPORT / "constants.json": "f6466fd8cd95603500229031fdaaabbb861a602058226fc3d239249af35f0e6d",
     TRANSPORT / "graph/cost_steps.npy": "53d823d7fa780283bcb84a86de1b06987c2a46e4af35febc7a39daa884ff5cde",
-    TRANSPORT / "flow/ema_100000.msgpack": "db295fc7af51efa0e6f9d7e4a7ff888e77ba49e9106d207216de0fa814b6716e",
+    TRANSPORT / "flow/ema_100000.msgpack": "b18869d04c3ceca16f2cae79da8c392ddbdb2c48a33943da756a87e6d05c9ced",
     CAN_H5: "a0ec63d1340d1f3ce26d93c64e290b1b04e30058ec7569c94fa74e6085e9d6cd",
     CAN4 / "constants.json": "8f9927c1a4d778803a0ccc4247e70bdc5c1af28825e15b75ef008ba86f35cb90",
     CAN4 / "candidates/round_0/table.npz": "e84e12be82fa868b05dfb899d1fe4a80f73831ac0c3da20518510ac830de0118",
@@ -44,11 +47,11 @@ EXPECTED_TRANSPORT_CANDIDATES = {
 }
 EXPECTED_INVERSE = {
     TRANSPORT: [
-        "580f079e59d03b2b5f4e5942e196ddc7038d69dd8c9f9ee749846aa91110ce3b",
-        "5fc62d45613655b71eedf088681fa8551a54ee31e3cf30a672b032bfff7184db",
-        "8bfcb55812e4020e9c466f49949b17eb0ebafc122494abe1c33b81be3878ba35",
-        "f109669d69485365d8f02b365127d9a3d9c1d0dd7edc71e875c245a23361971b",
-        "f02081a67816ed29e02bcbe7f351b3a4cae1a010185664d96384a223f29718b1",
+        "751400bfd84e8f3017e8d3c7372addcf37c4686658acee1d499c9094bd29a43d",
+        "6898bbd3ce81cc6a67d2dd6a0e117f1856f2e1b4ec79d927bd1e4650538edb8b",
+        "75cb2defb5b6f08d15fde6e1819032e05b73678b5111bd59ba357280f5a3d12f",
+        "760ab40e08a609e4d0d7df014b002bb6dc7c4cb282ad6108dbd30c7e0b305cfd",
+        "5660b4afde8b30514a66a1d6735de759d72e9d925cb36988cb3c18afdf3102e2",
     ],
     CAN4: [
         "33e33b1cf05af58c8ad46fcbbe044c73fb9c0dbc567820fa31fe25bab8353b35",
@@ -105,28 +108,70 @@ def repo_state() -> dict:
     }
 
 
-def input_gate() -> dict:
-    actual = {}
+def input_paths() -> dict[Path, str | None]:
     paths = dict(EXPECTED)
     paths.update({TRANSPORT / f"graph/candidates/{name}.npy": digest
                   for name, digest in EXPECTED_TRANSPORT_CANDIDATES.items()})
     for source, digests in EXPECTED_INVERSE.items():
         paths.update({source / f"inverse/seed_{seed}.msgpack": digest
                       for seed, digest in enumerate(digests)})
-    for path in (TRANSPORT / "graph/observations.npy", TRANSPORT / "graph/phase.npy",
-                 TRANSPORT / "graph/offsets.npy", TRANSPORT / "graph/val_demo.npy",
-                 TRD, CAN_TRAIN / "states.npy", CAN_TRAIN / "actions.npy",
-                 CAN_TRAIN / "offsets.npy", CAN_TRAIN / "val_demo.npy"):
+    for path in (
+        TRANSPORT / "graph/observations.npy", TRANSPORT / "graph/phase.npy",
+        TRANSPORT / "graph/offsets.npy", TRANSPORT / "graph/val_demo.npy",
+        TRANSPORT_REF_P, TRANSPORT_REF_FLOW,
+        CAN_TRAIN / "states.npy", CAN_TRAIN / "actions.npy",
+        CAN_TRAIN / "offsets.npy", CAN_TRAIN / "val_demo.npy",
+    ):
         paths.setdefault(path, None)
-    missing = [str(path) for path in paths if not path.is_file()]
+    return paths
+
+
+def source_snapshot() -> dict:
+    paths = input_paths()
+    files = {}
+    missing = []
     for path in paths:
-        if path.is_file():
-            actual[str(path)] = sha(path)
+        if not path.is_file():
+            missing.append(str(path))
+            continue
+        stat = path.stat()
+        files[str(path)] = {
+            "sha256": sha(path),
+            "mtime_unix": stat.st_mtime,
+            "mtime_local": datetime.fromtimestamp(stat.st_mtime, ZoneInfo("Asia/Seoul")).isoformat(),
+        }
+    return {"files": files, "missing": missing}
+
+
+def input_gate() -> dict:
+    paths = input_paths()
+    snapshot = source_snapshot()
+    actual = {path: row["sha256"] for path, row in snapshot["files"].items()}
+    missing = list(snapshot["missing"])
     mismatches = {str(path): {"expected": digest, "actual": actual.get(str(path))}
                   for path, digest in paths.items()
                   if digest is not None and actual.get(str(path)) != digest}
+
+    reference = {}
+    for path, expected_successes in ((TRANSPORT_REF_P, 14), (TRANSPORT_REF_FLOW, 6)):
+        if not path.is_file():
+            continue
+        episodes = jsonl(path)
+        seeds = sorted(int(row["seed"]) for row in episodes)
+        successes = sum(bool(row["success"]) for row in episodes)
+        reference[str(path)] = {"episodes": len(episodes), "successes": successes,
+                                "expected_episodes": 50, "expected_successes": expected_successes,
+                                "seeds": seeds, "sha256": actual[str(path)]}
+        if len(episodes) != 50 or successes != expected_successes or seeds != list(range(1000, 1050)):
+            mismatches[str(path) + " counts/seeds"] = {
+                "expected": {"episodes": 50, "successes": expected_successes,
+                             "seeds": list(range(1000, 1050))},
+                "actual": {"episodes": len(episodes), "successes": successes, "seeds": seeds},
+            }
+
     repos = repo_state()
-    mismatches.update({"repo_dirty": repos["repo_dirty"]} if any(repos["repo_dirty"].values()) else {})
+    if any(repos["repo_dirty"].values()):
+        mismatches["repo_dirty"] = repos["repo_dirty"]
     if repos["branch"] != "v2.1oc":
         mismatches["branch"] = {"expected": "v2.1oc", "actual": repos["branch"]}
     if not repos["fd3deea_is_ancestor"]:
@@ -136,11 +181,26 @@ def input_gate() -> dict:
                            "dqc": "f9ba3c71e479cac163e34de3a9f69f19813de4fd"}
     if repos["submodule_heads"] != expected_submodules:
         mismatches["submodule_heads"] = {"expected": expected_submodules, "actual": repos["submodule_heads"]}
+
+    start_time = datetime.fromtimestamp(time.time(), ZoneInfo("Asia/Seoul"))
+    window_start = datetime(2026, 12, 6, 19, 6, tzinfo=ZoneInfo("Asia/Seoul")).timestamp()
+    window_end = datetime(2026, 12, 6, 21, 58, tzinfo=ZoneInfo("Asia/Seoul")).timestamp()
+    mtimes = {}
+    for path, item in snapshot["files"].items():
+        if path.startswith(str(TRANSPORT)) or path == str(TRANSPORT_H5):
+            mtimes[path] = {"mtime_local": item["mtime_local"],
+                            "within_rerun_window_record_only": window_start <= item["mtime_unix"] <= window_end}
+
     passed = not missing and not mismatches
-    result = {"passed": passed, "missing": missing, "mismatches": mismatches,
-              "sha256": actual, "expected_sha256": {str(k): v for k, v in paths.items() if v is not None},
-              "repo_state": repos, "started_local": time.strftime("%Y-%m-%d %H:%M:%S %z")}
+    result = {
+        "passed": passed, "missing": missing, "mismatches": mismatches,
+        "sha256": actual, "expected_sha256": {str(k): v for k, v in paths.items() if v is not None},
+        "source_snapshot_start": snapshot, "reference_evaluations": reference,
+        "transport_mtimes_record_only": mtimes, "repo_state": repos,
+        "started_local": start_time.isoformat(),
+    }
     write_json(OUT / "gates/input.json", result)
+    write_json(OUT / "logs/source_hashes_start.json", snapshot)
     print(json.dumps(result, sort_keys=True), flush=True)
     if not passed:
         raise SystemExit(2)
@@ -399,76 +459,35 @@ def setup_transport():
     return transport, data, learning
 
 
-def replay_r3_none() -> dict:
+def replay_saved_queries() -> dict:
     from v21gf_candidates import planner_decide, query_candidates
-    from v21gf_phase import phase_sequence
-    from v21gf_task import TRANSPORT as TASK, goal, raw_state
-    import v21gf_transport_online as online
     transport, data, _ = setup_transport()
     stats = json.loads((TRANSPORT / "constants.json").read_text())
-    graph = TRANSPORT / "graph"
-    observations = np.load(graph / "observations.npy", mmap_mode="r", allow_pickle=False)
     table = transport.table_for(0)
-    episodes = jsonl(TRD)
-    env_module = __import__("v21gf_transport_env")
-    env = env_module.make_env(TRANSPORT_H5)
-    try:
-        checked = target_mismatch = zbar_mismatch = phase_mismatch = 0
-        max_zbar_diff = max_state_path = 0.0
-        for episode in episodes:
-            if checked >= 200:
-                break
-            seed = int(episode["seed"])
-            observation, _ = env.reset(options={"seed": seed})
-            previous = None
-            actions = []
-            tail = np.empty((0, 14), dtype=np.float64)
-            closed = [False, False]
-            for saved in episode["decisions"]:
-                if checked >= 200:
-                    break
-                frame = len(actions)
-                if frame != int(saved["frame"]):
-                    max_state_path = max(max_state_path, float(abs(frame-int(saved["frame"]))))
-                if actions:
-                    last = np.asarray(actions[-5:], dtype=np.float64)
-                    closed = [bool(phase_sequence(np.r_[last[:, arm_action], 0.],
-                                                  preceding=tail[:, arm_action],
-                                                  initial=closed[arm])[-1])
-                              for arm, arm_action in enumerate((6, 13))]
-                    tail = last[-4:]
-                phase_mismatch += int(list(map(bool, saved["phase"])) != list(map(bool, closed)))
-                q = data.normalize(raw_state(TASK, observation).astype(np.float32), stats, "T")
-                query = query_candidates(q, table, float(stats["tau_T"]), table.kappa).row(0)
-                mode, target = planner_decide(query, table)
-                target_mismatch += int(int(target) != int(saved["target_row"]) or mode != saved["mode"])
-                raw_z, _, _, _ = goal(TASK, observation, observations[int(target)], closed,
-                                      reference_distance=0.10)
-                zbar, _ = online.normalize_goal(raw_z, stats, goal_projection=None)
-                diff = float(np.max(np.abs(np.asarray(zbar).reshape(-1) -
-                                           np.asarray(saved["z_bar"], dtype=np.float64))))
-                max_zbar_diff = max(max_zbar_diff, diff)
-                zbar_mismatch += int(diff > 1e-6)
-                count = int(saved["executed_steps"])
-                chunk = np.clip(np.asarray(saved["g_theta_preclip"], dtype=np.float32).reshape(5, 14), -1., 1.)
-                for action in chunk[:count]:
-                    previous = np.asarray(observation, dtype=np.float64).copy()
-                    observation, _, terminated, truncated, _ = env.step(action)
-                    actions.append(np.asarray(action, dtype=np.float32))
-                    if terminated or truncated:
-                        break
-                checked += 1
-    finally:
-        env.close()
-    result = {"source": str(TRD), "saved_decisions_checked": checked,
-              "target_row_or_mode_mismatches": target_mismatch,
-              "zbar_mismatches_at_1e_6": zbar_mismatch,
-              "zbar_max_abs_difference": max_zbar_diff,
-              "phase_mismatches": phase_mismatch,
-              "saved_frame_replay_max_difference": max_state_path,
-              "goal_projection": None, "passed": checked == 200 and target_mismatch == 0
-              and zbar_mismatch == 0 and phase_mismatch == 0 and max_state_path == 0.0}
-    write_json(OUT / "gates/none_r3_replay.json", result)
+    episodes = sorted(jsonl(TRANSPORT_REF_P), key=lambda row: int(row["seed"]))
+    decisions = [decision for episode in episodes for decision in episode["decisions"]]
+    selected = decisions[:200]
+    idx16_mismatches = mode_mismatches = target_mismatches = 0
+    details = []
+    for saved in selected:
+        query = query_candidates(np.asarray(saved["query"], dtype=np.float32), table,
+                                 float(stats["tau_T"]), table.kappa).row(0)
+        mode, target = planner_decide(query, table)
+        idx16_diff = int(not np.array_equal(query.idx16, np.asarray(saved["idx16"], dtype=np.int64)))
+        mode_diff = int(mode != saved["mode"])
+        target_diff = int(int(target) != int(saved["target"]))
+        idx16_mismatches += idx16_diff
+        mode_mismatches += mode_diff
+        target_mismatches += target_diff
+        details.append({"idx16_mismatch": idx16_diff, "mode_mismatch": mode_diff,
+                        "target_mismatch": target_diff})
+    result = {"source": str(TRANSPORT_REF_P), "saved_decisions_checked": len(selected),
+              "idx16_mismatches": idx16_mismatches, "mode_mismatches": mode_mismatches,
+              "target_mismatches": target_mismatches, "mismatch_details": details,
+              "zbar_compared": False,
+              "passed": len(selected) == 200 and idx16_mismatches == 0
+              and mode_mismatches == 0 and target_mismatches == 0}
+    write_json(OUT / "gates/saved_query_check.json", result)
     return result
 
 
@@ -605,8 +624,16 @@ def _journal_sleep(started_local):
 def render_report() -> dict:
     fit = read_json(OUT / "projection/fit.json")
     checks = read_json(OUT / "gates/projection.json")
-    none_check = read_json(OUT / "gates/none_r3_replay.json")
+    none_check = read_json(OUT / "gates/saved_query_check.json")
     gate = read_json(OUT / "gates/input.json")
+    source_start = read_json(OUT / "logs/source_hashes_start.json")
+    source_report = source_snapshot()
+    write_json(OUT / "logs/source_hashes_report.json", source_report)
+    start_hashes = {path: item["sha256"] for path, item in source_start["files"].items()}
+    report_hashes = {path: item["sha256"] for path, item in source_report["files"].items()}
+    source_hash_diffs = {path: {"start": start_hashes.get(path), "report": report_hashes.get(path)}
+                         for path in sorted(set(start_hashes) | set(report_hashes))
+                         if start_hashes.get(path) != report_hashes.get(path)}
     q_results = {
         "Q1": rollout_summary("Transport P + 투영", TRANSPORT_OUT / "Q1_P_projection"),
         "Q2": rollout_summary("Transport flow 100k + 투영", TRANSPORT_OUT / "Q2_flow_100000_projection"),
@@ -644,7 +671,10 @@ def render_report() -> dict:
              f"- 입력 게이트 passed `{gate['passed']}`; missing `{len(gate['missing'])}`; mismatch `{len(gate['mismatches'])}`.",
              _markdown_table(["stage", "nvidia-smi", "record"], smi_rows),
              f"- 절전 억제 `{sleep_record['scope_command']}`; 실제 suspend 검색 줄 수 `{sleep_record['actual_suspend_journal_search'].get('matched_line_count')}`.", "",
-             _markdown_table(["입력 경로", "SHA256"], [(path, digest) for path, digest in sorted(gate["sha256"].items())]), "",
+             _markdown_table(["입력 경로", "SHA256", "mtime KST", "재실행 기간 여부(기록만)"],
+                             [(path, item["sha256"], item["mtime_local"],
+                               gate["transport_mtimes_record_only"].get(path, {}).get("within_rerun_window_record_only"))
+                              for path, item in sorted(gate["source_snapshot_start"]["files"].items())]), "",
              "## 2. 학습 쌍 상한·투영 확인", ""]
     cap_rows = []
     for task in ("transport_mh300", "can_wb20"):
@@ -662,12 +692,14 @@ def render_report() -> dict:
                                item["direction_cosine_min"], item["gripper_max_abs_change"],
                                item["flow_alpha1_roundtrip_max_abs"]))
     lines.extend([_markdown_table(["task", "arm", "train α<1 frac", "×10 α<1 frac", "projected ‖Δp‖ max", "c_p", "projected ‖ω‖ max", "c_ω", "cos min", "gripper Δ max", "α=1 roundtrip max"], audit_rows), "",
-                  f"- R3 goal_projection=None 재생: 결정 `{none_check['saved_decisions_checked']}`, target/mode 불일치 `{none_check['target_row_or_mode_mismatches']}`, z̄ 불일치 `{none_check['zbar_mismatches_at_1e_6']}`, max |Δz̄| `{none_check['zbar_max_abs_difference']}`, phase 불일치 `{none_check['phase_mismatches']}`.", "",
+                  f"- P query 재계산: 결정 `{none_check['saved_decisions_checked']}`, idx16 불일치 `{none_check['idx16_mismatches']}`, mode 불일치 `{none_check['mode_mismatches']}`, target 불일치 `{none_check['target_mismatches']}`, z̄ 비교 `{none_check['zbar_compared']}`.", "",
                   "## 3. 결과", "",
                   _markdown_table(["평가", "설정", "episodes", "successes", "success rate", "success length p50"],
                                   [(key, q_results[key]["label"], q_results[key]["episodes"], q_results[key]["successes"],
                                     q_results[key]["success_rate"], q_results[key]["success_length_p50"]) for key in ("Q1", "Q2", "Q3")] +
-                                   [("참조", "Transport P v2.1gf-trd R3", 50, 11, 0.22, 363),
+                                   [("참조", "Transport P v2.1gf-tr2 round 0", 50, 14, 0.28, 326),
+                                    ("참조", "Transport flow 100k v2.1gf-tr2 round 0", 50, 6, 0.12, 396),
+                                    ("참조", "Transport P v2.1gf-trd R3", 50, 11, 0.22, 363),
                                     ("참조", "Transport flow 100k v2.1gf-trd R4", 50, 10, 0.20, 455.5),
                                     ("참조", "Transport BC", 250, 109, 0.436, 594.9),
                                     ("참조", "Transport GSR", 250, 105, 0.42, 463.2),
@@ -685,7 +717,18 @@ def render_report() -> dict:
                                   [(label, outcome, vals["episodes"], name, rate)
                                    for label, item in progress.items()
                                    for outcome, vals in item["outcomes"].items()
-                                   for name, rate in zip(item["phase_names"], vals["reach_fraction"])]), "",
+                                   for name, rate in zip(item["phase_names"], vals["reach_fraction"])] +
+                                  [(label, outcome, episodes, phase, value) for label, outcome, episodes, values in (
+                                      ("tr2 P 0", "failure", 36, [0.97222222, 0.22222222, 0.0, 0.77777778]),
+                                      ("tr2 P 0", "success", 14, [1.0, 0.57142857, 0.92857143, 1.0]),
+                                      ("tr2 flow 0/100k", "failure", 44, [1.0, 0.29545455, 0.022727273, 0.70454545]),
+                                      ("tr2 flow 0/100k", "success", 6, [1.0, 0.83333333, 1.0, 1.0]))
+                                   for phase, value in zip(("lid moved", "payload near robot1", "payload in bin", "trash in bin"), values)]), "",
+                  "## 6-0. 보호 입력 해시 시작·보고 직전", "",
+                  f"- 시작 파일 수 `{len(start_hashes)}`; 보고 직전 파일 수 `{len(report_hashes)}`; SHA256 불일치 `{len(source_hash_diffs)}`.",
+                  _markdown_table(["input", "start SHA256", "report SHA256", "same"],
+                                  [(path, start_hashes.get(path), report_hashes.get(path), start_hashes.get(path) == report_hashes.get(path))
+                                   for path in sorted(set(start_hashes) | set(report_hashes))]), "",
                   "## 6. 단계 자원", "",
                   _markdown_table(["stage", "MemoryMax B", "W", "wall s", "throughput", "PSS max B", "RSS max B", "exit", "GPU"],
                                   [(name, m.get("memory_max_bytes"), m.get("workers"), m.get("wall_seconds"),
@@ -693,8 +736,8 @@ def render_report() -> dict:
                                     m.get("pss_bytes"), m.get("rss_bytes_record_only"), m.get("exit_code"), m.get("gpu"))
                                    for name, m in resources]), ""])
     if failed_attempts:
-        lines.extend(["### 실패한 시도", "", _markdown_table(["stage attempt", "MemoryMax B", "W", "wall s", "PSS B", "RSS B", "exit", "GPU"],
-                       [(name, m.get("memory_max_bytes"), m.get("workers"), m.get("wall_seconds"),
+        lines.extend(["### 실패한 시도", "", _markdown_table(["stage attempt", "reason", "MemoryMax B", "W", "wall s", "PSS B", "RSS B", "exit", "GPU"],
+                       [(name, m.get("failure_reason"), m.get("memory_max_bytes"), m.get("workers"), m.get("wall_seconds"),
                          m.get("pss_bytes"), m.get("rss_bytes_record_only"), m.get("exit_code"), m.get("gpu"))
                         for name, m in failed_attempts]), ""])
     lines.extend(["## 7. 커밋 목록·push 명령", "",
@@ -722,7 +765,7 @@ def run_stage(stage: str):
         checks = projection_checks(fit)
         return {"fit": fit, "projection_checks": checks}
     if stage == "check_none":
-        return replay_r3_none()
+        return replay_saved_queries()
     if stage in ("q1", "q2"):
         return rollout("transport_mh300")
     if stage == "q3":

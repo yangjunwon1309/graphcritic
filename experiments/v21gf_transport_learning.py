@@ -210,7 +210,7 @@ def inverse_arrays(round_id):
     return directory, rows[~is_val], rows[is_val]
 
 
-def inverse_predictor(round_id):
+def inverse_predictor(round_id, *, clip=True):
     import flax.serialization as serial
     import jax
     import jax.numpy as jnp
@@ -226,7 +226,8 @@ def inverse_predictor(round_id):
         return jnp.stack([model.apply({"params": p}, x) for p in params])
 
     def predict(x):
-        return np.clip(np.asarray(apply(np.asarray(x, dtype=np.float32)), dtype=np.float64).mean(0), -1, 1)
+        value = np.asarray(apply(np.asarray(x, dtype=np.float32)), dtype=np.float64).mean(0)
+        return np.clip(value, -1, 1) if clip else value
 
     return predict
 

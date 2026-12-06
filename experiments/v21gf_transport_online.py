@@ -1,5 +1,6 @@
 """Parallel Transport policy evaluation and atomic online collection."""
 import numpy as np
+from pathlib import Path
 
 from v21gf_candidates import planner_decide, query_candidates
 from v21gf_phase import phase_sequence
@@ -17,20 +18,28 @@ def choose_inputs(observation, previous, stats):
     return data.state_from_observations(observation, previous, stats)
 
 
-def eval_policy(round_id, mode, step=None, *, collect_round=None):
+def normalize_goal(raw_goal, stats, goal_projection=None):
+    if goal_projection is None:
+        return data.normalize(raw_goal, stats, "z"), None
+    return goal_projection.project_raw(raw_goal, stats)
+
+
+def eval_policy(round_id, mode, step=None, *, collect_round=None, goal_projection=None,
+                output_dir=None):
     from v21gf_transport_env import worker
     from v21oc_oracle_continuous_adv import WorkerPool, _jsonl_append, _jsonl_read
 
     collection = collect_round is not None
     name = "P" if mode == "planner" else f"flow_{step}"
-    directory = collection_dir(collect_round) if collection else OUT / "eval" / f"round_{round_id}" / name
+    directory = (Path(output_dir) if output_dir is not None else
+                 (collection_dir(collect_round) if collection else OUT / "eval" / f"round_{round_id}" / name))
     directory.mkdir(parents=True, exist_ok=True)
     episodes = _jsonl_read(directory / "episodes.jsonl")
     start = 1000 if not collection else 2000+50*(collect_round-1)
     seeds = list(range(start, start+50))
     remaining = sorted(set(seeds) - {e["seed"] for e in episodes})
     stats = load(OUT / "constants.json")
-    predict = inverse_predictor(round_id)
+    predict = inverse_predictor(round_id, clip=goal_projection is None)
     flow = shared_flow().flow_predictor(round_id, step, 1) if mode == "flow" else None
     folder = data.graph_dir(round_id)
     table = table_for(round_id) if mode == "planner" else None
@@ -62,7 +71,7 @@ def eval_policy(round_id, mode, step=None, *, collect_round=None):
                     choice, target = planner_decide(query, table)
                     z, refs, distance, world_modes = goal(
                         TRANSPORT, observation, raw[target], closed, reference_distance=0.10)
-                    nz = data.normalize(z, stats, "z")
+                    nz, projection_info = normalize_goal(z, stats, goal_projection)
                     ids = table.cand_index[query.idx16]
                     selected = target if choice == "return" else target - 5
                     group = data.GROUPS[int(groups[np.searchsorted(offset, selected, side="right")-1])]
@@ -78,7 +87,19 @@ def eval_policy(round_id, mode, step=None, *, collect_round=None):
                         detail["query"] = data.normalize(
                             raw_state(TRANSPORT, observation).astype(np.float32), stats, "T").tolist()
                     nz = flow(ns, seed, decision)[0]
-                chunk = predict(np.concatenate((ns, nz))[None])[0].reshape(5, 14)
+                    if goal_projection is not None:
+                        nz, projection_info = goal_projection.project_normalized(nz, stats)
+                    else:
+                        projection_info = None
+                raw_action = predict(np.concatenate((ns, nz))[None])[0]
+                if goal_projection is None:
+                    chunk = raw_action.reshape(5, 14)
+                else:
+                    saturation = np.abs(raw_action.reshape(5, 14)) > 1.0
+                    chunk = np.clip(raw_action.reshape(5, 14), -1.0, 1.0)
+                    detail.update(projection_info)
+                    detail["g_theta_saturation_by_arm"] = [
+                        float(np.mean(saturation[:, :7])), float(np.mean(saturation[:, 7:14]))]
                 pool.replies[wid].put((req, chunk, detail))
             elif kind == "task_done":
                 if collection:

@@ -12,15 +12,19 @@ WORKERS = 10
 TASK_DONE_HOOK = None
 
 
-def evaluate(round_id, mode, step, directory, *, collect=False, collect_seed_start=None):
+def evaluate(round_id, mode, step, directory, *, collect=False, collect_seed_start=None,
+             goal_projection=None):
     neighborhood = data.Neighborhood(round_id)
     stats = neighborhood.stats
-    inverse = learning.inverse_predictor(round_id)
+    inverse = learning.inverse_predictor(round_id, clip=goal_projection is None)
     flow = learning.flow_predictor(round_id, step, int(mode)) if mode != "planner" else None
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "episodes.jsonl"
     rows = oc._jsonl_read(path)
-    name = directory.relative_to(data.OUT).as_posix()
+    try:
+        name = directory.relative_to(data.OUT).as_posix()
+    except ValueError:
+        name = directory.as_posix()
     start_seed = ((int(collect_seed_start) if collect_seed_start is not None else
                    2000 + 50 * (round_id - 1 if data.TASK == "can" else round_id))
                   if collect else 1000)
@@ -43,7 +47,8 @@ def evaluate(round_id, mode, step, directory, *, collect=False, collect_seed_sta
                 previous_action = message[9] if len(message) > 9 else None
                 try:
                     action, detail = choose(neighborhood, inverse, flow, mode, obs, previous,
-                                            stats, seed, decision, frame, previous_action=previous_action)
+                                            stats, seed, decision, frame, previous_action=previous_action,
+                                            goal_projection=goal_projection)
                     pool.replies[worker].put((request, "ok", action, detail))
                 except Exception as exc:
                     pool.replies[worker].put((request, "error", str(exc)))
@@ -94,7 +99,7 @@ def evaluate(round_id, mode, step, directory, *, collect=False, collect_seed_sta
 
 
 def choose(neighborhood, inverse, flow, mode, observation, previous, stats, seed, decision, frame,
-           previous_action=None):
+           previous_action=None, goal_projection=None):
     raw = data.state(observation, previous)
     norm = (raw - stats["mu_s"]) / stats["sigma_s"]
     rows, dist, energy, eligible = neighborhood.candidates(norm)
@@ -124,6 +129,11 @@ def choose(neighborhood, inverse, flow, mode, observation, previous, stats, seed
             scores = energy[None,:] + stats["kappa_z"] * np.linalg.norm(
                 samples[:,None,:] - targets[None,:,:], axis=-1)
             target = samples[np.argmin(scores.min(axis=1))]
-    action = inverse(np.r_[norm, target][None])[0].astype(np.float32)
-    return action, {"frame": frame, "eligible": int(eligible.sum()), "velocity_ratio": fraction,
-                    "target_row": selected_row}
+    action = inverse(np.r_[norm, target][None])[0]
+    detail = {"frame": frame, "eligible": int(eligible.sum()), "velocity_ratio": fraction,
+              "target_row": selected_row}
+    if goal_projection is not None:
+        saturation = np.abs(action.reshape(5, 7)) > 1.0
+        detail["g_theta_saturation_by_arm"] = [float(np.mean(saturation))]
+        action = np.clip(action, -1.0, 1.0)
+    return np.asarray(action, dtype=np.float32), detail

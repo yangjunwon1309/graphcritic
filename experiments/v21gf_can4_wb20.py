@@ -246,7 +246,7 @@ class CandidateNeighborhood:
 
 
 def choose(neighborhood, inverse, flow, mode, observation, previous, stats, seed, decision, frame,
-           previous_action=None):
+           previous_action=None, goal_projection=None):
     import v21gf_data as data
     from v21gf_candidates import planner_decide
     tracker = PHASE_TRACKERS.get(int(seed))
@@ -271,11 +271,24 @@ def choose(neighborhood, inverse, flow, mode, observation, previous, stats, seed
         fallback = False
     else:
         mode_name, target_row = planner_decide(row, neighborhood.table)
-        target = neighborhood.normalized_goals(state_raw, [target_row],
-                                               phase_closed=np.asarray([phase_closed]))[0]
+        if goal_projection is None:
+            target = neighborhood.normalized_goals(state_raw, [target_row],
+                                                   phase_closed=np.asarray([phase_closed]))[0]
+        else:
+            raw_goal = data.goal(state_raw, neighborhood.raw[np.asarray([target_row], dtype=np.int64)],
+                                 phase_closed=np.asarray([phase_closed]))[0]
+            target, projection_info = goal_projection.project_raw(raw_goal, stats)
         fallback = mode_name == "return"
-    action = np.asarray(inverse(np.r_[state_norm, target][None])[0], dtype=np.float32)
-    chunk = np.clip(action.reshape(5, 7), -1.0, 1.0)
+    if goal_projection is not None:
+        if mode == "1":
+            target, projection_info = goal_projection.project_normalized(target, stats)
+    raw_action = np.asarray(inverse(np.r_[state_norm, target][None])[0], dtype=np.float64)
+    if goal_projection is None:
+        action = raw_action.astype(np.float32)
+    else:
+        saturation = np.abs(raw_action.reshape(5, 7)) > 1.0
+        action = np.clip(raw_action, -1.0, 1.0).astype(np.float32)
+    chunk = action.reshape(5, 7)
     tracker["pending"] = chunk[:, 6].astype(np.float64).copy()
     positions = row.idx16
     cand_rows = neighborhood.table.cand_index[positions]
@@ -294,6 +307,9 @@ def choose(neighborhood, inverse, flow, mode, observation, previous, stats, seed
         "old_phase_closed": old_phase_closed,
         "chunk_gripper_sign_changed": bool(np.any(np.sign(chunk[1:, 6]) != np.sign(chunk[:-1, 6]))),
     }
+    if goal_projection is not None:
+        detail.update(projection_info)
+        detail["g_theta_saturation_by_arm"] = [float(np.mean(saturation))]
     return action, detail
 
 
@@ -580,11 +596,12 @@ def relabel(round_id, runtime):
     return result
 
 
-def evaluate(round_id, mode, step, name, runtime, *, collect=False, seed_start=None):
+def evaluate(round_id, mode, step, name, runtime, *, collect=False, seed_start=None,
+             goal_projection=None):
     online = runtime[2]
     directory = OUT / name
     result = online.evaluate(round_id, mode, step, directory, collect=collect,
-                             collect_seed_start=seed_start)
+                             collect_seed_start=seed_start, goal_projection=goal_projection)
     episodes = jsonl(directory / "episodes.jsonl")
     result["episode_diagnostics"] = runtime[1]._episode_diagnostics(directory / "episodes.jsonl")
     result["D3"] = d3_from_episodes(episodes)

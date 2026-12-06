@@ -135,7 +135,7 @@ def train_inverse(round_id):
             "val_error": iq._action_error(predictions, val_y), "devices": [str(d) for d in jax.devices()]}
 
 
-def inverse_predictor(round_id):
+def inverse_predictor(round_id, *, clip=True):
     model = iq._model_factory()
     template = model.init(jax.random.PRNGKey(0), jnp.zeros((1,45), dtype=jnp.float32))["params"]
     params = [serial.from_bytes(template, inverse_path(round_id, seed).read_bytes()) for seed in range(5)]
@@ -145,7 +145,8 @@ def inverse_predictor(round_id):
         return jnp.stack([model.apply({"params": p}, x) for p in params])
 
     def predict(inputs):
-        return np.clip(np.asarray(apply(np.asarray(inputs, dtype=np.float32)), dtype=np.float64).mean(axis=0), -1, 1)
+        value = np.asarray(apply(np.asarray(inputs, dtype=np.float32)), dtype=np.float64).mean(axis=0)
+        return np.clip(value, -1, 1) if clip else value
 
     return predict
 

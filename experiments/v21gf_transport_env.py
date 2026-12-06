@@ -59,6 +59,9 @@ def run_episode(worker_id, env, task, messages, replies):
     seed = task["seed"]
     obs, _ = env.reset(options={"seed": seed})
     states, actions, decisions = [obs], [], []
+    progress_first_frame = [None] * 5
+    start_observation = np.asarray(obs, dtype=np.float64).copy()
+    _update_progress(progress_first_frame, obs, start_observation, 0)
     graph_body = [body_quaternions(env)]
     ended = success = False
     while not ended and len(actions) < env.max_episode_length:
@@ -76,6 +79,7 @@ def run_episode(worker_id, env, task, messages, replies):
             obs, reward, done, timeout, info = env.step(command)
             states.append(obs)
             actions.append(command)
+            _update_progress(progress_first_frame, obs, start_observation, len(actions))
             if task["collect"]:
                 graph_body.append(body_quaternions(env))
             actual.append(command)
@@ -97,11 +101,26 @@ def run_episode(worker_id, env, task, messages, replies):
               "success_frame": len(actions) if success else None, "phase_mismatches": [int(v) for v in phase_checks],
               "phase_transitions": np.count_nonzero(phases[1:] != phases[:-1], axis=0).tolist(),
               "chunk_sign_change_fraction": np.mean([d["sign_change"] for d in decisions], axis=0).tolist(),
+              "progress_first_frame": progress_first_frame,
               "progress": [bool(lid_moved), bool(payload_close), bool(np.any(observations[:, 45])),
                            bool(np.any(observations[:, 46]))]}
     if task["collect"]:
         result["trajectory"] = (observations, executed, np.asarray(graph_body))
     messages.put(("task_done", worker_id, result))
+
+
+def _update_progress(progress, observation, start, frame):
+    obs = np.asarray(observation, dtype=np.float64)
+    if progress[0] is None and np.linalg.norm(obs[32:35] - start[32:35]) >= .05:
+        progress[0] = int(frame)
+    if progress[1] is None and obs[20] - start[20] >= .05:
+        progress[1] = int(frame)
+    if progress[2] is None and np.linalg.norm(obs[9:12] - obs[18:21]) <= .05:
+        progress[2] = int(frame)
+    if progress[3] is None and obs[45] > 0:
+        progress[3] = int(frame)
+    if progress[4] is None and obs[46] > 0:
+        progress[4] = int(frame)
 
 
 def body_quaternions(env):

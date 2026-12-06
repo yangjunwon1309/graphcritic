@@ -232,11 +232,11 @@ class GoalProjection:
         return flat.reshape(original.shape), alpha.reshape(*original.shape[:-1], self.arms)
 
     def _range_info(self, zbar):
-        values = np.asarray(zbar, dtype=np.float64).reshape(-1)
-        outside = (values < self.low) | (values > self.high)
+        values = np.asarray(zbar, dtype=np.float64).reshape(-1, self.arms * 8)
+        outside = (values < self.low[None, :]) | (values > self.high[None, :])
         return {
             "zbar_outside_pre": bool(np.any(outside)),
-            "zbar_outside_by_arm": [bool(np.any(outside[a*8:(a+1)*8])) for a in range(self.arms)],
+            "zbar_outside_by_arm": [bool(np.any(outside[:, a*8:(a+1)*8])) for a in range(self.arms)],
         }
 
     def _record(self, pre, post, alpha, roundtrip_max):

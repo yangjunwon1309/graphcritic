@@ -19,7 +19,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"),
-                str(ROOT / "third_party/fql"), str(ROOT / "experiments")]
+                str(ROOT / "third_party/fql"), str(ROOT / "experiments"), str(ROOT)]
 SOURCE = Path.home() / ".robomimic/transport/mh/low_dim_v15.hdf5"
 TR2 = ROOT / "outputs/robomimic/transport_mh/v21gf_tr2/mh300"
 BASE = ROOT / "outputs/robomimic/transport_mh/v21gf_tr/mh300"

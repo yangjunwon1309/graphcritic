@@ -22,6 +22,9 @@ mkdir -p "$LOG"
 exec 9>"$LOG/stage.lock"
 flock -n 9
 cap=$("$PY" experiments/v21oc_memory.py --record "$LOG/memory_caps.jsonl" --print-cap)
+# P0 measured a maximum 1.149 GB PSS per environment worker. Budget 1.2 GB
+# per worker inside the watchdog's 80%-of-MemoryMax ceiling, capped at 13.
+workers=$("$PY" -c 'import sys; cap=int(sys.argv[1]); print(max(1,min(13,(cap*4//5)//1200000000)))' "$cap")
 prefix=$LOG/$stage
 if [[ -f "$prefix.exit-code" && "$stage" != report ]]; then
     old_attempt=$(mktemp -d "$LOG/$stage.attempt.XXXX")
@@ -43,6 +46,7 @@ set +e
 systemd-run --user --scope -p "MemoryMax=${cap}B" \
     env PYTHONPATH="$ROOT:$ROOT/experiments:$ROOT/third_party/dqc:$ROOT/third_party/qc:$ROOT/third_party/fql" \
     V21GF_TRANSPORT_OUT="$OUT" JAX_PLATFORMS="$platform" XLA_PYTHON_CLIENT_PREALLOCATE=false MUJOCO_GL=egl \
+    V21GF_WORKERS="$workers" \
     OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
     "$PY" experiments/v21oc_watch_pss.py --stage "$stage" --memory-cap-bytes "$cap" \
         --abort-json "$prefix.abort.json" --metrics-json "$prefix.watch.json" -- \
@@ -50,10 +54,10 @@ systemd-run --user --scope -p "MemoryMax=${cap}B" \
     > "$prefix.log" 2>&1
 status=$?
 set -e
-"$PY" - "$prefix" "$status" "$cap" "$platform" <<'PY'
+"$PY" - "$prefix" "$status" "$cap" "$platform" "$workers" <<'PY'
 import json, re, sys
 from pathlib import Path
-prefix, status, cap, platform = sys.argv[1:]
+prefix, status, cap, platform, selected_workers = sys.argv[1:]
 def read(ext):
     path = Path(prefix + ext)
     return json.loads(path.read_text()) if path.is_file() else {}
@@ -72,6 +76,8 @@ quantity_name = next((key for key in ("episodes", "collected_episodes", "steps",
 quantity = result.get(quantity_name) if quantity_name else None
 throughput = (float(quantity) / wall if quantity is not None and wall else None)
 metrics = {"memory_max_bytes": int(cap), "workers": int(result.get("workers", 1)),
+           "worker_budget_selected": int(selected_workers),
+           "worker_pss_budget_bytes": 1200000000,
            "wall_seconds": wall, "throughput_unit": quantity_name,
            "throughput_per_second": throughput,
            "pss_bytes": watch.get("max_process_tree_pss_bytes"),

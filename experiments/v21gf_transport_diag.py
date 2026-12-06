@@ -429,6 +429,9 @@ def _label_analysis(label_dir: Path, offsets, features, kappa, training_low=None
             same_w = np.where(same, v_w, 0.0)
             same_total = same_w.sum(axis=1)
             has_same = same_total > 0
+            if variant == 0:
+                counts.setdefault("0", {"rows": 0, "z_out_candidates": 0, "z_total_candidates": 0})
+                counts["0"]["rows"] += int(len(v_rows))
             if variant == 0 and np.any(has_same):
                 k = (v_ids + 5) - v_rows[:, None]
                 mean_k = (np.where(same, v_w * k, 0.0).sum(axis=1)[has_same] /
@@ -460,9 +463,6 @@ def _label_analysis(label_dir: Path, offsets, features, kappa, training_low=None
                 counts[str(variant)]["rows"] += int(len(v_rows))
                 counts[str(variant)]["distance_to_source"].extend(d_orig.tolist())
                 counts[str(variant)]["distance_to_top_weight_goal"].extend(d_target.tolist())
-            elif can_mode:
-                counts.setdefault("0", {"rows": 0, "z_out_candidates": 0, "z_total_candidates": 0})
-                counts["0"]["rows"] += int(len(v_rows))
             if training_low is not None and training_high is not None:
                 goal_batch = np.asarray(goals[lo:hi][use], dtype=np.float32)
                 active = (v_w > .01) & (v_ids >= 0)
@@ -1237,6 +1237,7 @@ def stage_report():
     sync = OUT / "gates/input.json"
     gate = _load(sync)
     report.extend((f"- branch `{gate['branch']}`, HEAD `{gate['head']}`, c594f6c ancestor `{int(gate['ancestor_c594f6c'])}`.",
+                   f"- rollout implementation HEAD `d8ceffa`.",
                    f"- 원본 SHA256 `{gate['files'].get(str(SOURCE))}`, shape `{gate['source_shape']}`.",
                    f"- graph symlink `{gate['graph_symlink_target']}`.",
                    f"- constants: perturb_scale `{gate['constants'].get('perturb_scale')}`, τ_T `{gate['constants'].get('tau_T')}`, κ_T `{gate['constants'].get('kappa_T')}`.",
@@ -1268,17 +1269,22 @@ def stage_report():
           ((frame, d["decisions"], d["nearest_d_step_p50"])
            for frame,d in l1["flow_100000_nearest_d_step_p50_by_frame_bin"].items()))
     section("3. L2 라운드 0 라벨")
-    table(("데이터/variant", "rows", "same-demo k p10/p50/p90", "k>10 mass", "k>20 mass", "k<0 mass",
+    table(("데이터/variant", "original label rows", "same-demo k queries", "same-demo k p10/p50/p90", "k>10 mass", "k>20 mass", "k<0 mass",
            "z out rate w>0.01", "pert source d_step p50/p90", "pert top-goal d_step p50/p90"),
-          [("Transport", l2["transport"]["same_demo_weighted_k_queries"],
-            l2["transport"]["same_demo_weighted_k_p10_p50_p90"], *l2["transport"]["same_demo_weight_mass_k_gt10_gt20_lt0"], None, None, None)] +
-          [(f"Transport {variant}", v.get("rows"), None, None, None, None, v.get("z_out_rate_w_gt_0_01"),
+          [("Transport original", l2["transport"]["variants"]["0"].get("rows"),
+            l2["transport"]["same_demo_weighted_k_queries"],
+            l2["transport"]["same_demo_weighted_k_p10_p50_p90"],
+            *l2["transport"]["same_demo_weight_mass_k_gt10_gt20_lt0"],
+            l2["transport"]["variants"]["0"].get("z_out_rate_w_gt_0_01"), None, None)] +
+          [(f"Transport perturbation {variant}", v.get("rows"), None, None, None, None, None,
+            v.get("z_out_rate_w_gt_0_01"),
             v.get("distance_to_source_p50_p90"), v.get("distance_to_top_weight_goal_p50_p90"))
            for variant,v in l2["transport"]["variants"].items()] +
-          ([("Can WB20 original", l2["can_wb20"]["analysis"]["same_demo_weighted_k_queries"],
+          ([("Can WB20 original", l2["can_wb20"]["analysis"]["variants"]["0"].get("rows"),
+             l2["can_wb20"]["analysis"]["same_demo_weighted_k_queries"],
              l2["can_wb20"]["analysis"]["same_demo_weighted_k_p10_p50_p90"],
-             *l2["can_wb20"]["analysis"]["same_demo_weight_mass_k_gt10_gt20_lt0"], None, None, None)]
-           if l2["can_wb20"]["present"] else [("Can WB20", "없음", "없음", "없음", "없음", "없음", "없음", "없음", "없음")]))
+             *l2["can_wb20"]["analysis"]["same_demo_weight_mass_k_gt10_gt20_lt0"], None, None, None, None)]
+           if l2["can_wb20"]["present"] else [("Can WB20", "없음", "없음", "없음", "없음", "없음", "없음", "없음", "없음", "없음")]))
     report.extend((f"- train z̄ p0.5/p99.5 `{l2['training_z_bounds_p0_5_p99_5']}`.", ""))
     section("4. L3 gθ")
     table(("항목", "값"), ((k,v) for k,v in l3.items() if k not in

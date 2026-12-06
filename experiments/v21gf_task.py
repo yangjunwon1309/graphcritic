@@ -171,10 +171,11 @@ def goal(spec, current, target, closed, reference_distance=None):
                 start[:, obj.position] + apply(backward, end[:, arm.position] - end[:, obj.position]))
             angle[use] = log_rotation(np.where(grasp[:, None, None], forward, backward @ rw @ transpose(re)))
         if world is not None:
-            re = quat_to_mat(cur[:, arm.quaternion], arm.order)
-            rw = quat_to_mat(tgt[:, arm.quaternion], arm.order)
-            position[world] = tgt[world, arm.position]
-            angle[world] = log_rotation(rw[world] @ transpose(re[world]))
+            if np.any(world):
+                re = quat_to_mat(cur[world, arm.quaternion], arm.order)
+                rw = quat_to_mat(tgt[world, arm.quaternion], arm.order)
+                position[world] = tgt[world, arm.position]
+                angle[world] = log_rotation(rw @ transpose(re))
             world_modes.append(world)
         else:
             world_modes.append(np.zeros(len(cur), dtype=bool))

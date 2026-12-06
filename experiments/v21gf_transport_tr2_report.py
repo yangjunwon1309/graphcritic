@@ -208,6 +208,7 @@ def render():
                   "- `v21gf_transport_learning.py:relabel` — scalar perturb scale을 raw 차원에 곱함 — 표준화 noise 후 raw 역변환.",
                   "- `v21gf_transport_tr2.py:task_regression` — skip-sampling이 마지막 demo에서 범위를 벗어남 — [0, demo_count−1) 추출 후 source demo 인덱스 건너뜀.",
                   "- `v21gf_task.py:goal` — world 목표를 delta로 저장한 뒤 현재 위치를 다시 뺌 — 목표 EE 절대 위치 저장 후 z에서 현재 위치를 한 번 뺌.",
+                  "- `v21gf_task.py:goal` — 일부 표본에서 world 모드 행이 0개 — 비어 있지 않을 때만 회전 로그를 계산.",
                   "- M1·M2·T1–T3 gate 파일은 `gates/`와 `diagnostics/` 아래에 저장."))
 
     section(lines, "9. 일반화된 호출")

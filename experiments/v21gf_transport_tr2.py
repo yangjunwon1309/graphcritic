@@ -196,7 +196,8 @@ def task_regression():
     rng_source, rng_target = np.random.default_rng(0), np.random.default_rng(1)
     source_rows = rng_source.integers(0, OFFLINE_ROWS, size=1000, dtype=np.int64)
     source_demo = np.searchsorted(offsets, source_rows, side="right")-1
-    target_demo = rng_target.integers(0, len(offsets)-1, size=len(source_rows))
+    demo_count = len(offsets) - 1
+    target_demo = rng_target.integers(0, demo_count - 1, size=len(source_rows))
     target_demo += (target_demo >= source_demo)
     target_rows = np.empty_like(source_rows)
     for i, d in enumerate(target_demo):

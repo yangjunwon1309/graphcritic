@@ -206,6 +206,7 @@ def render():
            for r,c in collect.items()))
     lines.extend(("", "- `v21gf_transport_data.py:calibration_tr2` — stats[`sigma_p`] 덮어쓰기 — `sigma_p_dim`, `perturb_scale` 분리.",
                   "- `v21gf_transport_learning.py:relabel` — scalar perturb scale을 raw 차원에 곱함 — 표준화 noise 후 raw 역변환.",
+                  "- `v21gf_transport_tr2.py:task_regression` — skip-sampling이 마지막 demo에서 범위를 벗어남 — [0, demo_count−1) 추출 후 source demo 인덱스 건너뜀.",
                   "- `v21gf_task.py:goal` — 먼 팔을 물체 기준으로 재기준화 — 10cm 초과 시 target EE world pose.",
                   "- M1·M2·T1–T3 gate 파일은 `gates/`와 `diagnostics/` 아래에 저장."))
 

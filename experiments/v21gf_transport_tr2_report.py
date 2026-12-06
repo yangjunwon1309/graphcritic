@@ -67,12 +67,24 @@ def render():
           ((repo, values["head"], values["expected"]) for repo,values in gate["submodule_heads"].items()))
     inhibit_path = logs / "sleep_inhibit.json"
     inhibit = load(inhibit_path) if inhibit_path.exists() else {}
-    lines.extend(("", f"- 절전 억제 방식 `{inhibit.get('method')}`, 시작 `{inhibit.get('inhibitor_started')}`, "
-                  f"절전 기록 수 `{inhibit.get('suspend_event_count')}`.",
+    lines.extend(("", f"- 절전 억제 방식 `{inhibit.get('method')}`, 실행기 시작 `{inhibit.get('run_started_at')}`, "
+                  f"재개 실행기 억제 시작 `{inhibit.get('resume_inhibitor_started_at')}`, 실제 suspend 진입 수 "
+                  f"`{inhibit.get('suspend_event_count')}`, 시스템 poweroff 기록 수 `{inhibit.get('poweroff_event_count')}`.",
+                  f"- suspend 검색 `{inhibit.get('strict_suspend_entry_search')}`.",
                   f"- 사용자 journal 오류 `{inhibit.get('journal_user_error')}`, 시스템 journal 오류 `{inhibit.get('journal_system_error')}`."))
+    for event in inhibit.get("poweroff_events", []):
+        lines.append(f"- 시스템 poweroff `{event.get('timestamp')}`, 다음 부팅 `{event.get('next_boot_at')}`, 중단 stage `{event.get('stage')}`.")
+    interrupted_path = logs / "interrupted_flow_eval_0_75000/interrupted.json"
+    if interrupted_path.exists():
+        interrupted = load(interrupted_path)
+        lines.append(f"- 중단 stage 재실행 기록: scope `{interrupted.get('systemd_scope_started_at')}`–`{interrupted.get('systemd_scope_stopped_at')}`, "
+                     f"wall `{interrupted.get('wall_seconds_from_scope_journal')}` s, MemoryMax `{interrupted.get('memory_max_bytes')}` bytes, "
+                     f"W `{interrupted.get('workers')}`, 종료 코드·PSS·RSS `{interrupted.get('exit_code')}` / "
+                     f"`{interrupted.get('pss_bytes')}` / `{interrupted.get('rss_bytes_record_only')}`.")
     smi_path = logs / "calibration.nvidia-smi.txt"
     if smi_path.exists():
-        lines.extend(("", "```text", smi_path.read_text(errors="replace").rstrip(), "```"))
+        smi_text = "\n".join(line.rstrip() for line in smi_path.read_text(errors="replace").splitlines())
+        lines.extend(("", "```text", smi_text, "```"))
     lines.extend(("", f"- 재사용 좌표 확인: 행동 차원 `{coord['robot_action_dims']}`, resolved controller `{coord['resolved_controllers']}`, "
                   f"관측 키 `{coord['evaluation_obs_keys']}`, ō_T 상태 경로 최대 차이 `{coord['raw_T_max']}`."))
     table(lines, ("재사용 quaternion", "xyzw 최대 차이", "wxyz 최대 차이"),
@@ -244,7 +256,14 @@ def render():
     max_worker_pss = max(item["maximum_pss_bytes"] for item in planner[0]["worker_memory"])
     lines.append(f"- W 예산: P0 작업자 최대 PSS `{max_worker_pss}` bytes, 작업자당 예산 `1200000000` bytes, `W=min(13, floor(0.8×MemoryMax/1200000000))`.")
     lines.extend(("", "### 실패한 시도", ""))
-    table(lines, headings, (resource_row(p) for p in sorted(logs.rglob("*.resources.json")) if load(p)["exit_code"] != 0))
+    failed_rows = [resource_row(p) for p in sorted(logs.rglob("*.resources.json")) if load(p)["exit_code"] != 0]
+    if interrupted_path.exists():
+        interrupted = load(interrupted_path)
+        failed_rows.append((f"{interrupted['stage']} (system poweroff; rerun completed)",
+                            interrupted.get("memory_max_bytes"), interrupted.get("workers"),
+                            interrupted.get("wall_seconds_from_scope_journal"), None, None, None,
+                            "not recorded", interrupted.get("gpu")))
+    table(lines, headings, failed_rows or [("없음", None, None, None, None, None, None, None, None)])
 
     section(lines, "11. 산출물·커밋")
     lines.append(f"- `{OUT.relative_to(ROOT)}`")

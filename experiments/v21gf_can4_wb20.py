@@ -246,7 +246,7 @@ class CandidateNeighborhood:
 
 
 def choose(neighborhood, inverse, flow, mode, observation, previous, stats, seed, decision, frame,
-           previous_action=None, goal_projection=None):
+           previous_action=None, goal_projection=None, inverse_z_ranges=None):
     import v21gf_data as data
     from v21gf_candidates import planner_decide
     tracker = PHASE_TRACKERS.get(int(seed))
@@ -283,7 +283,12 @@ def choose(neighborhood, inverse, flow, mode, observation, previous, stats, seed
         if mode == "1":
             target, projection_info = goal_projection.project_normalized(target, stats)
     raw_action = np.asarray(inverse(np.r_[state_norm, target][None])[0], dtype=np.float64)
-    if goal_projection is None:
+    inverse_info = None
+    if inverse_z_ranges is not None:
+        from v21gf_multihorizon import action_diagnostics
+        inverse_info = action_diagnostics(target, raw_action, inverse_z_ranges, 8, 1)
+        action = np.clip(raw_action, -1.0, 1.0).astype(np.float32)
+    elif goal_projection is None:
         action = raw_action.astype(np.float32)
     else:
         saturation = np.abs(raw_action.reshape(5, 7)) > 1.0
@@ -307,7 +312,13 @@ def choose(neighborhood, inverse, flow, mode, observation, previous, stats, seed
         "old_phase_closed": old_phase_closed,
         "chunk_gripper_sign_changed": bool(np.any(np.sign(chunk[1:, 6]) != np.sign(chunk[:-1, 6]))),
     }
-    if goal_projection is not None:
+    if inverse_info is not None:
+        detail.update(inverse_info)
+        query_onew = neighborhood.query_new(observation)
+        detail["d_step"] = float(neighborhood.stats["kappa_new"] * np.linalg.norm(
+            np.asarray(query_onew, dtype=np.float64) -
+            np.asarray(neighborhood.new_norm[target_row], dtype=np.float64)))
+    elif goal_projection is not None:
         detail.update(projection_info)
         detail["g_theta_saturation_by_arm"] = [float(np.mean(saturation))]
     return action, detail
@@ -597,11 +608,15 @@ def relabel(round_id, runtime):
 
 
 def evaluate(round_id, mode, step, name, runtime, *, collect=False, seed_start=None,
-             goal_projection=None):
+             goal_projection=None, output_dir=None, inverse_predictor_override=None,
+             flow_predictor_override=None, inverse_z_ranges=None):
     online = runtime[2]
-    directory = OUT / name
+    directory = Path(output_dir) if output_dir is not None else OUT / name
     result = online.evaluate(round_id, mode, step, directory, collect=collect,
-                             collect_seed_start=seed_start, goal_projection=goal_projection)
+                             collect_seed_start=seed_start, goal_projection=goal_projection,
+                             inverse_predictor_override=inverse_predictor_override,
+                             flow_predictor_override=flow_predictor_override,
+                             inverse_z_ranges=inverse_z_ranges)
     episodes = jsonl(directory / "episodes.jsonl")
     result["episode_diagnostics"] = runtime[1]._episode_diagnostics(directory / "episodes.jsonl")
     result["D3"] = d3_from_episodes(episodes)

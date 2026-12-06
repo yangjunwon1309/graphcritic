@@ -25,7 +25,8 @@ def normalize_goal(raw_goal, stats, goal_projection=None):
 
 
 def eval_policy(round_id, mode, step=None, *, collect_round=None, goal_projection=None,
-                output_dir=None):
+                output_dir=None, inverse_predictor_override=None,
+                flow_predictor_override=None, inverse_z_ranges=None):
     from v21gf_transport_env import worker
     from v21oc_oracle_continuous_adv import WorkerPool, _jsonl_append, _jsonl_read
 
@@ -39,11 +40,15 @@ def eval_policy(round_id, mode, step=None, *, collect_round=None, goal_projectio
     seeds = list(range(start, start+50))
     remaining = sorted(set(seeds) - {e["seed"] for e in episodes})
     stats = load(OUT / "constants.json")
-    predict = inverse_predictor(round_id, clip=goal_projection is None)
-    flow = shared_flow().flow_predictor(round_id, step, 1) if mode == "flow" else None
+    predict = (inverse_predictor(round_id, clip=goal_projection is None)
+               if inverse_predictor_override is None else inverse_predictor_override)
+    flow = ((shared_flow().flow_predictor(round_id, step, 1)
+             if flow_predictor_override is None else flow_predictor_override)
+            if mode == "flow" else None)
     folder = data.graph_dir(round_id)
     table = table_for(round_id) if mode == "planner" else None
     raw = data.array(folder, "observations") if table is not None else None
+    neighbor_rows = data.array(folder, "neighbor_normalized") if table is not None else None
     offset, groups = ([data.array(folder, k) for k in ("offsets", "skill")] if table is not None else (None, None))
     histories = {seed: (np.empty((0, 14)), [False, False]) for seed in remaining}
     measure_flow = mode == "flow" and round_id == 0 and not collection
@@ -82,6 +87,9 @@ def eval_policy(round_id, mode, step=None, *, collect_round=None, goal_projectio
                                    "objects": refs.tolist(), "object_distance": distance.tolist(),
                                    "world_modes": world_modes.tolist(), "quality": group})
                     detail["query"] = q.tolist()
+                    if inverse_predictor_override is not None:
+                        detail["d_step"] = float(stats["kappa_T"] * np.linalg.norm(
+                            q.astype(np.float64) - neighbor_rows[target].astype(np.float64)))
                 else:
                     if measure_flow:
                         detail["query"] = data.normalize(
@@ -92,7 +100,11 @@ def eval_policy(round_id, mode, step=None, *, collect_round=None, goal_projectio
                     else:
                         projection_info = None
                 raw_action = predict(np.concatenate((ns, nz))[None])[0]
-                if goal_projection is None:
+                if inverse_predictor_override is not None:
+                    from v21gf_multihorizon import action_diagnostics
+                    detail.update(action_diagnostics(nz, raw_action, inverse_z_ranges, 8, 2))
+                    chunk = np.clip(raw_action.reshape(5, 14), -1.0, 1.0)
+                elif goal_projection is None:
                     chunk = raw_action.reshape(5, 14)
                 else:
                     saturation = np.abs(raw_action.reshape(5, 14)) > 1.0

@@ -13,11 +13,15 @@ TASK_DONE_HOOK = None
 
 
 def evaluate(round_id, mode, step, directory, *, collect=False, collect_seed_start=None,
-             goal_projection=None):
+             goal_projection=None, inverse_predictor_override=None,
+             flow_predictor_override=None, inverse_z_ranges=None):
     neighborhood = data.Neighborhood(round_id)
     stats = neighborhood.stats
-    inverse = learning.inverse_predictor(round_id, clip=goal_projection is None)
-    flow = learning.flow_predictor(round_id, step, int(mode)) if mode != "planner" else None
+    inverse = (learning.inverse_predictor(round_id, clip=goal_projection is None)
+               if inverse_predictor_override is None else inverse_predictor_override)
+    flow = ((learning.flow_predictor(round_id, step, int(mode))
+             if flow_predictor_override is None else flow_predictor_override)
+            if mode != "planner" else None)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "episodes.jsonl"
     rows = oc._jsonl_read(path)
@@ -46,9 +50,12 @@ def evaluate(round_id, mode, step, directory, *, collect=False, collect_seed_sta
                 _, _, request, _, seed, decision, frame, obs, previous = message[:9]
                 previous_action = message[9] if len(message) > 9 else None
                 try:
+                    choose_kwargs = {"previous_action": previous_action,
+                                     "goal_projection": goal_projection}
+                    if inverse_z_ranges is not None:
+                        choose_kwargs["inverse_z_ranges"] = inverse_z_ranges
                     action, detail = choose(neighborhood, inverse, flow, mode, obs, previous,
-                                            stats, seed, decision, frame, previous_action=previous_action,
-                                            goal_projection=goal_projection)
+                                            stats, seed, decision, frame, **choose_kwargs)
                     pool.replies[worker].put((request, "ok", action, detail))
                 except Exception as exc:
                     pool.replies[worker].put((request, "error", str(exc)))
@@ -99,7 +106,7 @@ def evaluate(round_id, mode, step, directory, *, collect=False, collect_seed_sta
 
 
 def choose(neighborhood, inverse, flow, mode, observation, previous, stats, seed, decision, frame,
-           previous_action=None, goal_projection=None):
+           previous_action=None, goal_projection=None, inverse_z_ranges=None):
     raw = data.state(observation, previous)
     norm = (raw - stats["mu_s"]) / stats["sigma_s"]
     rows, dist, energy, eligible = neighborhood.candidates(norm)
@@ -132,6 +139,15 @@ def choose(neighborhood, inverse, flow, mode, observation, previous, stats, seed
     action = inverse(np.r_[norm, target][None])[0]
     detail = {"frame": frame, "eligible": int(eligible.sum()), "velocity_ratio": fraction,
               "target_row": selected_row}
+    if inverse_z_ranges is not None:
+        from v21gf_multihorizon import action_diagnostics
+        detail.update(action_diagnostics(target, action, inverse_z_ranges, 8, 1))
+        action = np.clip(action, -1.0, 1.0)
+        if mode == "planner":
+            q_onew = neighborhood.query_new(observation)
+            detail["d_step"] = float(stats["kappa"] * np.linalg.norm(
+                np.asarray(q_onew, dtype=np.float64) -
+                np.asarray(neighborhood.new_norm[selected_row], dtype=np.float64)))
     if goal_projection is not None:
         saturation = np.abs(action.reshape(5, 7)) > 1.0
         detail["g_theta_saturation_by_arm"] = [float(np.mean(saturation))]

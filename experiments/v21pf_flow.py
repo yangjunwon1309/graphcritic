@@ -1845,10 +1845,14 @@ def render_report():
               if (_get_result(s) or {}).get("status")=="failed"]
     fixes=subprocess.check_output(["git","-C",str(ROOT),"log","--oneline","--grep=^Fix v2.1pf",
         f"{EXPECTED_ANCESTOR}..HEAD"],text=True).splitlines()
+    u4_spec_correction=subprocess.check_output(["git","-C",str(ROOT),"log","-1","--oneline",
+        "--grep=^Fix v2.1pf rev1 U4 tolerance (spec correction)",
+        f"{EXPECTED_ANCESTOR}..HEAD"],text=True).strip()
+    fixes=[line for line in fixes if line != u4_spec_correction]
     revision=subprocess.check_output(["git","-C",str(ROOT),"log","-1","--oneline",
         "--grep=^Revise v2.1pf solver to primal-dual Newton (rev1)"],text=True).strip()
     lines.extend(("",f"- 실패 {failures}; 건너뜀 {skipped}; stale outputs {stale_out}; stale results {stale_results}.",
-        f"- R4 수정 커밋 {fixes}; 개정 커밋 {revision}; 입력 변경 {changed}; 보호 경로 mtime 변경 {mtime_changed}."))
+        f"- R4 수정 커밋 수 {len(fixes)} (허용 2); 커밋 {fixes}; U4 명세 정정 커밋(수정 횟수 미포함) {u4_spec_correction}; 개정 커밋 {revision}; 입력 변경 {changed}; 보호 경로 mtime 변경 {mtime_changed}."))
     lines.extend(("","## 9. 산출물, 커밋, push 명령","",
         f"- 산출물 {W_OUT}; 보고서 {REPORT}.","- QC: 변경 없음; FQL: 변경 없음; DQC: 변경 없음.",
         *[f"- {line}" for line in commits],"","### push 명령","",

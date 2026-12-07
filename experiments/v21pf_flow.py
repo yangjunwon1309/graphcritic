@@ -44,8 +44,9 @@ FLOW_ACTION_DIM = 32
 FLOW_BATCH = 256
 FLOW_STEPS = 10
 PEAK_LR = 3e-4
-T_STEPS = 2000
-EPS = 1e-3
+PD_ITERATIONS = 60
+PD_SIGMA = 0.1
+EPS = 1e-6
 RHO = 0.01
 BETA = 1.0
 M_SAMPLES = 3
@@ -54,7 +55,7 @@ CONDITIONS = ((0.0, 0.0), (0.5, 0.0), (1.0, 0.0),
 FLOW_STEPS_BY_ROUND = {r: 100000 + 20000 * r for r in range(5)}
 E0_STEPS = (25000, 50000, 75000, 100000)
 LABEL_BLOCK = 4096
-SOLVE_BATCH = LABEL_BLOCK * len(CONDITIONS) * 4
+SOLVE_BATCH = 8192
 EXPECTED_ANCESTOR = "a487f1b"
 EXPECTED_CONSTANTS = "c71389d41ecc03172cdce6202763fe98aad662cbf548a03006b765d4f2a6f0ca"
 EXPECTED_RANGES = "17f27245b916eb8a6f0aed137b8b707075af36a0d5a3d960c38de9f5d6ed4fa6"
@@ -327,7 +328,8 @@ def input_gate():
         pf = {"kappa_T": float(stats["kappa_T"]), "tau_T": float(stats["tau_T"]),
               "kappa_z": kz, "kappa_z_excluded_d_le_1e-8": excluded, "pair_count": pair_count,
               "epsilon": EPS, "rho": RHO, "inverse_beta": 1.0/BETA, "M": M_SAMPLES,
-              "conditions": [list(x) for x in CONDITIONS], "T": T_STEPS, "solver_T": T_STEPS}
+              "conditions": [list(x) for x in CONDITIONS], "K": PD_ITERATIONS,
+              "centering_sigma": PD_SIGMA}
         write_json(W_OUT / "pf_constants.json", pf)
     try:
         import jax
@@ -347,95 +349,231 @@ def input_gate():
     return result
 
 
-_SOLVERS = {}
+_PD_KERNEL = None
 
 
-def _solver_for(iterations):
-    iterations = int(iterations)
-    if iterations in _SOLVERS: return _SOLVERS[iterations]
+def _project_simplex_jax(values, mask):
+    import jax.numpy as jnp
+    active = jnp.sum(mask.astype(jnp.int32), axis=-1)
+    ordered = jnp.sort(jnp.where(mask, values, -jnp.inf), axis=-1)[..., ::-1]
+    cumulative = jnp.cumsum(ordered, axis=-1)
+    ranks = jnp.arange(1, 17, dtype=values.dtype)
+    condition = (ordered - (cumulative - 1.0) / ranks > 0.0) & (active[..., None] >= ranks.astype(jnp.int32))
+    rho_idx = jnp.maximum(jnp.max(jnp.where(condition, ranks.astype(jnp.int32), 0), axis=-1), 1)
+    theta = (jnp.take_along_axis(cumulative, (rho_idx - 1)[..., None], axis=-1)[..., 0] - 1.0) / rho_idx
+    return jnp.where(mask, jnp.maximum(values - theta[..., None], 0.0), 0.0)
+
+
+def _pd_kernel():
+    global _PD_KERNEL
+    if _PD_KERNEL is not None:
+        return _PD_KERNEL
     import jax
     import jax.numpy as jnp
 
-    def objective(lam, ga, gz, lin, wz, kt, kz, rho, eps):
-        qa = jnp.maximum(jnp.einsum("bi,bij,bj->b", lam, ga, lam), 0.0)
-        qz = jnp.maximum(jnp.einsum("bi,bij,bj->b", lam, gz, lam), 0.0)
-        return (jnp.sum(lam * lin, axis=1) + kt*jnp.sqrt(qa + eps*eps)
-                + wz*kz*jnp.sqrt(qz + eps*eps) + 0.5*rho*jnp.sum(lam*lam, axis=1))
-
-    def project(v, mask):
-        active = jnp.sum(mask.astype(jnp.int32), axis=1)
-        ordered = jnp.sort(jnp.where(mask, v, -1e9), axis=1)[:, ::-1]
-        cumulative = jnp.cumsum(ordered, axis=1)
-        ranks = jnp.arange(1, 17, dtype=v.dtype)[None, :]
-        condition = (ordered - (cumulative - 1.0)/ranks > 0.0) & (active[:, None] >= ranks.astype(jnp.int32))
-        rho_idx = jnp.maximum(jnp.max(jnp.where(condition, jnp.broadcast_to(ranks, condition.shape), 0.0), axis=1), 1).astype(jnp.int32)
-        theta = (jnp.take_along_axis(cumulative, (rho_idx-1)[:, None], axis=1)[:, 0]-1.0)/rho_idx
-        return jnp.where(mask, jnp.maximum(v-theta[:, None], 0.0), 0.0)
-
     @jax.jit
-    def solve(ga, gz, lin, wz, mask, kt, kz, rho, eps):
-        diag_a = jnp.diagonal(ga, axis1=1, axis2=2)
-        diag_z = jnp.diagonal(gz, axis1=1, axis2=2)
-        vertex_values = (lin + kt*jnp.sqrt(jnp.maximum(diag_a, 0.0)+eps*eps)
-                         + wz[:, None]*kz*jnp.sqrt(jnp.maximum(diag_z, 0.0)+eps*eps) + 0.5*rho)
-        vertex_values = jnp.where(mask, vertex_values, jnp.inf)
-        chosen = jnp.argmin(vertex_values, axis=1)
-        x0 = jax.nn.one_hot(chosen, 16, dtype=ga.dtype)
-        start_value = objective(x0, ga, gz, lin, wz, kt, kz, rho, eps)
-        initial = (x0, x0, jnp.ones_like(wz), jnp.ones_like(wz), x0, start_value,
-                   jnp.zeros_like(chosen, dtype=jnp.int32))
+    def solve(ga, gz, lin, wz, mask, kt, kz, rho, eps, sigma):
+        dtype = jnp.float64
+        mask_f = mask.astype(dtype)
+        active_count = jnp.sum(mask_f, axis=1)
+        min_lin = jnp.min(jnp.where(mask, lin, jnp.inf), axis=1)
+        lin_shift = jnp.where(mask, lin - min_lin[:, None], 0.0)
+        max_lin = jnp.max(jnp.where(mask, lin_shift, 0.0), axis=1)
+        max_a = jnp.max(jnp.where(mask, jnp.diagonal(ga, axis1=1, axis2=2), 0.0), axis=1)
+        max_z = jnp.max(jnp.where(mask, jnp.diagonal(gz, axis1=1, axis2=2), 0.0), axis=1)
+        scale = (1.0 + max_lin + kt * jnp.sqrt(jnp.maximum(max_a, 0.0))
+                 + wz * kz * jnp.sqrt(jnp.maximum(max_z, 0.0)))
+        lin_s = lin_shift / scale[:, None]
+        kt_s = kt / scale
+        kz_s = kz / scale
+        rho_s = rho / scale
+        eye = jnp.eye(16, dtype=dtype)
+
+        def value_grad(lam):
+            ba = jnp.einsum("bij,b...j->b...i", ga, lam)
+            bz = jnp.einsum("bij,b...j->b...i", gz, lam)
+            qa = jnp.maximum(jnp.sum(lam * ba, axis=-1), 0.0)
+            qz = jnp.maximum(jnp.sum(lam * bz, axis=-1), 0.0)
+            ra = jnp.sqrt(qa + eps * eps)
+            rz = jnp.sqrt(qz + eps * eps)
+            extra = (1,) * (lam.ndim - 2)
+            lin_e = lin_s.reshape((lin_s.shape[0],) + extra + (16,))
+            kt_e = kt_s.reshape((kt_s.shape[0],) + extra)
+            kz_e = kz_s.reshape((kz_s.shape[0],) + extra)
+            rho_e = rho_s.reshape((rho_s.shape[0],) + extra)
+            wz_e = wz.reshape((wz.shape[0],) + extra)
+            grad = (lin_e + kt_e[..., None] * ba / ra[..., None]
+                    + (wz_e * kz_e)[..., None] * bz / rz[..., None] + rho_e[..., None] * lam)
+            return grad, ba, bz, ra, rz
+
+        def residual(lam, mu, nu):
+            grad, _, _, _, _ = value_grad(lam)
+            extra = (1,) * (lam.ndim - 2)
+            mask_e = mask.reshape((mask.shape[0],) + extra + (16,))
+            active_e = active_count.reshape((active_count.shape[0],) + extra)
+            nu_e = nu[..., None]
+            rd = jnp.where(mask_e, grad - mu + nu_e, 0.0)
+            rp = jnp.sum(lam, axis=-1) - 1.0
+            gap = jnp.sum(lam * mu, axis=-1) / active_e
+            rc = jnp.where(mask_e, lam * mu - sigma * gap[..., None], 0.0)
+            norm = jnp.sqrt(jnp.sum(rd * rd, axis=-1) + rp * rp + jnp.sum(rc * rc, axis=-1))
+            return rd, rp, rc, gap, norm
+
+        lam = mask_f / active_count[:, None]
+        mu = mask_f
+        nu = jnp.zeros((ga.shape[0],), dtype=dtype)
+        rd, rp, rc, gap, _ = residual(lam, mu, nu)
+        converged = (gap <= 1e-12) & (jnp.max(jnp.abs(rd), axis=1) <= 1e-10) & (jnp.abs(rp) <= 1e-12)
+        iterations = jnp.zeros((ga.shape[0],), dtype=jnp.int32)
 
         def body(step, carry):
-            x, y, t, lipschitz, best, best_value, best_step = carry
-            ya = jnp.einsum("bij,bj->bi", ga, y)
-            yz = jnp.einsum("bij,bj->bi", gz, y)
-            qa = jnp.maximum(jnp.sum(y*ya, axis=1), 0.0)
-            qz = jnp.maximum(jnp.sum(y*yz, axis=1), 0.0)
-            grad = (lin + kt*ya/jnp.sqrt(qa[:, None]+eps*eps)
-                    + (wz*kz)[:, None]*yz/jnp.sqrt(qz[:, None]+eps*eps) + rho*y)
-            candidate = project(y-grad/lipschitz[:, None], mask)
-            jy = objective(y, ga, gz, lin, wz, kt, kz, rho, eps)
-            jc = objective(candidate, ga, gz, lin, wz, kt, kz, rho, eps)
-            delta = candidate-y
-            rhs = jy + jnp.sum(grad*delta, axis=1) + 0.5*lipschitz*jnp.sum(delta*delta, axis=1) + 1e-7
-            accepted = jc <= rhs
-            jx = objective(x, ga, gz, lin, wz, kt, kz, rho, eps)
-            restart = accepted & (jc > jx)
-            next_t_raw = 0.5*(1.0+jnp.sqrt(1.0+4.0*t*t))
-            momentum = (t-1.0)/next_t_raw
-            extrapolated = candidate + momentum[:, None]*(candidate-x)
-            x_next = jnp.where(accepted[:, None], candidate, x)
-            y_candidate = jnp.where(restart[:, None], candidate, extrapolated)
-            y_next = jnp.where(accepted[:, None], y_candidate, y)
-            t_next = jnp.where(accepted, jnp.where(restart, 1.0, next_t_raw), t)
-            l_next = jnp.where(accepted, jnp.maximum(0.9*lipschitz, 1e-3), 2.0*lipschitz)
-            improve = accepted & (jc < best_value)
-            best_next = jnp.where(improve[:, None], candidate, best)
-            best_value_next = jnp.where(improve, jc, best_value)
-            best_step_next = jnp.where(improve, step+1, best_step)
-            return x_next, y_next, t_next, l_next, best_next, best_value_next, best_step_next
+            lam, mu, nu, converged, iterations = carry
+            grad, ba, bz, ra, rz = value_grad(lam)
+            qa = jnp.maximum(jnp.sum(lam * ba, axis=1), 0.0)
+            qz = jnp.maximum(jnp.sum(lam * bz, axis=1), 0.0)
+            hess_a = ga / ra[:, None, None] - (ba[:, :, None] * ba[:, None, :]) / ra[:, None, None]**3
+            hess_z = gz / rz[:, None, None] - (bz[:, :, None] * bz[:, None, :]) / rz[:, None, None]**3
+            hess = kt_s[:, None, None] * hess_a + (wz * kz_s)[:, None, None] * hess_z + rho_s[:, None, None] * eye
+            rd, rp, rc, gap, norm0 = residual(lam, mu, nu)
+            safe_lam = jnp.where(mask, lam, 1.0)
+            ratio = jnp.where(mask, mu / safe_lam, 0.0)
+            matrix = hess + jnp.eye(16, dtype=dtype)[None, :, :] * ratio[:, :, None]
+            pair_mask = mask[:, :, None] & mask[:, None, :]
+            matrix = jnp.where(pair_mask, matrix, 0.0) + jnp.eye(16, dtype=dtype)[None, :, :] * (~mask).astype(dtype)[:, :, None]
+            rhs = jnp.where(mask, -rd - rc / safe_lam, 0.0)
+            one = mask_f
+            # Congruence scaling preserves the Newton equations while keeping
+            # tiny-lambda coordinates from dominating the float64 Schur solve.
+            diagonal_scale = jnp.sqrt(jnp.maximum(jnp.diagonal(matrix, axis1=1, axis2=2),
+                                                   jnp.finfo(dtype).tiny))
+            matrix_scaled = matrix / diagonal_scale[:, :, None] / diagonal_scale[:, None, :]
+            rhs_scaled = rhs / diagonal_scale
+            one_scaled = one / diagonal_scale
+            solved_scaled = jnp.linalg.solve(matrix_scaled,
+                jnp.stack((rhs_scaled, one_scaled), axis=-1))
+            a = solved_scaled[:, :, 0] / diagonal_scale
+            b = solved_scaled[:, :, 1] / diagonal_scale
+            schur = jnp.sum(one * b, axis=1)
+            # Schur complement for sum(dlambda) = -r_p:
+            # sum(a) - sum(b) * dnu = -r_p.
+            dnu = (rp + jnp.sum(one * a, axis=1)) / schur
+            dlam = a - b * dnu[:, None]
+            dmu = jnp.where(mask, (-rc - mu * dlam) / safe_lam, 0.0)
+            denom_lam = jnp.where(dlam < 0.0, dlam, -1.0)
+            denom_mu = jnp.where(dmu < 0.0, dmu, -1.0)
+            ratio_lam = jnp.where(mask & (dlam < 0.0), -lam / denom_lam, jnp.inf)
+            ratio_mu = jnp.where(mask & (dmu < 0.0), -mu / denom_mu, jnp.inf)
+            step_p = jnp.minimum(1.0, 0.99 * jnp.min(ratio_lam, axis=1))
+            step_d = jnp.minimum(1.0, 0.99 * jnp.min(ratio_mu, axis=1))
+            step0 = jnp.minimum(step_p, step_d)
+            candidates = step0[:, None] * jnp.power(0.5, jnp.arange(20, dtype=dtype))[None, :]
+            lam_try = lam[:, None, :] + candidates[:, :, None] * dlam[:, None, :]
+            mu_try = mu[:, None, :] + candidates[:, :, None] * dmu[:, None, :]
+            nu_try = nu[:, None] + candidates * dnu[:, None]
+            _, _, _, _, norm_try = residual(lam_try, mu_try, nu_try)
+            acceptable = norm_try <= (1.0 - 0.01 * candidates) * norm0[:, None]
+            any_ok = jnp.any(acceptable, axis=1)
+            index = jnp.where(any_ok, jnp.argmax(acceptable.astype(jnp.int32), axis=1), 19)
+            step_size = jnp.take_along_axis(candidates, index[:, None], axis=1)[:, 0]
+            step_size = jnp.where(converged, 0.0, step_size)
+            next_lam = lam + step_size[:, None] * dlam
+            next_mu = mu + step_size[:, None] * dmu
+            next_nu = nu + step_size * dnu
+            next_lam = jnp.where(mask, next_lam, 0.0)
+            next_mu = jnp.where(mask, next_mu, 0.0)
+            rd1, rp1, rc1, gap1, _ = residual(next_lam, next_mu, next_nu)
+            done_now = (gap1 <= 1e-12) & (jnp.max(jnp.abs(rd1), axis=1) <= 1e-10) & (jnp.abs(rp1) <= 1e-12)
+            newly_done = (~converged) & done_now
+            next_iterations = jnp.where(newly_done, step + 1, iterations)
+            return next_lam, next_mu, next_nu, converged | done_now, next_iterations
 
-        _, _, _, last_l, best, best_value, best_step = jax.lax.fori_loop(0, iterations, body, initial)
-        return best, best_value, last_l, best_step, start_value
+        lam, mu, nu, converged, iterations = jax.lax.fori_loop(
+            0, PD_ITERATIONS, body, (lam, mu, nu, converged, iterations))
+        iterations = jnp.where(converged, iterations, PD_ITERATIONS)
+        lam_out = jnp.where(mask & (lam > 1e-10), lam, 0.0)
+        lam_out = lam_out / jnp.sum(lam_out, axis=1, keepdims=True)
+        diag_a = jnp.diagonal(ga, axis1=1, axis2=2)
+        diag_z = jnp.diagonal(gz, axis1=1, axis2=2)
+        vertices = (lin + kt * jnp.sqrt(jnp.maximum(diag_a, 0.0) + eps * eps)
+                    + wz[:, None] * kz * jnp.sqrt(jnp.maximum(diag_z, 0.0) + eps * eps) + 0.5 * rho)
+        chosen = jnp.argmin(jnp.where(mask, vertices, jnp.inf), axis=1)
+        vertex = jax.nn.one_hot(chosen, 16, dtype=dtype)
+        value_out = jnp.sum(lam_out * lin, axis=1) + kt * jnp.sqrt(
+            jnp.maximum(jnp.einsum("bi,bij,bj->b", lam_out, ga, lam_out), 0.0) + eps * eps)
+        value_out += wz * kz * jnp.sqrt(jnp.maximum(jnp.einsum("bi,bij,bj->b", lam_out, gz, lam_out), 0.0) + eps * eps)
+        value_out += 0.5 * rho * jnp.sum(lam_out * lam_out, axis=1)
+        vertex_value = jnp.sum(vertex * lin, axis=1) + kt * jnp.sqrt(jnp.maximum(jnp.diagonal(ga, axis1=1, axis2=2)[jnp.arange(ga.shape[0]), chosen], 0.0) + eps * eps)
+        vertex_value += wz * kz * jnp.sqrt(jnp.maximum(jnp.diagonal(gz, axis1=1, axis2=2)[jnp.arange(ga.shape[0]), chosen], 0.0) + eps * eps) + 0.5 * rho
+        fallback = value_out > vertex_value
+        lam_out = jnp.where(fallback[:, None], vertex, lam_out)
+        value_out = jnp.where(fallback, vertex_value, value_out)
+        grad_out, _, _, _, _ = value_grad(lam_out)
+        projected = _project_simplex_jax(lam_out - grad_out, mask)
+        pg_res = jnp.max(jnp.abs(lam_out - projected), axis=1)
+        return lam_out, value_out, iterations, converged, fallback, pg_res
 
-    _SOLVERS[iterations] = solve
-    return solve
+    _PD_KERNEL = solve
+    return _PD_KERNEL
 
 
-def solve_batch(ga, gz, lin, wz, mask, *, kappa_t, kappa_z, rho=RHO, eps=EPS, iterations=None):
+def solve_pd(ga, gz, lin, wz, mask, *, kappa_t, kappa_z, rho=RHO, eps=EPS, sigma=PD_SIGMA):
+    import jax
     import jax.numpy as jnp
-    count = T_STEPS if iterations is None else int(iterations)
-    arrays = [np.asarray(ga, dtype=np.float32), np.asarray(gz, dtype=np.float32),
-              np.asarray(lin, dtype=np.float32), np.asarray(wz, dtype=np.float32),
-              np.asarray(mask, dtype=bool)]
-    if arrays[0].ndim != 3 or arrays[0].shape[1:] != (16, 16):
-        raise ValueError(f"G_A must be [B,16,16], got {arrays[0].shape}")
-    if arrays[1].shape != arrays[0].shape or arrays[2].shape != arrays[0].shape[:1]+(16,) or arrays[3].shape != arrays[0].shape[:1] or arrays[4].shape != arrays[2].shape:
-        raise ValueError("solve_batch input shapes disagree")
-    if np.any(arrays[4].sum(axis=1) == 0): raise ValueError("simplex mask has an empty row")
-    result = _solver_for(count)(*(jnp.asarray(a) for a in arrays), np.float32(kappa_t), np.float32(kappa_z),
-                                np.float32(rho), np.float32(eps))
-    return tuple(np.asarray(x) for x in result)
+    if not jax.config.read("jax_enable_x64"):
+        raise RuntimeError("solve_pd requires jax_enable_x64=True before array creation")
+    values = [np.asarray(ga, np.float64), np.asarray(gz, np.float64), np.asarray(lin, np.float64),
+              np.asarray(wz, np.float64), np.asarray(mask, bool)]
+    if values[0].ndim != 3 or values[0].shape[1:] != (16, 16):
+        raise ValueError(f"G_A must be [B,16,16], got {values[0].shape}")
+    if values[1].shape != values[0].shape or values[2].shape != values[0].shape[:1] + (16,) or \
+       values[3].shape != values[0].shape[:1] or values[4].shape != values[2].shape:
+        raise ValueError("solve_pd input shapes disagree")
+    if np.any(values[4].sum(axis=1) == 0):
+        raise ValueError("simplex mask has an empty row")
+    outputs = [[] for _ in range(6)]
+    started = time.perf_counter()
+    for lo in range(0, len(values[2]), SOLVE_BATCH):
+        hi = min(lo + SOLVE_BATCH, len(values[2])); count = hi - lo
+        block = [v[lo:hi] for v in values]
+        if count < SOLVE_BATCH:
+            pad = SOLVE_BATCH - count
+            block[0] = np.pad(block[0], ((0,pad),(0,0),(0,0)))
+            block[1] = np.pad(block[1], ((0,pad),(0,0),(0,0)))
+            block[2] = np.pad(block[2], ((0,pad),(0,0)))
+            block[3] = np.pad(block[3], (0,pad))
+            mask_pad = np.zeros((pad,16), bool); mask_pad[:,0] = True
+            block[4] = np.concatenate((block[4],mask_pad),axis=0)
+        result = _pd_kernel()(*(jnp.asarray(x) for x in block), jnp.float64(kappa_t),
+                              jnp.float64(kappa_z), jnp.float64(rho), jnp.float64(eps), jnp.float64(sigma))
+        for bucket, array in zip(outputs, result[:6]):
+            bucket.append(np.asarray(array)[:count])
+    result = tuple(np.concatenate(bucket,axis=0) for bucket in outputs)
+    # Diagnostic elapsed time is intentionally kept outside the solver return tuple.
+    solve_pd.last_seconds = time.perf_counter() - started
+    return result
+
+
+def _enable_pd_x64():
+    import jax
+    jax.config.update("jax_enable_x64", True)
+
+
+def _project_simplex_numpy(values, mask):
+    values = np.asarray(values, dtype=np.float64)
+    mask = np.asarray(mask, dtype=bool)
+    indices = np.flatnonzero(mask)
+    result = np.zeros_like(values)
+    if not len(indices):
+        raise ValueError("simplex mask has no active entries")
+    active = values[indices]
+    ordered = np.sort(active)[::-1]
+    cumulative = np.cumsum(ordered)
+    ranks = np.arange(1, len(ordered) + 1, dtype=np.float64)
+    good = ordered - (cumulative - 1.0) / ranks > 0.0
+    rho = int(np.flatnonzero(good)[-1]) + 1
+    theta = (cumulative[rho - 1] - 1.0) / rho
+    result[indices] = np.maximum(active - theta, 0.0)
+    return result
 
 
 def _np_objective(lam, ga, gz, lin, wz, kt, kz, rho, eps):
@@ -449,11 +587,20 @@ def _np_gradient(lam, ga, gz, lin, wz, kt, kz, rho, eps):
             + wz*kz*(gz@lam)/math.sqrt(qz+eps*eps) + rho*lam)
 
 
+def _np_hessian(lam, ga, gz, wz, kt, kz, rho, eps):
+    ba = ga @ lam; bz = gz @ lam
+    qa = max(float(lam @ ba), 0.0); qz = max(float(lam @ bz), 0.0)
+    ra = math.sqrt(qa + eps*eps); rz = math.sqrt(qz + eps*eps)
+    return (kt*(ga/ra - np.outer(ba,ba)/(ra**3))
+            + wz*kz*(gz/rz - np.outer(bz,bz)/(rz**3)) + rho*np.eye(len(lam)))
+
+
 def _episode_ids(offsets, rows):
     return np.searchsorted(np.asarray(offsets), np.asarray(rows), side="right") - 1
 
 
 def _batched_goals(observation, rows1, rows2, closed, all_observations, stats):
+    """Vectorized raw goals and their frozen normalized coordinates."""
     import v21gf_transport_data as data
     from v21gf_task import TRANSPORT, goal
     count, width = rows1.shape
@@ -470,9 +617,14 @@ def _batched_goals(observation, rows1, rows2, closed, all_observations, stats):
 
 
 def _gram_rows(values, mask):
-    value = np.asarray(values, dtype=np.float32)
-    gram = np.einsum("bpd,bqd->bpq", value, value, optimize=True, dtype=np.float32)
+    v = np.asarray(values, dtype=np.float32)
+    gram = np.einsum("bpd,bqd->bpq", v, v, optimize=True, dtype=np.float32)
     return np.where(mask[:, :, None] & mask[:, None, :], gram, 0.0).astype(np.float32)
+
+
+def _absolute_targets(observation, zbar, stats):
+    raw = np.asarray(zbar, dtype=np.float64) * np.asarray(stats["sigma_z"], dtype=np.float64) + np.asarray(stats["mu_z"], dtype=np.float64)
+    return _to_abs(observation, raw)
 
 
 def make_labels(round_id):
@@ -565,7 +717,14 @@ def make_labels(round_id):
     ep=_episode_ids(offsets,row); starts=np.asarray(offsets)[ep]
     prev=row-5; safe_prev=np.maximum(prev,0)
     mprev=(row-starts>=5)&base_valid[safe_prev]
-    solver_jdiff,solver_l=[],[]
+    solver_records=[]
+    solver_elapsed=0.0
+    def solve_record(*args, **kwargs):
+        nonlocal solver_elapsed
+        result=solve_pd(*args, **kwargs)
+        solver_elapsed+=solve_pd.last_seconds
+        solver_records.append(tuple(np.asarray(value) for value in result[2:]))
+        return result
     for k,(alpha,eta) in enumerate(CONDITIONS):
         base=temps[0]; store=base["map_abs"][:,k,:]; store[:]=0.0
         if eta==0:
@@ -584,10 +743,9 @@ def make_labels(round_id):
                     zp[mp]=_from_abs(base["obs"][ids[mp]],prior,constants).astype(np.float32)
                 z1=np.asarray(base["z1"][ids]); mask=np.asarray(base["mask"][ids])
                 gz=_gram_rows(z1-zp[:,None,:],mask) if eta else np.zeros((len(ids),16,16),np.float32)
-                lam,jv,last_l,best_step,start_j=solve_batch(base["ga"][ids],gz,alpha*base["cost"][ids],
+                lam,jv,iters,converged,fallback,pg_res=solve_record(base["ga"][ids],gz,alpha*base["cost"][ids],
                     eta*mp.astype(np.float32),mask,kappa_t=pf["kappa_T"],kappa_z=pf["kappa_z"],
                     rho=pf["rho"],eps=pf["epsilon"])
-                solver_jdiff.append(np.asarray(jv-start_j,np.float32)); solver_l.append(np.asarray(last_l,np.float32))
                 z2bar=np.einsum("bp,bpd->bd",lam,base["z2"][ids],optimize=True)
                 z2raw=z2bar*np.asarray(constants["sigma_z"])+np.asarray(constants["mu_z"])
                 store[ids]=_to_abs(base["obs"][ids],z2raw)
@@ -646,7 +804,7 @@ def make_labels(round_id):
             eta=np.asarray([item[1] for item in CONDITIONS],np.float32)
             linear=alpha[None,:,None,None]*cost[:,None,None,:]+noise
             wz=eta[None,:,None]*mp[:,None,None]
-            lam,jval,last_l,best_step,start_j=solve_batch(
+            lam,jval,iters,converged,fallback,pg_res=solve_record(
                 np.broadcast_to(ga[:,None,None,:,:],(b,6,4,16,16)).reshape(-1,16,16),
                 gz,linear.reshape(-1,16),np.broadcast_to(wz,(b,6,4)).reshape(-1),
                 np.broadcast_to(mask[:,None,None,:],(b,6,4,16)).reshape(-1,16),
@@ -657,8 +815,6 @@ def make_labels(round_id):
             targets=np.concatenate((y1,y2),axis=-1).astype(np.float32)
             rows_out=v*n+ids
             output["targets"][rows_out]=targets
-            solver_jdiff.append(np.asarray(jval-start_j,np.float32))
-            solver_l.append(np.asarray(last_l,np.float32))
             other=np.asarray(a["other"][ids],bool)
             src_num=np.sqrt(np.maximum(np.einsum("bi,bij,bj->b",lam[:,0,0],ga,lam[:,0,0]),0.0))
             nearest=np.asarray(a["nearest"][ids],np.float32)
@@ -700,208 +856,26 @@ def make_labels(round_id):
     if goal_path_max>1e-5: raise RuntimeError(f"goal path roundtrip={goal_path_max}")
     for value in output.values(): value.flush()
     hashes={f"{key}.npy":sha(destination/f"{key}.npy") for key in output}
-    jdiff=np.concatenate(solver_jdiff) if solver_jdiff else np.asarray([0.0])
-    last_l=np.concatenate(solver_l) if solver_l else np.asarray([0.0])
+    solver_values=[np.concatenate([record[i] for record in solver_records]) for i in range(4)]
+    iterations_all,converged_all,fallback_all,pg_all=solver_values
+    solver_summary={
+        "iterations_p50_p99_max":[float(x) for x in np.percentile(iterations_all,[50,99])]+[int(np.max(iterations_all))],
+        "converged_fraction":float(np.mean(converged_all.astype(bool))),
+        "fallback_count":int(np.count_nonzero(fallback_all)),
+        "pg_res_p50_p99_max":[float(x) for x in np.percentile(pg_all,[50,99])]+[float(np.max(pg_all))],
+        "seconds":float(solver_elapsed),"problems":int(len(iterations_all))}
     summary={"round":r,"rows":capacity,"source_rows":n,"offline_rows":n0,
         "online_row_count":max(0,n-n0),
         "valid_by_variant":[int(np.count_nonzero(temps[v]["valid"])) for v in range(3)],
         "diagnostics":diagnostics,
-        "solver":{"J_minus_start_p50":float(np.percentile(jdiff,50)),
-                  "J_minus_start_max":float(np.max(jdiff)),
-                  "last_L_p50_p99":np.percentile(last_l,[50,99]).tolist(),
-                  "problems":int(len(jdiff))},
+        "solver":solver_summary,
         "goal_path_max":float(goal_path_max),"array_sha256":hashes,
-        "seconds":float(time.perf_counter()-started),"solver_T":T_STEPS}
+        "seconds":float(time.perf_counter()-started)}
     write_json(destination/"summary.json",summary)
     del temps
     shutil.rmtree(tmp,ignore_errors=True)
     print(f"labels round={r} complete seconds={summary['seconds']:.1f}",flush=True)
     return summary
-
-
-def _episode_ids(offsets, rows):
-    return np.searchsorted(np.asarray(offsets), np.asarray(rows), side="right") - 1
-
-
-def _batched_goals(observation, rows1, rows2, closed, all_observations, stats):
-    """Vectorized raw goals and their frozen normalized coordinates."""
-    import v21gf_transport_data as data
-    from v21gf_task import TRANSPORT, goal
-    count, width = rows1.shape
-    obs = np.broadcast_to(np.asarray(observation)[:, None, :], (count, width, OBS_DIM)).reshape(-1, OBS_DIM)
-    phase = np.broadcast_to(np.asarray(closed)[:, None, :], (count, width, 2)).reshape(-1, 2)
-    z1 = goal(TRANSPORT, obs, all_observations[np.asarray(rows1).reshape(-1)], phase,
-              reference_distance=0.10)[0]
-    z2 = goal(TRANSPORT, obs, all_observations[np.asarray(rows2).reshape(-1)], phase,
-              reference_distance=0.10)[0]
-    return (np.asarray(z1, dtype=np.float32).reshape(count, width, GOAL_DIM),
-            np.asarray(z2, dtype=np.float32).reshape(count, width, GOAL_DIM),
-            np.asarray(data.normalize(z1, stats, "z"), dtype=np.float32).reshape(count, width, GOAL_DIM),
-            np.asarray(data.normalize(z2, stats, "z"), dtype=np.float32).reshape(count, width, GOAL_DIM))
-
-
-def _gram_rows(values, mask):
-    v = np.asarray(values, dtype=np.float32)
-    gram = np.einsum("bpd,bqd->bpq", v, v, optimize=True, dtype=np.float32)
-    return np.where(mask[:, :, None] & mask[:, None, :], gram, 0.0).astype(np.float32)
-
-
-def _absolute_targets(observation, zbar, stats):
-    raw = np.asarray(zbar, dtype=np.float64) * np.asarray(stats["sigma_z"], dtype=np.float64) + np.asarray(stats["mu_z"], dtype=np.float64)
-    return _to_abs(observation, raw)
-
-
-def make_labels(round_id):
-    """Build posterior-MAP and perturb-and-MAP labels into float32 memmaps."""
-    import v21gf_transport as transport
-    import v21gf_transport_data as data
-    from v21gf_candidates import query_candidates
-    from v21gf_task import TRANSPORT, raw_state
-
-    transport, data, _, _ = _assert_workspace()
-    r = int(round_id)
-    folder = data.graph_dir(r)
-    destination = W_OUT / ("labels" if r == 0 else f"round_{r}/labels")
-    tmp = destination / "tmp"
-    tmp.mkdir(parents=True, exist_ok=True)
-    constants = read_json(W_OUT / "constants.json")
-    pf = read_json(W_OUT / "pf_constants.json")
-    stats = constants
-    observations, raw_s, normalized, phase, offsets = [data.array(folder, name) for name in
-        ("observations", "raw_s", "normalized", "phase", "offsets")]
-    n = len(observations)
-    n0 = len(data.array(data.graph_dir(0), "observations"))
-    table = transport.table_for(r)
-    if len(table) == 0:
-        raise RuntimeError(f"round {r} candidate table is empty")
-    # Fixed perturbation streams exactly match v21gf_tro.relabel_short_round.
-    mu_p = np.asarray(constants["mu_p"], dtype=np.float64)
-    sigma_p = np.asarray(constants["sigma_p_dim"], dtype=np.float64)
-    perturb_scale = float(constants["perturb_scale"])
-    rngs = [None, np.random.default_rng(0), np.random.default_rng(0)]
-    rngs[2].normal(0.0, perturb_scale, size=(n0, 39))
-    capacity = 3 * n
-    output = {
-        "states": data.allocate(destination, "states", (capacity, STATE_DIM)),
-        "source_ids": data.allocate(destination, "source_ids", (capacity, 2), "int32"),
-        "valid": data.allocate(destination, "valid", (capacity,), "bool"),
-        "mprev": data.allocate(destination, "mprev", (capacity,), "uint8"),
-        "zprev": data.allocate(destination, "zprev", (capacity, 6, GOAL_DIM)),
-        "targets": data.allocate(destination, "targets", (capacity, 6, 4, 2*GOAL_DIM)),
-        "lambda_stats": data.allocate(destination, "lambda_stats", (capacity, 6, 4, 3)),
-    }
-    # Candidate-query intermediates are disk backed; no 3N candidate tensor is resident.
-    tmp_arrays = {}
-    for variant in range(3):
-        specs = {"idx": ((n, 16), "int32"), "mask": ((n, 16), "bool"),
-                 "cost": ((n, 16), "float32"), "z1": ((n, 16, 16), "float32"),
-                 "z2": ((n, 16, 16), "float32"), "ga": ((n, 16, 16), "float32"),
-                 "obs": ((n, OBS_DIM), "float32"), "state": ((n, STATE_DIM), "float32"),
-                 "valid": ((n,), "bool"), "nearest": ((n,), "float32"),
-                 "other": ((n, 16), "bool"), "lam": ((n, 6, 16), "float32"),
-                 "map_target": ((n, 6, 32), "float32"), "map_abs": ((n, 6, 28), "float64")}
-        tmp_arrays[variant] = {key: np.lib.format.open_memmap(tmp / f"v{variant}_{key}.npy", mode="w+",
-                          dtype=dtype, shape=shape) for key, (shape, dtype) in specs.items()}
-
-    started = time.perf_counter()
-    for variant, rng in enumerate(rngs):
-        a = tmp_arrays[variant]
-        for lo in range(0, n, 4096):
-            hi = min(lo + 4096, n)
-            obs_block = np.asarray(observations[lo:hi], dtype=np.float64).copy()
-            if rng is not None:
-                p = (obs_block[:, :39] - mu_p) / sigma_p
-                p += rng.normal(0.0, perturb_scale, size=p.shape)
-                obs_block[:, :39] = p * sigma_p + mu_p
-                raw = raw_state(TRANSPORT, obs_block).astype(np.float32)
-                state = data.normalize(np.column_stack((raw, raw_s[lo:hi, 85:])), stats, "s")
-            else:
-                raw = np.asarray(raw_s[lo:hi, :85], dtype=np.float32)
-                state = np.asarray(normalized[lo:hi], dtype=np.float32)
-            query = data.normalize(raw, stats, "T")
-            result = query_candidates(query, table, stats["tau_T"], stats["kappa_T"])
-            positions = np.asarray(result.idx16, dtype=np.int64)
-            mask = np.asarray(result.in_E, dtype=bool)
-            candidate_rows = np.asarray(table.cand_index[positions], dtype=np.int64)
-            successor_rows = np.asarray(table.cand_succ_index[positions], dtype=np.int64)
-            future_rows = np.minimum(candidate_rows + 10,
-                np.asarray(offsets)[_episode_ids(offsets, candidate_rows)+1] - 1)
-            # Compute goals for valid candidates only, then scatter into zeroed blocks.
-            flat_mask = mask.reshape(-1)
-            valid_flat = np.flatnonzero(flat_mask)
-            z1n = np.zeros((len(flat_mask), GOAL_DIM), dtype=np.float32)
-            z2n = np.zeros_like(z1n)
-            if len(valid_flat):
-                qrow, pos = np.divmod(valid_flat, 16)
-                closed = np.asarray(phase[lo:hi])[qrow]
-                _, _, zn1, zn2 = _batched_goals(obs_block[qrow], successor_rows[qrow, pos][:, None],
-                    future_rows[qrow, pos][:, None], closed, observations, stats)
-                z1n[valid_flat] = zn1[:, 0]
-                z2n[valid_flat] = zn2[:, 0]
-            z1n = z1n.reshape(-1, 16, 16); z2n = z2n.reshape(-1, 16, 16)
-            actions = np.asarray(table.cand_onew[positions], dtype=np.float32)
-            d_action = actions - np.asarray(query, dtype=np.float32)[:, None, :]
-            ga = np.einsum("bpd,bqd->bpq", d_action, d_action, optimize=True, dtype=np.float32)
-            ga = np.where(mask[:, :, None] & mask[:, None, :], ga, 0.0)
-            nearest_demo = _episode_ids(offsets, candidate_rows[:, 0])
-            other = _episode_ids(offsets, candidate_rows) != nearest_demo[:, None]
-            a["idx"][lo:hi] = positions.astype(np.int32)
-            a["mask"][lo:hi] = mask
-            a["cost"][lo:hi] = np.where(mask, 5.0 + table.cand_C_succ[positions], 0.0).astype(np.float32)
-            a["z1"][lo:hi] = z1n; a["z2"][lo:hi] = z2n
-            a["ga"][lo:hi] = ga.astype(np.float32)
-            a["obs"][lo:hi] = obs_block.astype(np.float32)
-            a["state"][lo:hi] = state
-            a["valid"][lo:hi] = np.asarray(result.E_size) > 0
-            a["nearest"][lo:hi] = np.asarray(result.nearest_dist, dtype=np.float32)
-            a["other"][lo:hi] = other & mask
-        for value in a.values(): value.flush()
-        print(f"labels round={r} variant={variant} query_rows={n} elapsed={time.perf_counter()-started:.1f}s", flush=True)
-
-    base_valid = np.asarray(tmp_arrays[0]["valid"])
-    row_ids = np.arange(n, dtype=np.int64)
-    ep_ids = _episode_ids(offsets, row_ids)
-    episode_starts = np.asarray(offsets)[ep_ids]
-    prev_ids = row_ids - 5
-    has_prev = row_ids - episode_starts >= 5
-    safe_prev = np.maximum(prev_ids, 0)
-    mprev_base = has_prev & base_valid[safe_prev]
-    # Build the deterministic MAP absolute-goal chain for all six conditions.
-    for k, (alpha, eta) in enumerate(CONDITIONS):
-        a = tmp_arrays[0]
-        tstore = a["map_abs"][:, k, :]
-        tstore[:] = 0.0
-        if eta == 0.0:
-            groups = [np.flatnonzero(base_valid)]
-        else:
-            buckets = (row_ids - episode_starts) // 5
-            groups = [np.flatnonzero(base_valid & (buckets == b)) for b in range(int(buckets.max()) + 1)]
-        for group in groups:
-            for lo in range(0, len(group), LABEL_BLOCK):
-                ids = group[lo:lo+LABEL_BLOCK]
-                if not len(ids): continue
-                mm = mprev_base[ids]
-                if eta and np.any(mm):
-                    prev_abs = a["map_abs"][safe_prev[ids], k]
-                    zp = np.zeros((len(ids), GOAL_DIM), dtype=np.float32)
-                    zp[mm] = _from_abs(a["obs"][ids[mm]], prev_abs[mm], stats).astype(np.float32)
-                else:
-                    zp = np.zeros((len(ids), GOAL_DIM), dtype=np.float32)
-                z1 = np.asarray(a["z1"][ids]); mask = np.asarray(a["mask"][ids])
-                diff = z1 - zp[:, None, :]
-                gz = _gram_rows(diff, mask) if eta else np.zeros((len(ids), 16, 16), dtype=np.float32)
-                lam, jval, last_l, best_step, start_j = solve_batch(
-                    a["ga"][ids], gz, alpha*a["cost"][ids], eta*mm.astype(np.float32), mask,
-                    kappa_t=pf["kappa_T"], kappa_z=pf["kappa_z"], rho=pf["rho"], eps=pf["epsilon"])
-                z2bar = np.einsum("bp,bpd->bd", lam, a["z2"][ids], optimize=True)
-                tstore[ids] = _to_abs(a["obs"][ids], z2bar*np.asarray(stats["sigma_z"])+np.asarray(stats["mu_z"]))
-                a["lam"][ids, k] = lam
-                a["map_target"][ids, k] = np.concatenate((
-                    np.einsum("bp,bpd->bd", lam, a["z1"][ids], optimize=True), z2bar), axis=1)
-        tstore.flush()
-        print(f"labels round={r} MAP k={k} eta={eta:g}", flush=True)
-
-
 def _to_abs(observation, z):
     from scipy.spatial.transform import Rotation
     from v21gf_task import TRANSPORT, quat_to_mat
@@ -942,82 +916,102 @@ def _from_abs(observation, absolute, stats, *, normalize=True):
 
 def unit_tests():
     failures, metrics = [], {}
-    zero = np.zeros((1,16,16), dtype=np.float32)
-    mask = np.zeros((1,16), dtype=bool); mask[0,:3] = True
-    ga = zero.copy(); gz = zero.copy()
-    c = np.zeros((1,16), dtype=np.float32); c[0,:3] = [3,1,2]
-    lam, *_ = solve_batch(ga,gz,c,np.zeros(1),mask,kappa_t=0,kappa_z=0,rho=0)
-    metrics["U1"] = {"lambda": lam[0,:3].tolist(), "max_error": float(np.max(np.abs(lam[0,:3]-[0,1,0])))}
-    if metrics["U1"]["max_error"] > 1e-4: failures.append("U1")
-
     rng = np.random.default_rng(0)
-    A = rng.normal(size=(3,5)); q = 0.3*A[0]+0.7*A[1]; D = A-q
-    ga2 = np.zeros((1,16,16), dtype=np.float32); ga2[0,:3,:3] = D@D.T
-    c2 = np.zeros((1,16), dtype=np.float32); m2 = np.zeros((1,16), dtype=bool); m2[0,:3] = True
-    l2, *_ = solve_batch(ga2,zero,c2,np.zeros(1),m2,kappa_t=1,kappa_z=0,rho=0)
-    metrics["U2"] = {"lambda": l2[0,:3].tolist(), "max_error": float(np.max(np.abs(l2[0,:2]-[.3,.7]))),
-                      "third": float(l2[0,2])}
-    if metrics["U2"]["max_error"] > 1e-2 or l2[0,2] > 1e-2: failures.append("U2")
 
-    c3=rng.normal(size=(10000,16)).astype(np.float32)
-    g3=rng.gumbel(size=(10000,16)).astype(np.float32)
-    mask3=np.ones((10000,16),dtype=bool); lg_parts=[]
-    for lo in range(0,10000,256):
-        hi=min(lo+256,10000)
-        cp=c3[lo:hi]; gp=g3[lo:hi]
-        if len(cp)<256:
-            pad=256-len(cp)
-            cp=np.concatenate((cp,np.zeros((pad,16),np.float32)))
-            gp=np.concatenate((gp,np.zeros((pad,16),np.float32)))
-        value,*_=solve_batch(np.zeros((256,16,16),np.float32),np.zeros((256,16,16),np.float32),
-            cp+gp,np.zeros(256,np.float32),np.ones((256,16),bool),kappa_t=0,kappa_z=0,rho=0)
-        lg_parts.append(value[:hi-lo])
-    lg=np.concatenate(lg_parts,axis=0)
-    chosen=np.argmax(lg,axis=1); expected=np.argmin(c3+g3,axis=1)
-    agreement=float(np.mean(chosen==expected)); vertex=float(np.mean(np.max(lg,axis=1)>.999))
+    ga = np.zeros((1, 16, 16), np.float64); gz = np.zeros_like(ga)
+    mask = np.zeros((1, 16), bool); mask[0, :3] = True
+    lin = np.zeros((1, 16), np.float64); lin[0, :3] = (3.0, 1.0, 2.0)
+    l1, *_ = solve_pd(ga, gz, lin, np.zeros(1), mask, kappa_t=0, kappa_z=0, rho=0)
+    error1 = float(np.max(np.abs(l1[0, :3] - (0.0, 1.0, 0.0))))
+    metrics["U1"] = {"lambda": l1[0, :3].tolist(), "max_error": error1}
+    if error1 > 1e-8: failures.append("U1")
+
+    A = rng.normal(size=(3, 5)); q = 0.3*A[0] + 0.7*A[1]; D = A-q
+    ga2 = np.zeros((1, 16, 16), np.float64); ga2[0, :3, :3] = D @ D.T
+    m2 = np.zeros((1, 16), bool); m2[0, :3] = True
+    l2, *_ = solve_pd(ga2, gz, np.zeros((1, 16)), np.zeros(1), m2,
+                      kappa_t=1, kappa_z=0, rho=0)
+    error2 = float(np.max(np.abs(l2[0, :2] - (0.3, 0.7))))
+    metrics["U2"] = {"lambda": l2[0, :3].tolist(), "max_error": error2,
+                      "third": float(l2[0, 2])}
+    if error2 > 1e-4 or l2[0, 2] > 1e-4: failures.append("U2")
+
+    c3 = rng.normal(size=(10000, 16)); g3 = rng.gumbel(size=(10000, 16))
+    full_mask = np.ones((10000, 16), bool)
+    zeros3 = np.zeros((10000, 16, 16), np.float64)
+    l3, *_ = solve_pd(zeros3, zeros3, c3+g3, np.zeros(10000), full_mask,
+                      kappa_t=0, kappa_z=0, rho=0)
+    agreement = float(np.mean(np.argmax(l3, axis=1) == np.argmin(c3+g3, axis=1)))
+    vertex = float(np.mean(np.max(l3, axis=1) >= 1.0-1e-8))
     metrics["U3"] = {"agreement": agreement, "vertex_fraction": vertex}
-    if agreement < .999 or vertex < .999: failures.append("U3")
+    if agreement < 0.999 or vertex < 1.0: failures.append("U3")
 
-    b=1000; d1=rng.normal(size=(b,16,8)).astype(np.float32); d2=rng.normal(size=(b,16,8)).astype(np.float32)
-    ga4=np.einsum("bik,bjk->bij",d1,d1); gz4=np.einsum("bik,bjk->bij",d2,d2)
-    lin4=rng.normal(size=(b,16)).astype(np.float32); wz4=rng.random(b).astype(np.float32)
-    m4=rng.random((b,16))>.25
-    empty=np.flatnonzero(m4.sum(axis=1)==0); m4[empty,0]=True
-    l4,j4,_,_,start4=solve_batch(ga4,gz4,lin4,wz4,m4,kappa_t=1.3,kappa_z=.8,rho=RHO)
-    sums=np.abs(l4.sum(axis=1)-1); minlam=float(l4.min()); offmax=float(np.max(np.where(m4,0,l4)))
-    optimal=float(np.max(j4-start4)); metrics["U4"]={"sum_error_max":float(sums.max()),"lambda_min":minlam,
-        "mask_out_max":offmax,"J_minus_start_max":optimal}
-    if sums.max()>1e-5 or minlam < -1e-7 or offmax != 0 or optimal>1e-6: failures.append("U4")
+    b = 1000
+    da = rng.normal(size=(b, 16, 8)); dz = rng.normal(size=(b, 16, 8))
+    ga4 = np.einsum("bik,bjk->bij", da, da); gz4 = np.einsum("bik,bjk->bij", dz, dz)
+    lin4 = rng.normal(size=(b, 16)); wz4 = rng.random(b)
+    m4 = rng.random((b, 16)) > 0.25
+    empty = np.flatnonzero(m4.sum(axis=1) == 0); m4[empty, 0] = True
+    l4, j4, it4, cv4, fb4, pg4 = solve_pd(ga4, gz4, lin4, wz4, m4,
+                                           kappa_t=1.3, kappa_z=0.8, rho=RHO)
+    j_start = []
+    for i in range(b):
+        diagonal = lin4[i] + 1.3*np.sqrt(np.maximum(np.diag(ga4[i]), 0)+EPS**2)
+        diagonal += wz4[i]*0.8*np.sqrt(np.maximum(np.diag(gz4[i]), 0)+EPS**2)+0.5*RHO
+        vertex_id = int(np.flatnonzero(m4[i])[np.argmin(diagonal[m4[i]])])
+        onehot = np.zeros(16); onehot[vertex_id] = 1.0
+        j_start.append(_np_objective(onehot, ga4[i], gz4[i], lin4[i], wz4[i], 1.3, 0.8, RHO, EPS))
+    j_gap = j4 - np.asarray(j_start)
+    sum_error = np.abs(l4.sum(axis=1)-1.0)
+    mask_out = np.where(m4, 0.0, l4)
+    metrics["U4"] = {"sum_error_max": float(np.max(sum_error)), "lambda_min": float(np.min(l4)),
+        "mask_out_max": float(np.max(np.abs(mask_out))), "J_minus_start_max": float(np.max(j_gap)),
+        "pg_res_max": float(np.max(pg4)),"iterations_p50_p99_max":[float(x) for x in np.percentile(it4,[50,99])]+[int(np.max(it4))],
+        "converged_fraction":float(np.mean(cv4.astype(bool))),"fallback_count":int(np.count_nonzero(fb4))}
+    if (np.min(l4) < 0 or np.max(sum_error) > 1e-12 or np.max(np.abs(mask_out)) != 0 or
+        np.max(j_gap) > 1e-9 or np.max(pg4) > 1e-8): failures.append("U4")
 
     _assert_workspace()
-    constants_path=W_OUT/"constants.json" if (W_OUT/"constants.json").is_file() else TRK/"constants.json"
-    graph_path=W_OUT/"graph" if (W_OUT/"graph").exists() else TRG
-    stats=read_json(constants_path); obs=np.load(graph_path/"observations.npy",mmap_mode="r",allow_pickle=False)
-    ids=np.sort(rng.choice(len(obs),100,replace=False))
-    # Rotvec targets are sampled inside the principal logarithm chart so the
-    # absolute-pose roundtrip has a unique raw representation.
-    z=rng.normal(0.0,0.1,size=(100,16)); absolute=_to_abs(obs[ids],z)
-    back=_from_abs(obs[ids],absolute,stats,normalize=False)
-    max_roundtrip=float(np.max(np.abs(back-z)))
-    metrics["U5"]={"max_abs":max_roundtrip}
-    if max_roundtrip>1e-9: failures.append("U5")
+    constants_path = W_OUT/"constants.json" if (W_OUT/"constants.json").is_file() else TRK/"constants.json"
+    graph_path = W_OUT/"graph" if (W_OUT/"graph").exists() else TRG
+    stats = read_json(constants_path); obs = np.load(graph_path/"observations.npy", mmap_mode="r", allow_pickle=False)
+    ids = np.sort(rng.choice(len(obs), 100, replace=False))
+    z = rng.normal(0.0, 0.1, size=(100, 16)); absolute = _to_abs(obs[ids], z)
+    back = _from_abs(obs[ids], absolute, stats, normalize=False)
+    max_roundtrip = float(np.max(np.abs(back-z)))
+    metrics["U5"] = {"max_abs": max_roundtrip}
+    if max_roundtrip > 1e-9: failures.append("U5")
 
-    grad_errors=[]
+    gradient_errors=[]; hessian_errors=[]; h=1e-6
     for _ in range(10):
         da=rng.normal(size=(16,7)); dz=rng.normal(size=(16,5)); ga5=da@da.T; gz5=dz@dz.T
         ll=rng.dirichlet(np.ones(16)); linear=rng.normal(size=16); wzv=float(rng.random())
-        analytic=_np_gradient(ll,ga5,gz5,linear,wzv,1.2,.9,RHO,EPS)
-        numeric=np.empty(16); h=1e-6
+        analytic_g=_np_gradient(ll,ga5,gz5,linear,wzv,1.2,.9,RHO,EPS)
+        analytic_h=_np_hessian(ll,ga5,gz5,wzv,1.2,.9,RHO,EPS)
+        numeric_g=np.empty(16); numeric_h=np.empty((16,16))
         for j in range(16):
             plus=ll.copy(); minus=ll.copy(); plus[j]+=h; minus[j]-=h
-            numeric[j]=(_np_objective(plus,ga5,gz5,linear,wzv,1.2,.9,RHO,EPS)-
-                        _np_objective(minus,ga5,gz5,linear,wzv,1.2,.9,RHO,EPS))/(2*h)
-        grad_errors.append(float(np.linalg.norm(analytic-numeric)/max(np.linalg.norm(numeric),1e-12)))
-    grad_max=max(grad_errors); metrics["U6"]={"relative_error_max":grad_max,"values":grad_errors}
-    if grad_max>1e-4: failures.append("U6")
-    result={"unit":metrics,"failed_checks":failures}
-    if failures: raise RuntimeError(f"unit checks failed: {failures}; {metrics}")
-    return result
+            numeric_g[j]=(_np_objective(plus,ga5,gz5,linear,wzv,1.2,.9,RHO,EPS)-
+                          _np_objective(minus,ga5,gz5,linear,wzv,1.2,.9,RHO,EPS))/(2*h)
+            gp=_np_gradient(plus,ga5,gz5,linear,wzv,1.2,.9,RHO,EPS)
+            gm=_np_gradient(minus,ga5,gz5,linear,wzv,1.2,.9,RHO,EPS)
+            numeric_h[:,j]=(gp-gm)/(2*h)
+        gradient_errors.append(float(np.linalg.norm(analytic_g-numeric_g)/max(np.linalg.norm(analytic_g),1e-12)))
+        hessian_errors.append(float(np.linalg.norm(analytic_h-numeric_h)/max(np.linalg.norm(numeric_h),1e-12)))
+    metrics["U6"]={"gradient_relative_error_max":max(gradient_errors),
+        "hessian_relative_error_max":max(hessian_errors),"gradient_values":gradient_errors,"hessian_values":hessian_errors}
+    if max(gradient_errors)>1e-5 or max(hessian_errors)>1e-5: failures.append("U6")
+
+    d1=rng.normal(size=(100,16,6)); d2=rng.normal(size=(100,16,5))
+    ga7=np.einsum("bik,bjk->bij",d1,d1); gz7=np.einsum("bik,bjk->bij",d2,d2)
+    lin7=rng.normal(size=(100,16)); wz7=rng.random(100); mask7=rng.random((100,16))>.2
+    empty=np.flatnonzero(mask7.sum(axis=1)==0); mask7[empty,0]=True
+    base, *_=solve_pd(ga7,gz7,lin7,wz7,mask7,kappa_t=1.1,kappa_z=.7)
+    shifted, *_=solve_pd(ga7,gz7,lin7+7.0,wz7,mask7,kappa_t=1.1,kappa_z=.7)
+    shift_error=float(np.max(np.abs(base-shifted)))
+    metrics["U7"]={"lambda_max_abs_difference":shift_error}
+    if shift_error>1e-8: failures.append("U7")
+    return {"unit":metrics,"failed_checks":failures}
 
 
 def _flow_model():
@@ -1140,7 +1134,9 @@ def _reference_solver(ga,gz,lin,wz,mask,kappa_t,kappa_z,rho,eps):
     vertex=lin+kappa_t*np.sqrt(np.maximum(diagonal,0)+eps*eps)+wz*kappa_z*np.sqrt(np.maximum(diagonal_z,0)+eps*eps)+0.5*rho
     p=int(active[np.argmin(vertex[active])])
     start=np.zeros(16,np.float64); start[p]=1.0
-    if len(active)==1: return start, _np_objective(start,ga,gz,lin,wz,kappa_t,kappa_z,rho,eps), True
+    if len(active)==1:
+        value=_np_objective(start,ga,gz,lin,wz,kappa_t,kappa_z,rho,eps)
+        return start,value,True,0.0
     idx=active
     def fn(x):
         full=np.zeros(16,np.float64); full[idx]=x
@@ -1156,7 +1152,14 @@ def _reference_solver(ga,gz,lin,wz,mask,kappa_t,kappa_z,rho,eps):
     full=np.zeros(16,np.float64); full[idx]=np.clip(result.x,0.0,1.0)
     total=full.sum()
     if total>0: full/=total
-    return full,fn(full[idx]),bool(result.success)
+    value=_np_objective(full,ga,gz,lin,wz,kappa_t,kappa_z,rho,eps)
+    shifted=lin[active]-np.min(lin[active])
+    scale=(1.0+float(np.max(shifted))
+        +kappa_t*math.sqrt(max(float(np.max(np.diag(ga)[active])),0.0))
+        +wz*kappa_z*math.sqrt(max(float(np.max(np.diag(gz)[active])),0.0)))
+    grad_s=_np_gradient(full,ga,gz,lin,wz,kappa_t,kappa_z,rho,eps)/scale
+    pg=float(np.max(np.abs(full-_project_simplex_numpy(full-grad_s,mask))))
+    return full,value,bool(result.success),pg
 
 
 def _solver_data_check():
@@ -1195,71 +1198,84 @@ def _solver_data_check():
             payload.append((ga[j].copy(),z[j].copy(),c[j].copy(),mm[j].copy()))
             if len(selected)>=2000: break
     if len(selected)<2000: raise RuntimeError(f"only {len(selected)} valid solver rows found")
-    # Each row contributes the specified six conditions, with MAP and one Gumbel draw.
-    problems=[]; keys=[]
+    # The revised U table contains 4,000 total problems: 2,000 valid rows,
+    # one uniformly represented condition per row, and MAP plus one perturbation.
+    condition_ids=np.resize(np.arange(len(CONDITIONS),dtype=np.int32),len(payload))
+    rng.shuffle(condition_ids)
+    problems=[]; keys=[]; condition_counts=np.bincount(condition_ids,minlength=len(CONDITIONS))
     gumbel_streams={k:np.random.default_rng([0,0,k,1]) for k in range(6)}
-    for i,(ga,z,c,mask) in enumerate(payload):
-        for k,(alpha,eta) in enumerate(CONDITIONS):
-            for m in (0,1):
-                if m==0: g=np.zeros(16,np.float32)
-                else:
-                    u=gumbel_streams[k].uniform(1e-12,1.0,size=16)
-                    g=-np.log(-np.log(u)).astype(np.float32); g[~mask]=0
-                if eta:
-                    active=np.flatnonzero(mask)
-                    p=int(rng.choice(active))
-                    zp=z[p].astype(np.float64)+rng.normal(0,0.1,16)
-                    diff=z-zp[None,:]
-                    gz=diff@diff.T
-                    gz=np.where(mask[:,None]&mask[None,:],gz,0.0).astype(np.float32)
-                    wz=1.0
-                else:
-                    gz=np.zeros((16,16),np.float32); wz=0.0
-                problems.append((ga,gz,alpha*c+g,wz,mask.astype(bool)))
-                keys.append((i,k,m))
-    records=[]; passed_counts={}; deficits=[]; lambdadiff=[]; slsqp_fail=0
-    # Fixed padding to keep one compiled shape.
-    for lo in range(0,len(problems),256):
-        chunk=problems[lo:lo+256]; size=len(chunk)
-        ga=np.zeros((256,16,16),np.float32); gz=np.zeros_like(ga); lin=np.zeros((256,16),np.float32)
-        wz=np.zeros(256,np.float32); mask=np.zeros((256,16),bool); mask[:,0]=True
-        for j,(aa,zz,ll,ww,mm) in enumerate(chunk):
-            ga[j]=aa; gz[j]=zz; lin[j]=ll; wz[j]=ww; mask[j]=mm
-        lam,jv,_,_,_=solve_batch(ga,gz,lin,wz,mask,kappa_t=pf["kappa_T"],kappa_z=pf["kappa_z"],
-                                 rho=pf["rho"],eps=pf["epsilon"])
-        for j,(aa,zz,ll,ww,mm) in enumerate(chunk):
-            ref,refj,success=_reference_solver(aa.astype(np.float64),zz.astype(np.float64),
-                ll.astype(np.float64),float(ww),mm,pf["kappa_T"],pf["kappa_z"],pf["rho"],pf["epsilon"])
-            if not success: slsqp_fail+=1
-            deficits.append(float(jv[j]-refj))
-            lambdadiff.append(float(np.max(np.abs(lam[j]-ref))))
-    d=np.asarray(deficits); ld=np.asarray(lambdadiff)
-    fraction=float(np.mean(d<=1e-3))
-    return {"rows":len(selected),"problems":len(problems),"J_batch_minus_ref_le_1e-3_fraction":fraction,
-        "J_batch_minus_ref_max":float(np.max(d)),"J_batch_minus_ref_p50_p90":np.percentile(d,[50,90]).tolist(),
-        "lambda_abs_diff_p99":float(np.percentile(ld,99)),"slsqp_failed":slsqp_fail,
-        "seconds":float(time.perf_counter()-started),"T":T_STEPS}
+    for i,((ga,z,c,mask),k) in enumerate(zip(payload,condition_ids)):
+        alpha,eta=CONDITIONS[int(k)]
+        for m in (0,1):
+            g=np.zeros(16,np.float64)
+            if m:
+                u=gumbel_streams[int(k)].uniform(1e-12,1.0,size=16)
+                g=-np.log(-np.log(u)); g[~mask]=0.0
+            if eta:
+                active=np.flatnonzero(mask); p=int(rng.choice(active))
+                zp=z[p].astype(np.float64)+rng.normal(0.0,0.1,16)
+                diff=z.astype(np.float64)-zp[None,:]
+                gz=np.where(mask[:,None]&mask[None,:],diff@diff.T,0.0)
+                wz=1.0
+            else:
+                gz=np.zeros((16,16),np.float64); wz=0.0
+            problems.append((ga.astype(np.float64),gz,alpha*c.astype(np.float64)+g,wz,mask.astype(bool)))
+            keys.append((i,int(k),m))
+    if len(problems)!=4000: raise RuntimeError(f"expected 4,000 solver problems, got {len(problems)}")
+    arrays=[np.stack([problem[i] for problem in problems]) for i in range(5)]
+    lam,j_pd,iterations,converged,fallback,pg_pd=solve_pd(*arrays,
+        kappa_t=pf["kappa_T"],kappa_z=pf["kappa_z"],rho=pf["rho"],eps=pf["epsilon"])
+    pd_seconds=float(solve_pd.last_seconds)
+    reference_started=time.perf_counter()
+    refs=[]; ref_values=[]; ref_success=[]; ref_pg=[]
+    for aa,zz,ll,ww,mm in problems:
+        ref,refj,success,pg=_reference_solver(aa,zz,ll,float(ww),mm,
+            pf["kappa_T"],pf["kappa_z"],pf["rho"],pf["epsilon"])
+        refs.append(ref); ref_values.append(refj); ref_success.append(success); ref_pg.append(pg)
+    reference_seconds=time.perf_counter()-reference_started
+    refs=np.asarray(refs); ref_values=np.asarray(ref_values); ref_pg=np.asarray(ref_pg)
+    jdiff=np.asarray(j_pd,dtype=np.float64)-ref_values
+    lambda_diff=np.max(np.abs(np.asarray(lam,dtype=np.float64)-refs),axis=1)
+    j_fraction=float(np.mean(jdiff<=1e-6))
+    pg_fraction=float(np.mean(np.asarray(pg_pd)<=1e-6))
+    converged_fraction=float(np.mean(np.asarray(converged,dtype=bool)))
+    ref_good=ref_pg<=1e-6
+    metrics={"rows":len(selected),"problems":len(problems),
+        "condition_counts":condition_counts.tolist(),"MAP_and_perturb_per_condition":(condition_counts*2).tolist(),
+        "pg_res_le_1e-6_fraction":pg_fraction,
+        "J_pd_minus_J_ref_le_1e-6_fraction":j_fraction,
+        "J_pd_minus_J_ref_max":float(np.max(jdiff)),
+        "J_pd_minus_J_ref_p50_p99":np.percentile(jdiff,[50,99]).tolist(),
+        "converged_fraction":converged_fraction,"fallback_count":int(np.count_nonzero(fallback)),
+        "solve_pd_iterations_p50_p99_max":[float(x) for x in np.percentile(iterations,[50,99])]+[int(np.max(iterations))],
+        "solve_pd_pg_res_p50_p99_max":[float(x) for x in np.percentile(pg_pd,[50,99])]+[float(np.max(pg_pd))],
+        "SLSQP_pg_res_p50_p99_max":[float(x) for x in np.percentile(ref_pg,[50,99])]+[float(np.max(ref_pg))],
+        "lambda_abs_diff_p50_p99_max":[float(x) for x in np.percentile(lambda_diff,[50,99])]+[float(np.max(lambda_diff))],
+        "lambda_abs_diff_p99_SLSQP_pg_res_le_1e-6":float(np.percentile(lambda_diff[ref_good],99)) if np.any(ref_good) else None,
+        "SLSQP_converged_count":int(np.count_nonzero(ref_success)),"SLSQP_pg_good_count":int(np.count_nonzero(ref_good)),
+        "solve_pd_seconds":pd_seconds,"SLSQP_seconds":float(reference_seconds),
+        "seconds":float(time.perf_counter()-started)}
+    failed=[]
+    if pg_fraction<0.999: failed.append("pg_res_fraction")
+    if j_fraction<0.999 or float(np.max(jdiff))>1e-3: failed.append("objective_gap")
+    if converged_fraction<0.99 or np.count_nonzero(fallback)!=0: failed.append("convergence_or_fallback")
+    metrics["failed_checks"]=failed
+    return metrics
 
 
 def run_unit_stage():
-    global T_STEPS
     checks=W_OUT/"checks"; checks.mkdir(parents=True,exist_ok=True)
     unit=unit_tests()
+    result={"unit":unit["unit"],"failed_checks":list(unit["failed_checks"])}
+    if result["failed_checks"]:
+        write_json(checks/"unit.json",result)
+        return result
     comparison=_solver_data_check()
-    result={"unit":unit["unit"],"solver_comparison":comparison,"failed_checks":[]}
-    if (comparison["J_batch_minus_ref_le_1e-3_fraction"]<0.99 or
-        comparison["J_batch_minus_ref_max"]>1e-2 or comparison["lambda_abs_diff_p99"]>0.05):
-        if T_STEPS==2000:
-            T_STEPS=4000
-            pf=read_json(W_OUT/"pf_constants.json"); pf["solver_T"]=T_STEPS; write_json(W_OUT/"pf_constants.json",pf)
-            comparison=_solver_data_check(); result["solver_comparison_retry_T4000"]=comparison
-        if (comparison["J_batch_minus_ref_le_1e-3_fraction"]<0.99 or
-            comparison["J_batch_minus_ref_max"]>1e-2 or comparison["lambda_abs_diff_p99"]>0.05):
-            result["failed_checks"].append("solver_reference_comparison")
     result["solver_comparison"]=comparison
+    result["failed_checks"].extend(comparison["failed_checks"])
+    if comparison["failed_checks"]: result["failed_checks"].append("solver_reference_comparison")
     write_json(checks/"unit.json",result)
-    if result["failed_checks"]: raise RuntimeError(f"U solver check failed: {comparison}")
-    pf=read_json(W_OUT/"pf_constants.json"); pf["solver_T"]=T_STEPS; write_json(W_OUT/"pf_constants.json",pf)
+    if result["failed_checks"]: print(f"U checks failed: {result['failed_checks']}",flush=True)
     return result
 
 
@@ -1507,9 +1523,8 @@ def _artifact_hashes(stage):
 
 
 def run_stage(stage):
-    global T_STEPS
-    if (W_OUT/"pf_constants.json").is_file():
-        T_STEPS=int(read_json(W_OUT/"pf_constants.json").get("solver_T",T_STEPS))
+    if stage=="U" or re.fullmatch(r"L[0-4]",stage):
+        _enable_pd_x64()
     memory_max=int(os.environ.get("V21PF_MEMORY_MAX","0"))
     workers=max(1,int(os.environ.get("V21GF_WORKERS","1")))
     dependency=dependency_sha256(stage); gpu_requested=stage in GPU_STAGES
@@ -1575,15 +1590,6 @@ def run_stage(stage):
             result["error"]={"type":type(exc).__name__,"message":str(exc),"traceback":traceback.format_exc()}
             write_json(LOGS/f"{stage}.result.json",result)
             return 1
-    if stage=="report" and exit_code==0:
-        try:
-            result["result"]=render_report()
-            result["output_sha256"]={str(REPORT):sha(REPORT)} if REPORT.is_file() else {}
-            write_json(LOGS/f"{stage}.result.json",result)
-        except BaseException as exc:
-            result["exit_code"]=1; result["status"]="failed"
-            result["error"]={"type":type(exc).__name__,"message":str(exc),"traceback":traceback.format_exc()}
-            write_json(LOGS/f"{stage}.result.json",result); return 1
     print(json.dumps({"stage":stage,"status":result["status"],"exit_code":exit_code,
         "failed_checks":failed,"wall_time_seconds":wall,"MemoryMax":memory_max,"W":workers},sort_keys=True),flush=True)
     return int(exit_code)
@@ -1706,9 +1712,40 @@ def render_report():
         unit_path=W_OUT/"checks/unit.json"
         unit=read_json(unit_path) if unit_path.is_file() else {}
     _md_table(lines,("상수","값"),[(k,pf.get(k)) for k in ("kappa_T","tau_T","kappa_z",
-        "kappa_z_excluded_d_le_1e-8","epsilon","rho","inverse_beta","M","T","solver_T","conditions")])
+        "kappa_z_excluded_d_le_1e-8","epsilon","rho","inverse_beta","M","K","centering_sigma","conditions")])
     _md_table(lines,("시험","결과"),list(unit.get("unit",{}).items()))
-    _md_table(lines,("풀이 대조 항목","값"),list(unit.get("solver_comparison",{}).items()))
+    comparison=unit.get("solver_comparison",{})
+    pg_fraction=comparison.get("pg_res_le_1e-6_fraction")
+    j_fraction=comparison.get("J_pd_minus_J_ref_le_1e-6_fraction")
+    j_max=comparison.get("J_pd_minus_J_ref_max")
+    conv_fraction=comparison.get("converged_fraction")
+    fallback_count=comparison.get("fallback_count")
+    gate_rows=[
+        ("pg_res ≤ 1e-6 fraction",pg_fraction,0.999,pg_fraction is not None and pg_fraction>=0.999),
+        ("J_pd−J_ref ≤ 1e-6 fraction",j_fraction,0.999,j_fraction is not None and j_fraction>=0.999),
+        ("max(J_pd−J_ref)",j_max,"≤ 1e-3",j_max is not None and j_max<=1e-3),
+        ("converged fraction",conv_fraction,0.99,conv_fraction is not None and conv_fraction>=0.99),
+        ("fallback count",fallback_count,0,fallback_count==0)]
+    _md_table(lines,("U 데이터 게이트","값","기준","통과"),gate_rows)
+    record_only=[(key,value) for key,value in comparison.items()
+                 if key not in {"failed_checks","pg_res_le_1e-6_fraction",
+                    "J_pd_minus_J_ref_le_1e-6_fraction","J_pd_minus_J_ref_max",
+                    "converged_fraction","fallback_count"}]
+    _md_table(lines,("기록 항목","값"),record_only)
+    prior_checks=sorted(W_OUT.glob("checks.v0.*/unit.json"))
+    if prior_checks:
+        old=read_json(prior_checks[-1]); old_rows=[]
+        attempts=[]
+        if old.get("solver_comparison"): attempts.append(old["solver_comparison"])
+        if old.get("solver_comparison_retry_T4000"): attempts.append(old["solver_comparison_retry_T4000"])
+        for attempt in attempts:
+            old_rows.append((attempt.get("T"),attempt.get("problems"),
+                attempt.get("J_batch_minus_ref_le_1e-3_fraction"),
+                attempt.get("J_batch_minus_ref_max"),attempt.get("lambda_abs_diff_p99")))
+        lines.extend(("","### 개정 전 기록",f"- 파일 {prior_checks[-1]}."))
+        _md_table(lines,("시도 T","문제 수","J 차이 ≤ 1e-3 비율","J 차이 최대","λ 차이 p99"),old_rows)
+    else:
+        lines.extend(("","### 개정 전 기록","없음"))
     lines.extend(("","## 4. 라벨 진단",""))
     label_rows=[]
     for r in range(5):
@@ -1718,11 +1755,15 @@ def render_report():
             for split in ("offline","online"):
                 for k,cond in enumerate(CONDITIONS):
                     d=summary.get("diagnostics",{}).get(f"variant_{v}_{split}_k{k}")
+                    solver=summary.get("solver",{})
                     if d: label_rows.append((r,v,split,k,cond,d.get("valid_rows"),d.get("is_vertex_fraction"),
                         d.get("support_p50_p90"),d.get("other_demo_mass_mean"),d.get("source_ratio_p50"),
-                        d.get("ybar1_norm_p50_p90"),d.get("mprev_fraction")))
+                        d.get("ybar1_norm_p50_p90"),d.get("mprev_fraction"),
+                        solver.get("iterations_p50_p99_max"),solver.get("converged_fraction"),
+                        solver.get("fallback_count"),solver.get("pg_res_p50_p99_max"),solver.get("seconds")))
     _md_table(lines,("L round","변형","행 그룹","k","(alpha,eta)","valid","is_vertex","support p50/p90",
-        "other_demo_mass mean","source_ratio p50","norm ybar1 p50/p90","m_prev=1 비율"),label_rows)
+        "other_demo_mass mean","source_ratio p50","norm ybar1 p50/p90","m_prev=1 비율",
+        "PD 반복 p50/p99/max","PD converged","PD fallback 수","PD pg_res p50/p99/max","PD 초"),label_rows)
     lines.extend(("","## 5. Flow 학습",""))
     flow_rows=[]
     for r,stage in [(0,"F0"),(1,"F1"),(2,"F2"),(3,"F3"),(4,"F4")]:
@@ -1774,8 +1815,10 @@ def render_report():
               if (_get_result(s) or {}).get("status")=="failed"]
     fixes=subprocess.check_output(["git","-C",str(ROOT),"log","--oneline","--grep=^Fix v2.1pf",
         f"{EXPECTED_ANCESTOR}..HEAD"],text=True).splitlines()
+    revision=subprocess.check_output(["git","-C",str(ROOT),"log","-1","--oneline",
+        "--grep=^Revise v2.1pf solver to primal-dual Newton (rev1)"],text=True).strip()
     lines.extend(("",f"- 실패 {failures}; 건너뜀 {skipped}; stale outputs {stale_out}; stale results {stale_results}.",
-        f"- R4 수정 커밋 {fixes}; 입력 변경 {changed}; 보호 경로 mtime 변경 {mtime_changed}."))
+        f"- R4 수정 커밋 {fixes}; 개정 커밋 {revision}; 입력 변경 {changed}; 보호 경로 mtime 변경 {mtime_changed}."))
     lines.extend(("","## 9. 산출물, 커밋, push 명령","",
         f"- 산출물 {W_OUT}; 보고서 {REPORT}.","- QC: 변경 없음; FQL: 변경 없음; DQC: 변경 없음.",
         *[f"- {line}" for line in commits],"","### push 명령","",
@@ -1881,7 +1924,10 @@ def _cli():
         stage,rc,memory,workers,console=args.record_launch_failure
         record_launch_failure(stage,int(rc),int(memory),int(workers),console); return 0
     if args.stage=="unit":
-        print(json.dumps(unit_tests(),ensure_ascii=False,sort_keys=True)); return 0
+        _enable_pd_x64()
+        result=unit_tests()
+        print(json.dumps(result,ensure_ascii=False,sort_keys=True))
+        return 1 if result["failed_checks"] else 0
     stage=args.stage_option or args.stage
     if not stage or stage not in DEPENDS:
         parser.print_usage(sys.stderr); return 2

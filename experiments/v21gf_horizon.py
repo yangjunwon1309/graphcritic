@@ -612,7 +612,7 @@ def _can_eval(stage):
     runtime = can4.setup_runtime()
     runtime[2].WORKERS = can4.WORKERS
     predictor = horizon_predictor_from(task_out / "inverse", "can_wb20")
-    ranges = read_json(trk_out / "gates/z_ranges.json")["new"]
+    ranges = read_json(trk_out / "gates/z_ranges.json")
     builder = _horizon_input_builder(TASKS["can_wb20"]["K_task"])
     started = time.perf_counter()
     output_dir = task_out / "eval" / stage
@@ -902,7 +902,7 @@ def _transport_eval(stage, *, flow_step=None, horizon_inverse=False,
     transport.WORKERS = workers
     online.WORKERS = workers
     online.OUT = task_out
-    z_ranges = read_json(TRANSPORT_OUT / "gates/z_ranges.json")["new"]
+    z_ranges = read_json(TRANSPORT_OUT / "gates/z_ranges.json")
 
     if flow_step is not None:
         if flow_predictor_override is None:

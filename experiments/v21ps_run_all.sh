@@ -6,7 +6,8 @@ PY="$ROOT/.pixi/envs/bench/bin/python"
 DRIVER="$ROOT/experiments/v21ps.py"
 PS_DIR="$ROOT/outputs/robomimic/v21pf/transport_mh300/ps"
 LOGS="$ROOT/outputs/robomimic/v21pf/logs_ps"
-STAGES=(PS_L PS_F PS_E_25000 PS_E_50000 PS_E_75000 PS_E_100000 PS_report)
+STAGES=(PS_L PS_F PS_E_25000 PS_E_50000 PS_E_75000 PS_E_100000 PS_report \
+        PM_L PM_F PM_E_25000 PM_E_50000 PM_E_75000 PM_E_100000 PM_report)
 
 cd "$ROOT"
 
@@ -57,6 +58,23 @@ artifact_present() {
             [[ -f "$PS_DIR/eval/E_$step/episodes.jsonl" && -f "$PS_DIR/eval/E_$step/summary.json" ]]
             ;;
         PS_report) [[ -f "$ROOT/docs/reports/v2.1ps_short_plambda_flow.md" ]] ;;
+        PM_L)
+            [[ -f "$PS_DIR/labels_mix/summary.json" && -f "$PS_DIR/labels_mix/states.npy" && \
+               -f "$PS_DIR/labels_mix/zhat.npy" && -f "$PS_DIR/labels_mix/mprev.npy" && \
+               -f "$PS_DIR/labels_mix/valid.npy" && -f "$PS_DIR/labels_mix/source_ids.npy" && \
+               -f "$PS_DIR/labels_mix/goals.npy" && -f "$PS_DIR/labels_mix/weights.npy" && \
+               -f "$PS_DIR/labels_mix/energy.npy" ]]
+            ;;
+        PM_F)
+            [[ -f "$PS_DIR/flow_mix/summary.json" && -f "$PS_DIR/flow_mix/training_state.msgpack" && \
+               -f "$PS_DIR/flow_mix/ema_25000.msgpack" && -f "$PS_DIR/flow_mix/ema_50000.msgpack" && \
+               -f "$PS_DIR/flow_mix/ema_75000.msgpack" && -f "$PS_DIR/flow_mix/ema_100000.msgpack" ]]
+            ;;
+        PM_E_*)
+            local step="${stage#PM_E_}"
+            [[ -f "$PS_DIR/eval_mix/E_$step/episodes.jsonl" && -f "$PS_DIR/eval_mix/E_$step/summary.json" ]]
+            ;;
+        PM_report) [[ -f "$ROOT/docs/reports/v2.1pm_unified_energy_flow.md" ]] ;;
         *) return 1 ;;
     esac
 }
@@ -70,8 +88,9 @@ is_completed() {
 
 prerequisites() {
     case "$1" in
-        PS_F) echo PS_L ;;
+        PS_F|PM_F) [[ "$1" == PS_F ]] && echo PS_L || echo PM_L ;;
         PS_E_*) echo PS_F ;;
+        PM_E_*) echo PM_F ;;
         *) : ;;
     esac
 }
@@ -85,7 +104,7 @@ memory_max_bytes() {
 
 workers_for() {
     local stage="$1" memory="$2"
-    if [[ "$stage" == PS_E_* ]]; then
+    if [[ "$stage" == PS_E_* || "$stage" == PM_E_* ]]; then
         awk -v m="$memory" 'BEGIN {w=int(0.8*m/1200000000); if(w<1) w=1; if(w>13) w=13; print w}'
     else
         echo 1
@@ -94,7 +113,7 @@ workers_for() {
 
 if ((DRY_RUN)); then
     for stage in "${STAGES[@]}"; do
-        if [[ "$stage" != PS_report ]] && is_completed "$stage"; then
+        if is_completed "$stage"; then
             echo "$stage: 완료(건너뜀)"
             continue
         fi
@@ -126,6 +145,20 @@ run_attempt() {
         mv "$result" "$LOGS/${stage}.result.previous.${timestamp}.json"
     fi
     echo "$stage: MemoryMax=$memory W=$workers log=$log"
+    if [[ "$stage" == PM_L || "$stage" == PM_F || "$stage" == PM_E_* ]]; then
+        {
+            echo "[$stage] GPU preflight: nvidia-smi"
+            nvidia-smi
+            echo "[$stage] compute processes (must be empty):"
+            nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader
+        } >"$log" 2>&1 || return 76
+        local compute_apps
+        compute_apps="$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader)" || return 76
+        if [[ -n "$compute_apps" ]]; then
+            echo "[$stage] GPU compute processes already active: $compute_apps" | tee -a "$log" >&2
+            return 77
+        fi
+    fi
     local -a env_args=("XLA_PYTHON_CLIENT_PREALLOCATE=false"
         "V21PS_MEMORY_MAX=$memory" "V21PS_WORKERS=$workers")
     if [[ "$stage" == PS_F && "$flag_retry" == 0 ]]; then
@@ -136,10 +169,10 @@ run_attempt() {
 
     if [[ "$stage" == PS_F && "$flag_retry" == 1 ]]; then
         systemd-run --user --scope -p "MemoryMax=$memory" -- \
-            /usr/bin/time -v env -u XLA_FLAGS "${env_args[@]}" "$PY" "$DRIVER" "$stage" 2>&1 | tee "$log"
+            /usr/bin/time -v env -u XLA_FLAGS "${env_args[@]}" "$PY" "$DRIVER" "$stage" 2>&1 | tee -a "$log"
     else
         systemd-run --user --scope -p "MemoryMax=$memory" -- \
-            /usr/bin/time -v env "${env_args[@]}" "$PY" "$DRIVER" "$stage" 2>&1 | tee "$log"
+            /usr/bin/time -v env "${env_args[@]}" "$PY" "$DRIVER" "$stage" 2>&1 | tee -a "$log"
     fi
     rc=${PIPESTATUS[0]}
 
@@ -158,7 +191,7 @@ run_attempt() {
 }
 
 for stage in "${STAGES[@]}"; do
-    if [[ "$stage" != PS_report ]] && is_completed "$stage"; then
+    if is_completed "$stage"; then
         echo "$stage: 완료(건너뜀)"
         continue
     fi

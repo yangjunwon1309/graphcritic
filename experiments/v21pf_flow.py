@@ -1737,6 +1737,7 @@ def render_report():
     u4=unit.get("unit",{}).get("U4",{})
     lines.extend(("","### U4 절단 전·후 사영 기울기 잔차",""))
     _md_table(lines,("항목","값"),[
+        ("U4 판정 기준","절단 전 pg_res ≤ 1e-6 비율 ≥ 0.999"),
         ("절단 전 pg_res ≤ 1e-6 비율",u4.get("pg_res_pre_le_1e-6_fraction")),
         ("절단 전 pg_res p50/p99/최대",u4.get("pg_res_pre_p50_p99_max")),
         ("절단 후 pg_res p50/p99/최대",u4.get("pg_res_post_p50_p99_max")),
@@ -1750,12 +1751,20 @@ def render_report():
     j_max=comparison.get("J_pd_minus_J_ref_max")
     conv_fraction=comparison.get("converged_fraction")
     fallback_count=comparison.get("fallback_count")
-    gate_rows=[
-        ("절단 전 pg_res ≤ 1e-6 fraction",pg_fraction,0.999,pg_fraction is not None and pg_fraction>=0.999),
-        ("J_pd−J_ref ≤ 1e-6 fraction",j_fraction,0.999,j_fraction is not None and j_fraction>=0.999),
-        ("max(J_pd−J_ref)",j_max,"≤ 1e-3",j_max is not None and j_max<=1e-3),
-        ("converged fraction",conv_fraction,0.99,conv_fraction is not None and conv_fraction>=0.99),
-        ("fallback count",fallback_count,0,fallback_count==0)]
+    if comparison:
+        gate_rows=[
+            ("3.2(a) 절단 전 pg_res ≤ 1e-6 fraction",pg_fraction,0.999,pg_fraction is not None and pg_fraction>=0.999),
+            ("J_pd−J_ref ≤ 1e-6 fraction",j_fraction,0.999,j_fraction is not None and j_fraction>=0.999),
+            ("max(J_pd−J_ref)",j_max,"≤ 1e-3",j_max is not None and j_max<=1e-3),
+            ("converged fraction",conv_fraction,0.99,conv_fraction is not None and conv_fraction>=0.99),
+            ("fallback count",fallback_count,0,fallback_count==0)]
+    else:
+        gate_rows=[
+            ("3.2(a) 실제 데이터의 절단 전 pg_res ≤ 1e-6 fraction","미실행 (U4 실패)","≥ 0.999","미실행"),
+            ("J_pd−J_ref ≤ 1e-6 fraction","미실행 (U4 실패)","≥ 0.999","미실행"),
+            ("max(J_pd−J_ref)","미실행 (U4 실패)","≤ 1e-3","미실행"),
+            ("converged fraction","미실행 (U4 실패)","≥ 0.99","미실행"),
+            ("fallback count","미실행 (U4 실패)",0,"미실행")]
     _md_table(lines,("U 데이터 게이트","값","기준","통과"),gate_rows)
     record_only=[(key,value) for key,value in comparison.items()
                  if key not in {"failed_checks","pg_res_pre_le_1e-6_fraction",

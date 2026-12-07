@@ -565,7 +565,7 @@ def run_ps(step: int, workers: int):
                 action = np.asarray(predict(inverse_input)[0], dtype=np.float32)
                 chunk = action.reshape(5, 14)
                 out = (zbar < z_low) | (zbar > z_high)
-                detail = {"frame": int(frame), "decision": int(decision), "m": m,
+                detail = {"frame": int(frame), "decision": int(decision), "phase": list(closed), "m": m,
                     "zbar": zbar.astype(float).tolist(),
                     "coherence": float(np.linalg.norm(zbar - zhat)) if m else None,
                     "zbar_outside_old_by_arm": [bool(np.any(out[:8])), bool(np.any(out[8:]))]}

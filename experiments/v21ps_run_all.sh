@@ -134,7 +134,6 @@ run_attempt() {
         env_args+=("V21PS_DETERMINISTIC_FLAG_RETRIED=1")
     fi
 
-    set +e
     if [[ "$stage" == PS_F && "$flag_retry" == 1 ]]; then
         systemd-run --user --scope -p "MemoryMax=$memory" -- \
             /usr/bin/time -v env -u XLA_FLAGS "${env_args[@]}" "$PY" "$DRIVER" "$stage" 2>&1 | tee "$log"
@@ -143,7 +142,6 @@ run_attempt() {
             /usr/bin/time -v env "${env_args[@]}" "$PY" "$DRIVER" "$stage" 2>&1 | tee "$log"
     fi
     rc=${PIPESTATUS[0]}
-    set -e
 
     if [[ "$stage" == PS_F && "$flag_retry" == 0 && $rc -ne 0 ]] && \
        grep -Eiq '(unknown|unrecognized|invalid).{0,80}xla_gpu_deterministic_ops|xla_gpu_deterministic_ops.{0,80}(unknown|unrecognized|invalid)' "$log"; then
@@ -159,7 +157,6 @@ run_attempt() {
     return "$rc"
 }
 
-set -e
 for stage in "${STAGES[@]}"; do
     if [[ "$stage" != PS_report ]] && is_completed "$stage"; then
         echo "$stage: 완료(건너뜀)"
@@ -176,21 +173,15 @@ for stage in "${STAGES[@]}"; do
     fi
 
     if [[ "$stage" == PS_F ]]; then
-        set +e
         run_attempt "$stage" 0
         rc=$?
-        set -e
         if ((rc == 75)); then
-            set +e
             run_attempt "$stage" 1
             rc=$?
-            set -e
         fi
     else
-        set +e
         run_attempt "$stage" 0
         rc=$?
-        set -e
     fi
     if ((rc != 0)); then echo "$stage: 종료 코드 $rc" >&2; fi
 done

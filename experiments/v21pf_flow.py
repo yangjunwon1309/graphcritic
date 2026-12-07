@@ -2392,6 +2392,8 @@ def render_report():
     old_u_deps=old_u.get("dependency_sha256",{}); new_u_deps=new_u.get("dependency_sha256",{})
     u_dependency_changed_keys=sorted(k for k in set(old_u_deps)|set(new_u_deps)
                                      if old_u_deps.get(k)!=new_u_deps.get(k))
+    idempotency_commit=subprocess.check_output(["git","-C",str(ROOT),"log","-1","--format=%h",
+        "--grep=^Make v2.1pf S0 idempotent",f"{EXPECTED_ANCESTOR}..HEAD"],text=True).strip()
     lines.extend(("","### S0 재실행 및 stale 비교","",
         "- S0 입력 manifest의 31개 항목과 graph extra manifest의 해시 변경 키는 모두 `[]`이며, 보호 경로 mtime 변경도 `[]`이다. 이전·새 `pf_constants.json` SHA256은 같고 값 변경 키는 `[]`이다.",
         "- 이전 S0 준비 코드는 S0을 다시 실행할 때 입력·출력 내용이 같아도 모든 dependent 결과를 stale로 이동했다. U dependency 해시는 이전·새 값이 같고, 이번 stale 처리는 입력 값 변경으로 발생한 것이 아니다.",
@@ -2408,8 +2410,7 @@ def render_report():
         ("pf_constants SHA256",old_pf_hash,new_pf_hash,None),
         ("pf_constants 변경 키",None,None,[] if old_pf_hash and old_pf_hash==new_pf_hash else "old JSON unavailable"),
         ("U 입력 dependency SHA 변경 키",None,None,u_dependency_changed_keys),
-        ("S0 idempotency commit",None,subprocess.check_output(["git","-C",str(ROOT),"rev-parse","--short","HEAD"],text=True).strip(),
-            "Make v2.1pf S0 idempotent")])
+        ("S0 idempotency commit",None,idempotency_commit,"Make v2.1pf S0 idempotent")])
     stale_rows=[]
     for stage in ("L0","F0",*[f"E0_{step}" for step in E0_STEPS]):
         result_path=LOGS/f"{stage}.result.stale.{stale_stamp}.json" if stale_stamp else None

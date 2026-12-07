@@ -119,6 +119,18 @@ def write_json(path: Path, value):
     temporary.replace(path)
 
 
+def write_json_if_changed(path: Path, value):
+    path = Path(path)
+    payload = (json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file() and path.read_bytes() == payload:
+        return False
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_bytes(payload)
+    temporary.replace(path)
+    return True
+
+
 def _assert_workspace():
     import v21gf_transport as transport
     import v21gf_transport_data as data
@@ -322,7 +334,7 @@ def input_gate():
               "epsilon": EPS, "rho": RHO, "inverse_beta": 1.0/BETA, "M": M_SAMPLES,
               "conditions": [list(x) for x in CONDITIONS], "K": PD_ITERATIONS,
               "centering_sigma": PD_SIGMA}
-        write_json(W_OUT / "pf_constants.json", pf)
+        write_json_if_changed(W_OUT / "pf_constants.json", pf)
     try:
         import jax
         devices=[str(d) for d in jax.devices()]
@@ -335,9 +347,10 @@ def input_gate():
               "submodules": submodules, "setup": setup, "jax_devices":devices,
               "passed": not missing and not mismatches,
               "protected_mtime": _mtime_manifest(PROTECTED_ROOTS)}
-    write_json(LOGS / "S0_gate.json", result)
+    write_json_if_changed(LOGS / "S0_gate.json", result)
     if not result["passed"]: raise RuntimeError(f"S0 failed: missing={missing}; mismatches={mismatches}")
-    write_json(LOGS / "source_hashes_start.json", {"files": files, "protected_mtime": result["protected_mtime"]})
+    write_json_if_changed(LOGS / "source_hashes_start.json",
+                          {"files": files, "protected_mtime": result["protected_mtime"]})
     return result
 
 
@@ -2429,7 +2442,7 @@ def prepare_stage(stage):
         output=Path(stage_output(stage))
         if stage!="S0" and output.exists() and not output.is_symlink():
             output.rename(output.with_name(output.name+f".stale.{stamp}"))
-        for dependent in _dependents(stage):
+        for dependent in (() if stage == "S0" else _dependents(stage)):
             path=LOGS/f"{dependent}.result.json"
             if path.exists(): path.rename(LOGS/f"{dependent}.result.stale.{stamp}.json")
     return {"action":"run","stage":stage,"dependency_sha256":dependency_sha256(stage)}

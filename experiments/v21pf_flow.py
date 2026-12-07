@@ -558,7 +558,7 @@ def solve_pd(ga, gz, lin, wz, mask, *, kappa_t, kappa_z, rho=RHO, eps=EPS, sigma
     solve_pd.last_r_z_pre_cut = result[8]
     # Diagnostic elapsed time is intentionally kept outside the solver return tuple.
     solve_pd.last_seconds = time.perf_counter() - started
-    return result
+    return result[:6]
 
 
 def _enable_pd_x64():

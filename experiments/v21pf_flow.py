@@ -725,6 +725,7 @@ def _episode_ids(offsets, rows):
 
 def _batched_goals(observation, rows1, rows2, closed, all_observations, stats):
     """Vectorized raw goals and their frozen normalized coordinates."""
+    import v21gf_transport_data as data
     from v21gf_task import TRANSPORT, goal
     count, width = rows1.shape
     obs = np.broadcast_to(np.asarray(observation)[:, None, :], (count, width, OBS_DIM)).reshape(-1, OBS_DIM)

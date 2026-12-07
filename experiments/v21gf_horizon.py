@@ -777,10 +777,11 @@ def train_horizon_flow():
     _transport_workspace()
     data.GOAL_DIM = 17
     learning.data = data
-    states = data.array(task_out / "labels", "states")
-    weights = data.array(task_out / "labels", "weights")
-    goals = data.array(task_out / "labels", "goals")
-    rows = len(states)
+    label_dir = task_out / "labels"
+    rows = int(read_json(label_dir / "summary.json")["rows"])
+    states = data.array(label_dir, "states")[:rows]
+    weights = data.array(label_dir, "weights")[:rows]
+    goals = data.array(label_dir, "goals")[:rows]
     if goals.shape != (rows, 16, 17):
         raise ValueError(f"expected horizon labels [N,16,17], got {goals.shape}")
 
@@ -1382,6 +1383,8 @@ def render_report():
             continue
         for k, by_model in result.get("val_action_error_by_k", {}).items():
             for model_name, arms in by_model.items():
+                if not isinstance(arms, dict):
+                    continue
                 for arm, values in arms.items():
                     error_rows.append((task, k, arm, model_name,
                                        values.get("position_command_p50_p90"),

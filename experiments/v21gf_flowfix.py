@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -291,8 +292,8 @@ def relabel_short():
     from v21gf_task import TRANSPORT, goal, raw_state
 
     OUT.mkdir(parents=True, exist_ok=True)
-    transport.OUT = OUT
-    data.OUT = OUT
+    transport.OUT = TASK_OUT
+    data.OUT = TASK_OUT
     constants = read_json(TASK_OUT / "constants.json")
     kappa = float(constants["kappa_T"])
     perturb_scale = float(constants["perturb_scale"])
@@ -1115,6 +1116,14 @@ def render_report():
     r4_fixes = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline",
                                         "--grep=^Fix v2.1gf-trf", "cfa1e8839c484ca3f19593f25608cec60ef793be..HEAD"],
                                        text=True).splitlines()
+    run_log = LOGS / "run_all.console.log"
+    run_text = run_log.read_text(errors="replace") if run_log.is_file() else ""
+    last_run = run_text.rsplit("[RUN_BEGIN] ", 1)[-1]
+    rerun_stages = []
+    for line in last_run.splitlines():
+        match = re.match(r"\[([^]]+)\] MemoryMax=", line)
+        if match:
+            rerun_stages.append(match.group(1))
     lines.extend(("", "## 8. Outputs, commits and push command", "",
                   f"- Outputs `{OUT}`.", f"- Report `{REPORT}`.",
                   *[f"- `{item}`" for item in commits],
@@ -1123,8 +1132,13 @@ def render_report():
                   "```", "", "## 9. R4 code fixes and rerun stages", ""))
     if r4_fixes:
         lines.append("- Fix commits: " + "; ".join(f"`{item}`" for item in r4_fixes) + ".")
-        lines.append("- Failure: S0 constants SHA was checked against a fixed digest although the specification requires recording it only.")
-        lines.append("- Rerun: full `experiments/v21gf_trf_run_all.sh`; stages: " + ", ".join(STAGES) + ".")
+        fix_subjects = " ".join(r4_fixes)
+        if "S0" in fix_subjects:
+            lines.append("- S0 failure: constants SHA was checked against a fixed digest although the specification requires recording it only.")
+        if "S1" in fix_subjects:
+            lines.append("- S1 failure: label generation pointed transport/data workspace at the output root instead of the task output containing the graph symlink; runner error mode also stopped after a non-S0 failure.")
+        lines.append("- Rerun: full `experiments/v21gf_trf_run_all.sh`; launched stages: " +
+                     (", ".join(rerun_stages) if rerun_stages else "none recorded") + ".")
     else:
         lines.append("없음.")
     REPORT.parent.mkdir(parents=True, exist_ok=True)

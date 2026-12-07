@@ -31,6 +31,7 @@ elif [[ $# -ne 0 ]]; then
 fi
 
 mkdir -p "$LOGS"
+echo "[RUN_BEGIN] $(date +%Y-%m-%dT%H:%M:%S%z)"
 
 prerequisites() {
   case "$1" in
@@ -139,7 +140,6 @@ run_one() {
     V21GF_TRF_MEMORY_MAX="$memory_max" V21GF_TRF_W="$workers" \
     "$PY" "$PROGRAM" "$stage" 2>&1 | tee "$attempt_dir/console.log"
   rc=${PIPESTATUS[0]}
-  set -e
   result_path="$LOGS/$stage.result.json"
   if [[ "$rc" -eq 0 ]]; then
     rm -rf "$attempt_dir"

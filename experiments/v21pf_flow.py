@@ -1702,6 +1702,9 @@ def render_report():
     lines.extend(("","## 3. 상수와 풀이 확인",""))
     pf=read_json(W_OUT/"pf_constants.json") if (W_OUT/"pf_constants.json").is_file() else {}
     unit=(_get_result("U") or {}).get("result",{})
+    if not unit:
+        unit_path=W_OUT/"checks/unit.json"
+        unit=read_json(unit_path) if unit_path.is_file() else {}
     _md_table(lines,("상수","값"),[(k,pf.get(k)) for k in ("kappa_T","tau_T","kappa_z",
         "kappa_z_excluded_d_le_1e-8","epsilon","rho","inverse_beta","M","T","solver_T","conditions")])
     _md_table(lines,("시험","결과"),list(unit.get("unit",{}).items()))
@@ -1757,7 +1760,10 @@ def render_report():
         resources.append((stage,record.get("status"),record.get("exit_code"),record.get("MemoryMax"),
             record.get("W"),record.get("wall_time_seconds"),record.get("throughput"),record.get("throughput_unit"),
             record.get("max_process_tree_PSS_bytes"),record.get("max_process_tree_RSS_bytes"),record.get("GPU")))
-        if record.get("failed_checks"): checks.append((stage,record["failed_checks"]))
+        if record.get("failed_checks"):
+            checks.append((stage,record["failed_checks"]))
+        elif stage=="U" and unit.get("failed_checks"):
+            checks.append((stage,unit["failed_checks"]))
     _md_table(lines,("stage","status","exit","MemoryMax","W","wall s","throughput","unit","max PSS","max RSS","GPU"),resources)
     lines.extend(("","### failed_checks","")); _md_table(lines,("stage","failed_checks"),checks)
     stale_out=sorted(str(p.relative_to(OUT)) for p in OUT.rglob("*.stale.*"))

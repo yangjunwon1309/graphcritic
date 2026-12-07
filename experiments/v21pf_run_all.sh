@@ -16,7 +16,7 @@ if [[ $# -gt 0 ]]; then
   else echo "usage: v21pf_run_all.sh [--dry-run | --stage NAME]" >&2; exit 2; fi
 fi
 
-stages="S0 U L0 F0 E0_25000 E0_50000 E0_75000 E0_100000 collect_1 graph_1 table_1 L1 F1 E1 collect_2 graph_2 table_2 L2 F2 E2 collect_3 graph_3 table_3 L3 F3 E3 collect_4 graph_4 table_4 L4 F4 E4 report"
+stages="S0 U L0 F0 E0_25000 E0_50000 E0_75000 E0_100000 report"
 if [[ -n "$single_stage" ]]; then stages="$single_stage"; fi
 
 mkdir -p "$LOGS"

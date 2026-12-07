@@ -94,16 +94,6 @@ DEPENDS = {"S0": (), "U": ("S0",), "L0": ("U",), "F0": ("L0",)}
 for _step in E0_STEPS:
     DEPENDS[f"E0_{_step}"]=("F0",)
 GPU_STAGES = {"U", "L0", "F0", *[f"E0_{step}" for step in E0_STEPS]}
-for _r in range(1, 5):
-    _stages = [f"collect_{_r}", f"graph_{_r}", f"table_{_r}", f"L{_r}", f"F{_r}", f"E{_r}"]
-    STAGES.extend(_stages)
-    DEPENDS[f"collect_{_r}"] = ("F0",) if _r == 1 else (f"F{_r-1}",)
-    DEPENDS[f"graph_{_r}"] = (f"collect_{_r}",) if _r == 1 else (f"collect_{_r}", f"graph_{_r-1}")
-    DEPENDS[f"table_{_r}"] = (f"graph_{_r}",)
-    DEPENDS[f"L{_r}"] = (f"table_{_r}",)
-    DEPENDS[f"F{_r}"] = (f"L{_r}", "F0") if _r == 1 else (f"L{_r}", f"F{_r-1}")
-    DEPENDS[f"E{_r}"] = (f"F{_r}",)
-    GPU_STAGES.update({f"collect_{_r}", f"table_{_r}", f"L{_r}", f"F{_r}", f"E{_r}"})
 STAGES.append("report")
 DEPENDS["report"] = ("S0",)
 
@@ -2064,24 +2054,6 @@ def render_report():
         offline.append((step,value.get("successes"),value.get("success_rate"),value.get("success_length_p50"),
                         record.get("status") if record else "미실행"))
     _md_table(lines,("checkpoint","성공 수","성공률","성공 길이 p50","상태"),offline)
-    online_rows=[]; total_steps=0
-    base=_get_result("E0_100000"); baseval=(base or {}).get("result",{})
-    online_rows.append((0,"—",baseval.get("success_rate"),baseval.get("success_length_p50"),0,
-                        None,None,None,None,None))
-    for r in range(1,5):
-        c=_get_result(f"collect_{r}"); e=_get_result(f"E{r}"); g=_get_result(f"graph_{r}")
-        cv=(c or {}).get("result",{}); ev=(e or {}).get("result",{}); gv=(g or {}).get("result",{})
-        total_steps+=int(cv.get("env_step_sum",0)); bridges=gv.get("bridges",{})
-        online_rows.append((r,cv.get("success_rate"),ev.get("success_rate"),ev.get("success_length_p50"),
-            total_steps,gv.get("nodes"),bridges.get("online_offline"),bridges.get("online_same_episode"),
-            bridges.get("online_cross_episode"),gv.get("reachable_node_fraction")))
-    _md_table(lines,("round","수집 성공률","평가 성공률","평가 성공 길이 p50","누적 수집 env step","노드 수",
-        "bridge 온-오프","온-같은 episode","온-다른 episode","reachable 비율"),online_rows)
-    lines.extend(("","### 참조값","","| 항목 | 값 |","|---|---|",
-        "| v2.1gf-trf F1 25k/50k/75k/100k | 12 (516.5) / 42 (505) / 36 (455) / 40 (449) |",
-        "| v2.1gf-tro 평가 r0–r4 | 40 (449) / 32 (556) / 18 (512) / 16 (504.5) / 20 (508.5) |",
-        "| v2.1gf-tro 수집 r1–r4 | 30 / 24 / 14 / 24 |",
-        "| BC / GSR / 그래프 선택 N=32 | 43.6 (594.9) / 42.0 (463.2) / 40.0 (397.6) |"))
     lines.extend(("","## 3. 상수와 풀이 확인",""))
     pf=read_json(W_OUT/"pf_constants.json") if (W_OUT/"pf_constants.json").is_file() else {}
     unit=(_get_result("U") or {}).get("result",{})
@@ -2253,11 +2225,11 @@ def render_report():
         lines.extend(("","### 개정 전 기록","없음"))
     lines.extend(("","## 4. 라벨 진단",""))
     label_rows=[]
-    for r in range(5):
-        path=W_OUT/("labels" if r==0 else f"round_{r}/labels")/"summary.json"
+    for r in (0,):
+        path=W_OUT/"labels"/"summary.json"
         summary=read_json(path) if path.is_file() else {}
         for v in range(3):
-            for split in ("offline","online"):
+            for split in ("offline",):
                 for k,cond in enumerate(CONDITIONS):
                     d=summary.get("diagnostics",{}).get(f"variant_{v}_{split}_k{k}")
                     solver=summary.get("solver",{})
@@ -2277,8 +2249,8 @@ def render_report():
         "PD pg_res p50/p99/max","PD pg_res pre p50/p99/max","min(r_A,r_Z) ≤ 1e-4 수","PD 초",
         "λ 안정성 batch 수","배치 첫 256 dλ p99","배치 첫 256 dλ 최대","배치 첫 256 dJ 최대"),label_rows)
     disk_rows=[]
-    for r in range(5):
-        label_dir=W_OUT/("labels" if r==0 else f"round_{r}/labels")
+    for r in (0,):
+        label_dir=W_OUT/"labels"
         summary=read_json(label_dir/"summary.json") if (label_dir/"summary.json").is_file() else {}
         disk=summary.get("disk_space")
         if disk is None:
@@ -2287,15 +2259,74 @@ def render_report():
         if disk: disk_rows.append((f"L{r}",disk.get("free_before_bytes"),disk.get("removed_files"),
             disk.get("free_after_bytes"),disk.get("threshold_delete_bytes"),disk.get("threshold_fail_bytes")))
     _md_table(lines,("stage","free before bytes","deleted files","free after bytes","delete threshold","fail threshold"),disk_rows)
+    perf_paths=[p for p in W_OUT.glob("checks*/perf.json") if p.is_file()]
+    if perf_paths:
+        perf_path=max(perf_paths,key=lambda path:path.stat().st_mtime_ns)
+        perf=read_json(perf_path)
+        lines.extend(("","### L0 속도 프로파일","",f"- perf 파일 {perf_path}.",""))
+        backend_rows=[]
+        before=perf.get("solve_pd_backend_measurements_before_optimization",{})
+        for name,block in sorted(before.items()):
+            if not isinstance(block,dict) or "repeats" not in block: continue
+            backend_rows.append((f"{name} 전",block.get("jax_default_backend"),block.get("jax_devices"),
+                block.get("array_input_device"),[x.get("problems_per_second") for x in block["repeats"]],
+                [x.get("compile_events") for x in block["repeats"]],
+                block.get("jax_log_compiles_recompilations_after_repeat1")))
+        after=perf.get("gpu_post_optimization",{})
+        if after:
+            backend_rows.append(("GPU 후",after.get("jax_default_backend"),after.get("jax_devices"),
+                after.get("array_input_device"),[x.get("problems_per_second") for x in after.get("repeats",[])],
+                [x.get("compile_events") for x in after.get("repeats",[])],
+                after.get("jax_log_compiles_recompilations_after_repeat1")))
+        _md_table(lines,("백엔드","default_backend","device","입력 배열 device","문제/초 반복 1–3",
+            "compile 이벤트 반복 1–3","반복 1 이후 재컴파일 수"),backend_rows)
+        profile_rows=[]
+        for key,label in (("L0_first_20000_before_optimization","수정 전"),
+                          ("L0_first_20000_after_optimization","수정 후")):
+            block=perf.get(key,{})
+            timings=block.get("timings_seconds",{})
+            profile_rows.append((label,block.get("source_rows"),block.get("wall_time_seconds"),
+                timings.get("query_seconds"),timings.get("goal_seconds"),timings.get("from_abs_seconds"),
+                timings.get("to_abs_seconds"),timings.get("G_calculation_seconds"),
+                timings.get("solve_pd_direct_seconds"),timings.get("solve_pd_inside_lambda_stability_seconds"),
+                timings.get("lambda_stability_seconds"),timings.get("memmap_write_assignment_seconds"),
+                timings.get("memmap_flush_seconds"),timings.get("solver_precompile_seconds")))
+        _md_table(lines,("프로파일","행 수","wall s","query s","goal s","from_abs s","to_abs s","G s",
+            "solve_pd s","solve_pd stability s","λ 안정성 s","memmap assign s","flush s","precompile s"),
+            profile_rows)
+        equivalence=perf.get("numerical_equivalence",{})
+        target=perf.get("performance_targets",{})
+        actual_l0=_get_result("L0") or {}
+        actual_value=actual_l0.get("result",{})
+        _md_table(lines,("항목","값"),[
+            ("solve_pd 8,192문제/회 GPU warm 반복 최저 문제/초",
+                target.get("warm_GPU_solve_pd_min_of_repeats_2_3_problems_per_second")),
+            ("20,000행 solve_pd 직접 처리량 문제/초",
+                target.get("profile_direct_solver_effective_problems_per_second")),
+            ("solve_pd 목표 문제/초",target.get("minimum_problems_per_second")),
+            ("solve_pd 목표 통과",target.get("standalone_solve_pd_pass")),
+            ("20,000행 직접 처리량 통과",target.get("profile_direct_solver_pass")),
+            ("전체 L0 예상 wall s",perf.get("L0_full_projection",{}).get("projected_wall_time_seconds")),
+            ("전체 L0 예상 상한 s",perf.get("L0_full_projection",{}).get("limit_seconds")),
+            ("전체 L0 예상 통과",perf.get("L0_full_projection",{}).get("pass")),
+            ("현재 L0 wall s",actual_l0.get("wall_time_seconds")),
+            ("현재 L0 solve_pd 문제 수",actual_value.get("solve_pd_problem_count")),
+            ("현재 L0 λ 안정성 표본 수",actual_value.get("lambda_stability_problem_count")),
+            ("동일 1,000문제 λ 최대 차이",equivalence.get("max_abs_lambda_difference_before_vs_after")),
+            ("λ 최대 차이 기준",equivalence.get("limit")),
+            ("동일 1,000문제 λ 비교 통과",equivalence.get("pass")),
+            ("20,000행 라벨 배열 해시 동일",equivalence.get("first_20000_profile_label_array_sha256_equal")),
+            ("20,000행 λ 안정성 기록 동일",equivalence.get("first_20000_profile_lambda_stability_records_equal")),
+            ("수학 상수·solver 방정식 변경",perf.get("implementation",{}).get("math_constants_and_solver_equations_changed"))])
     lines.extend(("","## 5. Flow 학습",""))
     flow_rows=[]
-    for r,stage in [(0,"F0"),(1,"F1"),(2,"F2"),(3,"F3"),(4,"F4")]:
+    for r,stage in [(0,"F0")]:
         result=(_get_result(stage) or {}).get("result",{})
         for step,digest in sorted(result.get("checkpoints",{}).items(),key=lambda kv:int(kv[0])):
             flow_rows.append((r,int(step),digest,result.get("seconds"),result.get("mse_5k")))
     _md_table(lines,("round","checkpoint","SHA256","학습 초","MSE 5k 기록"),flow_rows)
     flow_path_rows=[]
-    for r,stage in [(0,"F0"),(1,"F1"),(2,"F2"),(3,"F3"),(4,"F4")]:
+    for r,stage in [(0,"F0")]:
         result=(_get_result(stage) or {}).get("result",{})
         for name,check in result.get("path_roundtrip_checks",{}).items():
             flow_path_rows.append((r,name,check.get("error"),check.get("scale"),check.get("limit"),
@@ -2303,8 +2334,6 @@ def render_report():
     _md_table(lines,("round","path","오차","배열 scale","허용치","최대 상대 비율","통과"),flow_path_rows)
     lines.extend(("","## 6. 결정 진단",""))
     episode_sources=[(f"E0_{s}",W_OUT/"eval"/f"E0_{s}/episodes.jsonl") for s in E0_STEPS]
-    episode_sources += [(f"E{r}",W_OUT/"eval"/f"E{r}/episodes.jsonl") for r in range(1,5)]
-    episode_sources += [(f"collect_{r}",W_OUT/f"round_{r}/collection/episodes.jsonl") for r in range(1,5)]
     diagnostic_rows=[]
     for stage,path in episode_sources: diagnostic_rows.extend(_decision_rows(stage,path))
     _md_table(lines,("stage","결과","frame","결정 수","old 밖 전체","arm0","arm1",

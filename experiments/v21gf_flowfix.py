@@ -77,7 +77,6 @@ EXPECTED_CANDIDATES = {
     "cand_onew.npy": "209bd269eee690566ed5b5945ae043261a770ebea115b35fbe39b8b06b1a256d",
     "cand_succ_index.npy": "608b9f006e3e62c482f607574761de2e96a9f2c63518ffcf5f348fb1b001b9e2",
 }
-EXPECTED_CONSTANTS = "f6466fd8cd95603500229031fdaaabbb861a602058226fc3d239249af35f0e6d"
 
 
 def sha(path: Path) -> str:
@@ -192,9 +191,6 @@ def _input_gate():
         actual_kappa = float(constants.get("kappa_T", float("nan")))
         if round(actual_kappa, 10) != round(KAPPA, 10):
             mismatches["kappa_T"] = {"expected_10dp": round(KAPPA, 10), "actual": actual_kappa}
-    if files.get("constants", {}).get("sha256") != EXPECTED_CONSTANTS:
-        mismatches["constants_sha256"] = {"expected": EXPECTED_CONSTANTS,
-                                            "actual": files.get("constants", {}).get("sha256")}
     ranges = read_json(RANGES_SOURCE) if RANGES_SOURCE.is_file() else {}
     if not {"old", "new"}.issubset(ranges):
         mismatches["z_ranges_keys"] = {"expected": ["old", "new"], "actual": sorted(ranges)}
@@ -1116,12 +1112,21 @@ def render_report():
                   "- GPU stage nvidia-smi results: " + str({p.name: p.read_text(errors="replace")[-500:]
                                                             for p in sorted(LOGS.glob("*.nvidia-smi.txt"))})))
 
+    r4_fixes = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline",
+                                        "--grep=^Fix v2.1gf-trf", "cfa1e8839c484ca3f19593f25608cec60ef793be..HEAD"],
+                                       text=True).splitlines()
     lines.extend(("", "## 8. Outputs, commits and push command", "",
                   f"- Outputs `{OUT}`.", f"- Report `{REPORT}`.",
                   *[f"- `{item}`" for item in commits],
                   "- QC: 변경 없음; FQL: 변경 없음; DQC: 변경 없음.", "", "### push 명령", "", "```bash",
                   "cd /home/yjw/graphcritic && git status -sb && git log --oneline origin/v2.1oc..HEAD && git push -u origin v2.1oc",
-                  "```", "", "## 9. R4 code fixes and rerun stages", "", "없음."))
+                  "```", "", "## 9. R4 code fixes and rerun stages", ""))
+    if r4_fixes:
+        lines.append("- Fix commits: " + "; ".join(f"`{item}`" for item in r4_fixes) + ".")
+        lines.append("- Failure: S0 constants SHA was checked against a fixed digest although the specification requires recording it only.")
+        lines.append("- Rerun: full `experiments/v21gf_trf_run_all.sh`; stages: " + ", ".join(STAGES) + ".")
+    else:
+        lines.append("없음.")
     REPORT.parent.mkdir(parents=True, exist_ok=True)
     REPORT.write_text("\n".join(lines) + "\n")
     return {"report": str(REPORT), "sha256": sha(REPORT), "input_changed": bool(changes),

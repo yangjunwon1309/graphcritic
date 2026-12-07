@@ -620,19 +620,31 @@ def lambda_stability(problems, K_use, K_ref=200, *, kappa_t, kappa_z, rho=RHO,
     """Compare the same problem batch at K_use and K_ref."""
     arrays=tuple(np.asarray(x) for x in problems)
     use=solve_pd(*arrays,kappa_t=kappa_t,kappa_z=kappa_z,rho=rho,eps=eps,sigma=sigma,K_use=K_use)
-    lam_use,j_use=use[:2]
+    lam_use,j_use,iterations_use,converged_use,_fallback_use,pg_post_use=use
+    pg_pre_use=np.asarray(solve_pd.last_pre_pg,dtype=np.float64).copy()
+    r_a_use=np.asarray(solve_pd.last_r_a_pre_cut,dtype=np.float64).copy()
+    r_z_use=np.asarray(solve_pd.last_r_z_pre_cut,dtype=np.float64).copy()
     reference=solve_pd(*arrays,kappa_t=kappa_t,kappa_z=kappa_z,rho=rho,eps=eps,sigma=sigma,K_use=K_ref)
     lam_ref,j_ref,iterations_ref,converged_ref,_fallback_ref,pg_post_ref=reference
     pg_pre_ref=np.asarray(solve_pd.last_pre_pg,dtype=np.float64).copy()
+    r_a_ref=np.asarray(solve_pd.last_r_a_pre_cut,dtype=np.float64).copy()
+    r_z_ref=np.asarray(solve_pd.last_r_z_pre_cut,dtype=np.float64).copy()
     d_lambda=np.max(np.abs(np.asarray(lam_use,dtype=np.float64)-np.asarray(lam_ref,dtype=np.float64)),axis=1)
     d_j=np.asarray(j_use,dtype=np.float64)-np.asarray(j_ref,dtype=np.float64)
     result={"K_use":int(K_use),"K_ref":int(K_ref),"problems":int(len(d_lambda)),
         "d_lambda_p50_p99_max":[float(x) for x in np.percentile(d_lambda,[50,99])]+[float(np.max(d_lambda))],
-        "d_lambda_le_1e-5_fraction":float(np.mean(d_lambda<=1e-5)),"dJ_max":float(np.max(d_j)),
+        "d_lambda_le_1e-5_fraction":float(np.mean(d_lambda<=1e-5)),
+        "d_lambda_le_1e-3_fraction":float(np.mean(d_lambda<=1e-3)),"dJ_max":float(np.max(d_j)),
+        "K_use_converged_fraction":float(np.mean(np.asarray(converged_use,dtype=bool))),
+        "K_use_iterations_p50_p99_max":[float(x) for x in np.percentile(iterations_use,[50,99])]+[int(np.max(iterations_use))],
+        "K_use_pg_res_pre_p50_p99_max":[float(x) for x in np.percentile(pg_pre_use,[50,99])]+[float(np.max(pg_pre_use))],
+        "K_use_pg_res_post_p50_p99_max":[float(x) for x in np.percentile(pg_post_use,[50,99])]+[float(np.max(pg_post_use))],
+        "K_use_min_r_A_or_r_Z_le_1e-4_count":int(np.count_nonzero((r_a_use<=1e-4)|(r_z_use<=1e-4))),
         "K_ref_converged_fraction":float(np.mean(np.asarray(converged_ref,dtype=bool))),
         "K_ref_iterations_p50_p99_max":[float(x) for x in np.percentile(iterations_ref,[50,99])]+[int(np.max(iterations_ref))],
         "K_ref_pg_res_pre_p50_p99_max":[float(x) for x in np.percentile(pg_pre_ref,[50,99])]+[float(np.max(pg_pre_ref))],
-        "K_ref_pg_res_post_p50_p99_max":[float(x) for x in np.percentile(pg_post_ref,[50,99])]+[float(np.max(pg_post_ref))]}
+        "K_ref_pg_res_post_p50_p99_max":[float(x) for x in np.percentile(pg_post_ref,[50,99])]+[float(np.max(pg_post_ref))],
+        "K_ref_min_r_A_or_r_Z_le_1e-4_count":int(np.count_nonzero((r_a_ref<=1e-4)|(r_z_ref<=1e-4)))}
     if return_vectors:
         result["_d_lambda_values"]=d_lambda
         result["_dJ_values"]=d_j
@@ -642,6 +654,11 @@ def lambda_stability(problems, K_use, K_ref=200, *, kappa_t, kappa_z, rho=RHO,
 def _lambda_stability_pass(result):
     return (result["d_lambda_le_1e-5_fraction"]>=0.999 and
             result["d_lambda_p50_p99_max"][2]<=1e-3 and result["dJ_max"]<=1e-8)
+
+
+def _data_lambda_stability_pass(result):
+    return (result["d_lambda_le_1e-3_fraction"]>=0.99 and
+            result["d_lambda_p50_p99_max"][2]<=1e-2 and result["dJ_max"]<=1e-3)
 
 
 def _episode_ids(offsets, rows):
@@ -1330,7 +1347,8 @@ def _solver_data_problem_arrays():
     if len(problems)!=4000: raise RuntimeError(f"expected 4,000 solver problems, got {len(problems)}")
     arrays=[np.stack([problem[i] for problem in problems]) for i in range(5)]
     meta={"rows":len(selected),"problems":len(problems),"condition_counts":condition_counts.tolist(),
-          "MAP_and_perturb_per_condition":(condition_counts*2).tolist(),"started":started}
+          "MAP_and_perturb_per_condition":(condition_counts*2).tolist(),
+          "seconds":float(time.perf_counter()-started)}
     _SOLVER_DATA_CACHE=(arrays,meta)
     return _SOLVER_DATA_CACHE
 
@@ -1341,6 +1359,8 @@ def _solver_data_check(arrays,meta,K_use):
     lam,j_pd,iterations,converged,fallback,pg_pd=solve_pd(*arrays,
         kappa_t=pf["kappa_T"],kappa_z=pf["kappa_z"],rho=pf["rho"],eps=pf["epsilon"],K_use=K_use)
     pg_pd_pre=np.asarray(solve_pd.last_pre_pg,dtype=np.float64)
+    r_a_pd=np.asarray(solve_pd.last_r_a_pre_cut,dtype=np.float64)
+    r_z_pd=np.asarray(solve_pd.last_r_z_pre_cut,dtype=np.float64)
     pd_seconds=float(solve_pd.last_seconds)
     reference_started=time.perf_counter()
     refs=[]; ref_values=[]; ref_success=[]; ref_pg=[]
@@ -1352,17 +1372,22 @@ def _solver_data_check(arrays,meta,K_use):
     refs=np.asarray(refs); ref_values=np.asarray(ref_values); ref_pg=np.asarray(ref_pg)
     jdiff=np.asarray(j_pd,dtype=np.float64)-ref_values
     lambda_diff=np.max(np.abs(np.asarray(lam,dtype=np.float64)-refs),axis=1)
-    j_fraction=float(np.mean(jdiff<=1e-6))
+    j_fraction=float(np.mean(jdiff<=1e-3))
+    j_better_fraction=float(np.mean(jdiff < -1e-6))
     pg_fraction=float(np.mean(pg_pd_pre<=1e-6))
     converged_fraction=float(np.mean(np.asarray(converged,dtype=bool)))
     ref_good=ref_pg<=1e-6
     metrics={"K_use":int(K_use),"rows":meta["rows"],"problems":meta["problems"],
         "condition_counts":meta["condition_counts"],"MAP_and_perturb_per_condition":meta["MAP_and_perturb_per_condition"],
+        "data_generation_seconds":meta.get("seconds"),
         "pg_res_pre_le_1e-6_fraction":pg_fraction,
-        "J_pd_minus_J_ref_le_1e-6_fraction":j_fraction,
+        "J_pd_minus_J_ref_le_1e-3_fraction":j_fraction,
+        "J_pd_lt_J_ref_minus_1e-6_fraction":j_better_fraction,
+        "J_pd_lt_J_ref_minus_1e-6_count":int(np.count_nonzero(jdiff < -1e-6)),
         "J_pd_minus_J_ref_max":float(np.max(jdiff)),
-        "J_pd_minus_J_ref_p50_p99":np.percentile(jdiff,[50,99]).tolist(),
+        "J_pd_minus_J_ref_p50_p99_max":[float(x) for x in np.percentile(jdiff,[50,99])]+[float(np.max(jdiff))],
         "converged_fraction":converged_fraction,"fallback_count":int(np.count_nonzero(fallback)),
+        "min_r_A_or_r_Z_le_1e-4_count":int(np.count_nonzero((r_a_pd<=1e-4)|(r_z_pd<=1e-4))),
         "solve_pd_iterations_p50_p99_max":[float(x) for x in np.percentile(iterations,[50,99])]+[int(np.max(iterations))],
         "solve_pd_pg_res_p50_p99_max":[float(x) for x in np.percentile(pg_pd,[50,99])]+[float(np.max(pg_pd))],
         "solve_pd_pg_res_pre_p50_p99_max":[float(x) for x in np.percentile(pg_pd_pre,[50,99])]+[float(np.max(pg_pd_pre))],
@@ -1370,10 +1395,12 @@ def _solver_data_check(arrays,meta,K_use):
         "lambda_abs_diff_p50_p99_max":[float(x) for x in np.percentile(lambda_diff,[50,99])]+[float(np.max(lambda_diff))],
         "lambda_abs_diff_p99_SLSQP_pg_res_le_1e-6":float(np.percentile(lambda_diff[ref_good],99)) if np.any(ref_good) else None,
         "SLSQP_converged_count":int(np.count_nonzero(ref_success)),"SLSQP_pg_good_count":int(np.count_nonzero(ref_good)),
+        "objective_gate_pass":bool(j_fraction>=0.999 and float(np.max(jdiff))<=1e-2),
+        "fallback_gate_pass":bool(np.count_nonzero(fallback)==0),
         "solve_pd_seconds":pd_seconds,"SLSQP_seconds":float(reference_seconds),
         "seconds":float(time.perf_counter()-started)}
     failed=[]
-    if j_fraction<0.999 or float(np.max(jdiff))>1e-3: failed.append("objective_gap")
+    if not metrics["objective_gate_pass"]: failed.append("objective_gap")
     if np.count_nonzero(fallback)!=0: failed.append("fallback")
     metrics["failed_checks"]=failed
     return metrics
@@ -1382,70 +1409,48 @@ def _solver_data_check(arrays,meta,K_use):
 def run_unit_stage():
     checks=W_OUT/"checks"; checks.mkdir(parents=True,exist_ok=True)
     K_initial=_configured_k()
-    unit_initial=unit_tests(K_initial)
-    attempts={str(K_initial):unit_initial}
-    non_retry=unit_initial["non_retry_failed_checks"]
-    result={"K_initial":K_initial,"unit_attempts":attempts,
-        "unit":unit_initial["unit"],"failed_checks":[]}
-    if non_retry and not unit_initial["retry_checks"]:
-        result["failed_checks"].extend(non_retry)
-        result["failed_checks"].append("unit_hard_conditions")
-        result["K_use"]=K_initial; result["K_selected"]=None
-        write_json(checks/"unit.json",result)
-        return result
-
+    if K_initial not in (60,120): raise ValueError(f"rev3 supports K=60 or K=120, got {K_initial}")
     arrays,meta=_solver_data_problem_arrays()
     constants=read_json(W_OUT/"pf_constants.json")
-    stability_initial=lambda_stability(arrays,K_initial,200,kappa_t=constants["kappa_T"],
-        kappa_z=constants["kappa_z"],rho=constants["rho"],eps=constants["epsilon"])
-    data_attempts={str(K_initial):{"lambda_stability":stability_initial}}
-    chosen_K=K_initial
-    initial_u4=unit_initial["unit"]["U4"]
-    retry_needed=(not initial_u4["lambda_stability_pass"] or not initial_u4["dJ_stability_pass"] or
-                  not _lambda_stability_pass(stability_initial))
-    result["data_gate_attempts"]=data_attempts
-    if retry_needed and K_initial==60:
-        K_retry=120
-        unit_retry=unit_tests(K_retry)
-        attempts[str(K_retry)]=unit_retry
-        stability_retry=lambda_stability(arrays,K_retry,200,kappa_t=constants["kappa_T"],
+    unit_attempts={}; data_attempts={}
+    def run_attempt(k):
+        unit_result=unit_tests(k)
+        stability=lambda_stability(arrays,k,200,kappa_t=constants["kappa_T"],
             kappa_z=constants["kappa_z"],rho=constants["rho"],eps=constants["epsilon"])
-        data_attempts[str(K_retry)]={"lambda_stability":stability_retry}
-        result["data_gate_attempts"]=data_attempts
-        retry_ok=(not unit_retry["non_retry_failed_checks"] and
-                  unit_retry["unit"]["U4"]["lambda_stability_pass"] and
-                  unit_retry["unit"]["U4"]["dJ_stability_pass"] and
-                  _lambda_stability_pass(stability_retry))
-        if retry_ok:
-            chosen_K=K_retry
-            result["unit"]=unit_retry["unit"]
-        else:
-            result["failed_checks"].extend(unit_retry["non_retry_failed_checks"])
-            if not unit_retry["unit"]["U4"]["lambda_stability_pass"]: result["failed_checks"].append("U4_lambda_stability_K120")
-            if not unit_retry["unit"]["U4"]["dJ_stability_pass"]: result["failed_checks"].append("U4_dJ_stability_K120")
-            if not _lambda_stability_pass(stability_retry): result["failed_checks"].append("data_lambda_stability_K120")
-    elif retry_needed:
-        result["failed_checks"].append("lambda_stability_failed_at_K120")
+        comparison=_solver_data_check(arrays,meta,k)
+        a_pass=_data_lambda_stability_pass(stability)
+        b_pass=bool(comparison["objective_gate_pass"])
+        c_pass=bool(comparison["fallback_gate_pass"])
+        comparison["lambda_stability"]=stability
+        record={"K_use":int(k),"unit":unit_result,"lambda_stability":stability,
+            "solver_comparison":comparison,"gate_pass":{"a":a_pass,"b":b_pass,"c":c_pass},
+            "failed_checks":[]}
+        if unit_result["failed_checks"]: record["failed_checks"].append("U4_or_unit")
+        if not a_pass: record["failed_checks"].append("data_lambda_stability")
+        record["failed_checks"].extend(comparison["failed_checks"])
+        unit_attempts[str(k)]=unit_result
+        data_attempts[str(k)]=record
+        return record
 
-    if non_retry:
-        result["failed_checks"].extend(non_retry)
-        result["failed_checks"].append("unit_hard_conditions")
-    if result["failed_checks"]:
-        result["K_use"]=K_retry if retry_needed and K_initial==60 else K_initial
-        result["K_selected"]=None
-        write_json(checks/"unit.json",result)
-        return result
+    first=run_attempt(K_initial)
+    current_k=K_initial
+    current=first
+    overall_pass=not first["failed_checks"]
+    if not overall_pass and K_initial==60:
+        current_k=120
+        current=run_attempt(current_k)
+        overall_pass=not current["failed_checks"]
 
-    comparison=_solver_data_check(arrays,meta,chosen_K)
-    comparison["lambda_stability"]=data_attempts[str(chosen_K)]["lambda_stability"]
-    result["K_use"]=chosen_K
-    result["solver_comparison"]=comparison
-    result["failed_checks"].extend(comparison["failed_checks"])
-    if comparison["failed_checks"]: result["failed_checks"].append("solver_reference_comparison")
-    result["unit"]=attempts[str(chosen_K)]["unit"]
-    if not result["failed_checks"]:
-        pf_path=W_OUT/"pf_constants.json"; pf=read_json(pf_path); pf["K"]=chosen_K; write_json(pf_path,pf)
-        result["K_selected"]=chosen_K
+    result={"K_initial":K_initial,"K_use":current_k,"K_selected":current_k if overall_pass else None,
+        "unit_attempts":unit_attempts,"data_gate_attempts":data_attempts,
+        "data_sample":{"rows":meta["rows"],"problems":meta["problems"],
+            "condition_counts":meta["condition_counts"],
+            "MAP_and_perturb_per_condition":meta["MAP_and_perturb_per_condition"],
+            "generation_seconds":meta["seconds"]},
+        "unit":current["unit"]["unit"],"solver_comparison":current["solver_comparison"],
+        "failed_checks":[] if overall_pass else current["failed_checks"]}
+    if overall_pass:
+        pf_path=W_OUT/"pf_constants.json"; pf=read_json(pf_path); pf["K"]=current_k; write_json(pf_path,pf)
     else:
         result["K_selected"]=None
     write_json(checks/"unit.json",result)
@@ -1910,15 +1915,40 @@ def render_report():
         "절단 후 pg_res p50/p99/최대","K_use converged 비율","반복 p50/p99/최대","min(r_A,r_Z) ≤ 1e-4 수",
         "K=200 converged 비율","K=200 절단 전 pg_res p50/p99/최대"),u4_attempt_rows)
     data_attempt_rows=[]
+    data_record_rows=[]
     for k in sorted(unit.get("data_gate_attempts",{}),key=int):
-        stab=unit["data_gate_attempts"][k].get("lambda_stability",{})
-        if stab:
-            data_attempt_rows.append((k,stab.get("d_lambda_le_1e-5_fraction"),
-                stab.get("d_lambda_p50_p99_max"),stab.get("dJ_max"),
-                _lambda_stability_pass(stab),stab.get("K_ref_converged_fraction"),
-                stab.get("K_ref_pg_res_pre_p50_p99_max")))
-    _md_table(lines,("실제 데이터 K_use (K_ref=200)","dλ ≤ 1e-5 비율","dλ p50/p99/최대","dJ 최대",
-        "3.2(a) 통과","K=200 converged 비율","K=200 절단 전 pg_res p50/p99/최대"),data_attempt_rows)
+        attempt=unit["data_gate_attempts"][k]
+        stab=attempt.get("lambda_stability",{})
+        comp=attempt.get("solver_comparison",{})
+        gates=attempt.get("gate_pass",{})
+        if stab and comp:
+            data_attempt_rows.append((k,stab.get("d_lambda_le_1e-3_fraction"),
+                (stab.get("d_lambda_p50_p99_max") or [None,None,None])[2],stab.get("dJ_max"),
+                gates.get("a"),comp.get("J_pd_minus_J_ref_le_1e-3_fraction"),
+                comp.get("J_pd_minus_J_ref_max"),gates.get("b"),comp.get("fallback_count"),
+                gates.get("c"),unit.get("K_selected")==int(k)))
+            data_record_rows.extend([
+                (k,"dλ ≤ 1e-5 비율",stab.get("d_lambda_le_1e-5_fraction")),
+                (k,"dλ p50/p99/최대",stab.get("d_lambda_p50_p99_max")),
+                (k,"K_use converged 비율",stab.get("K_use_converged_fraction")),
+                (k,"K_use iterations p50/p99/max",stab.get("K_use_iterations_p50_p99_max")),
+                (k,"K_use pg_res pre p50/p99/max",stab.get("K_use_pg_res_pre_p50_p99_max")),
+                (k,"K_use pg_res post p50/p99/max",stab.get("K_use_pg_res_post_p50_p99_max")),
+                (k,"K_use min(r_A,r_Z) ≤ 1e-4 수",stab.get("K_use_min_r_A_or_r_Z_le_1e-4_count")),
+                (k,"K=200 converged 비율",stab.get("K_ref_converged_fraction")),
+                (k,"K=200 iterations p50/p99/max",stab.get("K_ref_iterations_p50_p99_max")),
+                (k,"K=200 pg_res pre p50/p99/max",stab.get("K_ref_pg_res_pre_p50_p99_max")),
+                (k,"K=200 pg_res post p50/p99/max",stab.get("K_ref_pg_res_post_p50_p99_max")),
+                (k,"K=200 min(r_A,r_Z) ≤ 1e-4 수",stab.get("K_ref_min_r_A_or_r_Z_le_1e-4_count")),
+                (k,"max |λ_pd−λ_ref| p50/p99/max",comp.get("lambda_abs_diff_p50_p99_max")),
+                (k,"J_pd < J_ref−1e-6 비율",comp.get("J_pd_lt_J_ref_minus_1e-6_fraction")),
+                (k,"SLSQP converged 수",comp.get("SLSQP_converged_count")),
+                (k,"SLSQP pg_res p50/p99/max",comp.get("SLSQP_pg_res_p50_p99_max")),
+                (k,"J_pd−J_ref p50/p99/max",comp.get("J_pd_minus_J_ref_p50_p99_max")),
+                (k,"fallback 수",comp.get("fallback_count"))])
+    _md_table(lines,("K_use","dλ ≤ 1e-3 비율","dλ 최대","dJ 최대 (step)","3.2(a) 통과",
+        "J_pd−J_ref ≤ 1e-3 비율","max(J_pd−J_ref)","3.2(b) 통과","fallback 수","3.2(c) 통과","선택"),data_attempt_rows)
+    _md_table(lines,("K_use","기록 항목","값"),data_record_rows)
     lines.extend(("","### U4 절단 전·후 사영 기울기 잔차",""))
     _md_table(lines,("항목","값"),[
         ("K_initial",unit.get("K_initial")),
@@ -1941,47 +1971,25 @@ def render_report():
         ("U4 λ 안정성 통과",u4.get("lambda_stability_pass")),
         ("U4 dJ 최대",u4.get("lambda_stability",{}).get("dJ_max")),
         ("U4 dJ 안정성 통과",u4.get("dJ_stability_pass"))])
-    comparison=unit.get("solver_comparison",{})
-    data_stability=comparison.get("lambda_stability",{})
-    dlam_fraction=data_stability.get("d_lambda_le_1e-5_fraction")
-    dlam_max=(data_stability.get("d_lambda_p50_p99_max") or [None,None,None])[2]
-    dj_stability_max=data_stability.get("dJ_max")
-    j_fraction=comparison.get("J_pd_minus_J_ref_le_1e-6_fraction")
-    j_max=comparison.get("J_pd_minus_J_ref_max")
-    fallback_count=comparison.get("fallback_count")
-    if comparison:
-        gate_rows=[
-            ("3.2(a) dλ ≤ 1e-5 fraction",dlam_fraction,"≥ 0.999",dlam_fraction is not None and dlam_fraction>=0.999),
-            ("3.2(a) max dλ",dlam_max,"≤ 1e-3",dlam_max is not None and dlam_max<=1e-3),
-            ("3.2(a) max dJ",dj_stability_max,"≤ 1e-8",dj_stability_max is not None and dj_stability_max<=1e-8),
-            ("3.2(b) J_pd−J_ref ≤ 1e-6 fraction",j_fraction,"≥ 0.999",j_fraction is not None and j_fraction>=0.999),
-            ("3.2(b) max(J_pd−J_ref)",j_max,"≤ 1e-3",j_max is not None and j_max<=1e-3),
-            ("3.2(c) fallback count",fallback_count,0,fallback_count==0)]
-    else:
-        gate_rows=[]
-        for k in sorted(unit.get("data_gate_attempts",{}),key=int):
-            stab=unit["data_gate_attempts"][k].get("lambda_stability",{})
-            dfrac=stab.get("d_lambda_le_1e-5_fraction")
-            dmax=(stab.get("d_lambda_p50_p99_max") or [None,None,None])[2]
-            djmax=stab.get("dJ_max")
-            gate_rows.extend([
-                (f"3.2(a) K={k} dλ ≤ 1e-5 fraction",dfrac,"≥ 0.999",dfrac is not None and dfrac>=0.999),
-                (f"3.2(a) K={k} max dλ",dmax,"≤ 1e-3",dmax is not None and dmax<=1e-3),
-                (f"3.2(a) K={k} max dJ",djmax,"≤ 1e-8",djmax is not None and djmax<=1e-8)])
-        if not gate_rows:
-            gate_rows.extend([
-                ("3.2(a) dλ ≤ 1e-5 fraction","미실행 (U gate failure)","≥ 0.999","미실행"),
-                ("3.2(a) max dλ","미실행 (U gate failure)","≤ 1e-3","미실행"),
-                ("3.2(a) max dJ","미실행 (U gate failure)","≤ 1e-8","미실행")])
-        gate_rows.extend([
-            ("3.2(b) J_pd−J_ref ≤ 1e-6 fraction","미실행 (3.2(a) failure)","≥ 0.999","미실행"),
-            ("3.2(b) max(J_pd−J_ref)","미실행 (3.2(a) failure)","≤ 1e-3","미실행"),
-            ("3.2(c) fallback count","미실행 (3.2(a) failure)",0,"미실행")])
-    _md_table(lines,("U 데이터 게이트","값","기준","통과"),gate_rows)
-    record_only=[(key,value) for key,value in comparison.items()
-                 if key not in {"failed_checks","J_pd_minus_J_ref_le_1e-6_fraction",
-                    "J_pd_minus_J_ref_max","fallback_count","lambda_stability"}]
-    _md_table(lines,("기록 항목","값"),record_only)
+    detailed_gate_rows=[]
+    for k in sorted(unit.get("data_gate_attempts",{}),key=int):
+        attempt=unit["data_gate_attempts"][k]
+        stab=attempt.get("lambda_stability",{}); comp=attempt.get("solver_comparison",{})
+        if not stab or not comp: continue
+        dfrac=stab.get("d_lambda_le_1e-3_fraction")
+        dmax=(stab.get("d_lambda_p50_p99_max") or [None,None,None])[2]
+        djmax=stab.get("dJ_max")
+        jfrac=comp.get("J_pd_minus_J_ref_le_1e-3_fraction")
+        jmax=comp.get("J_pd_minus_J_ref_max")
+        fallback=comp.get("fallback_count")
+        detailed_gate_rows.extend([
+            (f"K={k} (a) dλ ≤ 1e-3 비율",dfrac,"≥ 0.99",dfrac is not None and dfrac>=0.99),
+            (f"K={k} (a) 최대 dλ",dmax,"≤ 1e-2",dmax is not None and dmax<=1e-2),
+            (f"K={k} (a) 최대 dJ",djmax,"≤ 1e-3 step",djmax is not None and djmax<=1e-3),
+            (f"K={k} (b) J_pd−J_ref ≤ 1e-3 비율",jfrac,"≥ 0.999",jfrac is not None and jfrac>=0.999),
+            (f"K={k} (b) 최대 J_pd−J_ref",jmax,"≤ 1e-2 step",jmax is not None and jmax<=1e-2),
+            (f"K={k} (c) fallback 수",fallback,0,fallback==0)])
+    _md_table(lines,("U 데이터 게이트","값","기준","통과"),detailed_gate_rows)
     rev1_u4=(0.988,12,1.1e-6,0.973)
     rev1_checks=sorted(W_OUT.glob("checks.rev1.*/unit.json"))
     if rev1_checks:
@@ -1991,6 +1999,19 @@ def render_report():
             old_u4.get("converged_fraction",rev1_u4[3]))
     lines.extend(("","### 개정 1 U4 기록",f"- 파일 {rev1_checks[-1] if rev1_checks else '사용자 제공 기록'}"))
     _md_table(lines,("절단 전 pg_res ≤ 1e-6 비율","실패 수","r_A 최소","converged 비율"),[rev1_u4])
+    rev2_checks=sorted(W_OUT.glob("checks.rev2.*/unit.json"))
+    rev2_rows=[]
+    for path in rev2_checks:
+        old2=read_json(path)
+        for k,attempt in sorted(old2.get("data_gate_attempts",{}).items(),key=lambda item:int(item[0])):
+            stab=attempt.get("lambda_stability",{})
+            if stab:
+                rev2_rows.append((k,stab.get("d_lambda_le_1e-5_fraction"),
+                    (stab.get("d_lambda_p50_p99_max") or [None,None,None])[2],stab.get("dJ_max"),
+                    stab.get("K_ref_converged_fraction"),str(path)))
+    lines.extend(("","### 개정 2 실제 데이터 게이트 기록",
+        f"- 파일 {', '.join(str(p) for p in rev2_checks) if rev2_checks else '없음'}"))
+    _md_table(lines,("K_use","dλ ≤ 1e-5 비율","dλ 최대","dJ 최대","K=200 converged 비율","파일"),rev2_rows)
     prior_checks=sorted(W_OUT.glob("checks.v0.*/unit.json"))
     if prior_checks:
         old=read_json(prior_checks[-1]); old_rows=[]
@@ -2083,14 +2104,18 @@ def render_report():
         f"{EXPECTED_ANCESTOR}..{revision_hash}"],text=True).splitlines()
     fixes=subprocess.check_output(["git","-C",str(ROOT),"log","--oneline","--grep=^Fix v2.1pf",
         f"{revision_hash}..HEAD"],text=True).splitlines()
+    fixes=[line for line in fixes if "(spec correction)" not in line]
     u4_spec_correction_rev1=subprocess.check_output(["git","-C",str(ROOT),"log","-1","--oneline",
         "--grep=^Fix v2.1pf rev1 U4 tolerance (spec correction)",
         f"{EXPECTED_ANCESTOR}..HEAD"],text=True).strip()
     u4_spec_correction_rev2=subprocess.check_output(["git","-C",str(ROOT),"log","-1","--oneline",
         "--grep=^Fix v2.1pf rev2 U gate: lambda stability criterion (spec correction)",
         f"{EXPECTED_ANCESTOR}..HEAD"],text=True).strip()
+    u4_spec_correction_rev3=subprocess.check_output(["git","-C",str(ROOT),"log","-1","--oneline",
+        "--grep=^Fix v2.1pf rev3 data gate: label-precision tolerances (spec correction)",
+        f"{EXPECTED_ANCESTOR}..HEAD"],text=True).strip()
     lines.extend(("",f"- 실패 {failures}; 건너뜀 {skipped}; stale outputs {stale_out}; stale results {stale_results}.",
-        f"- 개정 전 R4 수정 커밋 {prior_fixes}; 이번 개정 R4 수정 횟수 {len(fixes)} (허용 2); 이번 개정 수정 커밋 {fixes}; U4 명세 정정 커밋(수정 횟수 미포함) {u4_spec_correction_rev1}; 이번 개정 명세 정정 커밋(수정 횟수 미포함) {u4_spec_correction_rev2}; 입력 변경 {changed}; 보호 경로 mtime 변경 {mtime_changed}."))
+        f"- 개정 전 v2.1pf 수정 커밋 {prior_fixes}; 이번 개정 R4 수정 횟수 {len(fixes)} (허용 2); 이번 개정 수정 커밋 {fixes}; U4 명세 정정 커밋(수정 횟수 미포함) {u4_spec_correction_rev1}; 개정 2 명세 정정 커밋(수정 횟수 미포함) {u4_spec_correction_rev2}; 개정 3 명세 정정 커밋(수정 횟수 미포함) {u4_spec_correction_rev3}; 입력 변경 {changed}; 보호 경로 mtime 변경 {mtime_changed}."))
     lines.extend(("","## 9. 산출물, 커밋, push 명령","",
         f"- 산출물 {W_OUT}; 보고서 {REPORT}.","- QC: 변경 없음; FQL: 변경 없음; DQC: 변경 없음.",
         *[f"- {line}" for line in commits],"","### push 명령","",

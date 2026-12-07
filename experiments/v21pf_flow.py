@@ -550,7 +550,7 @@ def solve_pd(ga, gz, lin, wz, mask, *, kappa_t, kappa_z, rho=RHO, eps=EPS, sigma
             block[4] = np.concatenate((block[4],mask_pad),axis=0)
         result = _pd_kernel()(*(jnp.asarray(x) for x in block), jnp.float64(kappa_t),
                               jnp.float64(kappa_z), jnp.float64(rho), jnp.float64(eps), jnp.float64(sigma))
-        for bucket, array in zip(outputs, result[:6]):
+        for bucket, array in zip(outputs, result):
             bucket.append(np.asarray(array)[:count])
     result = tuple(np.concatenate(bucket,axis=0) for bucket in outputs)
     solve_pd.last_pre_pg = result[6]

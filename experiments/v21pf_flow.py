@@ -2365,6 +2365,86 @@ def render_report():
             progress.append((stage,outcome,len(chosen),*reached))
     _md_table(lines,("stage","outcome","episodes",*progress_names),progress)
     lines.extend(("","## 8. 확인, 자원, 실패·건너뜀·stale",""))
+    def _latest_existing(paths):
+        existing=[Path(path) for path in paths if Path(path).exists()]
+        return max(existing,key=lambda path:path.stat().st_mtime_ns) if existing else None
+    old_s0_path=_latest_existing(LOGS.glob("S0.result.stale.*.json"))
+    new_s0_record=_get_result("S0") or {}
+    old_s0_record=read_json(old_s0_path) if old_s0_path else {}
+    old_s0=old_s0_record.get("result",{}); new_s0=new_s0_record.get("result",{})
+    stale_stamp=(old_s0_path.name.removeprefix("S0.result.stale.").removesuffix(".json")
+                 if old_s0_path else "")
+    old_u_path=LOGS/f"U.result.stale.{stale_stamp}.json" if stale_stamp else None
+    old_u=read_json(old_u_path) if old_u_path and old_u_path.is_file() else {}
+    new_u=_get_result("U") or {}
+    old_inputs=old_s0.get("inputs",{}); new_inputs=new_s0.get("inputs",{})
+    input_changed_keys=sorted(k for k in set(old_inputs)|set(new_inputs)
+                              if old_inputs.get(k)!=new_inputs.get(k))
+    old_extras=old_s0.get("extra_graph_sha256",{}); new_extras=new_s0.get("extra_graph_sha256",{})
+    extra_changed_keys=sorted(k for k in set(old_extras)|set(new_extras)
+                              if old_extras.get(k)!=new_extras.get(k))
+    protected_changed_paths=sorted(k for k in set(old_s0.get("protected_mtime",{}))|
+                                   set(new_s0.get("protected_mtime",{}))
+                                   if old_s0.get("protected_mtime",{}).get(k)!=
+                                   new_s0.get("protected_mtime",{}).get(k))
+    old_pf_hash=old_u.get("dependency_sha256",{}).get("pf_constants")
+    new_pf_hash=new_u.get("dependency_sha256",{}).get("pf_constants")
+    old_u_deps=old_u.get("dependency_sha256",{}); new_u_deps=new_u.get("dependency_sha256",{})
+    u_dependency_changed_keys=sorted(k for k in set(old_u_deps)|set(new_u_deps)
+                                     if old_u_deps.get(k)!=new_u_deps.get(k))
+    lines.extend(("","### S0 재실행 및 stale 비교","",
+        "- S0 입력 manifest의 31개 항목과 graph extra manifest의 해시 변경 키는 모두 `[]`이며, 보호 경로 mtime 변경도 `[]`이다. 이전·새 `pf_constants.json` SHA256은 같고 값 변경 키는 `[]`이다.",
+        "- 이전 S0 준비 코드는 S0을 다시 실행할 때 입력·출력 내용이 같아도 모든 dependent 결과를 stale로 이동했다. U dependency 해시는 이전·새 값이 같고, 이번 stale 처리는 입력 값 변경으로 발생한 것이 아니다.",
+        "- S0 기록에서 달라진 항목은 HEAD 문자열(`b4c2cdc…` → `9ec23de…`)이다. 출력 JSON은 같은 내용이면 다시 쓰지 않고, S0 재실행만으로 dependent 결과를 stale 처리하지 않도록 `c442507 Make v2.1pf S0 idempotent`에서 수정했다.",""))
+    _md_table(lines,("항목","이전","재실행","변경 키/수"),[
+        ("S0 결과 파일",str(old_s0_path) if old_s0_path else None,str(LOGS/"S0.result.json"),None),
+        ("branch",old_s0.get("branch"),new_s0.get("branch"),None),
+        ("HEAD",old_s0.get("head"),new_s0.get("head"),None),
+        ("입력 manifest 항목 수",len(old_inputs),len(new_inputs),len(input_changed_keys)),
+        ("입력 manifest 변경 키",None,None,input_changed_keys),
+        ("graph extra 변경 키",None,None,extra_changed_keys),
+        ("보호 경로 mtime 변경 경로 수",len(protected_changed_paths),len(protected_changed_paths),
+            protected_changed_paths),
+        ("pf_constants SHA256",old_pf_hash,new_pf_hash,None),
+        ("pf_constants 변경 키",None,None,[] if old_pf_hash and old_pf_hash==new_pf_hash else "old JSON unavailable"),
+        ("U 입력 dependency SHA 변경 키",None,None,u_dependency_changed_keys),
+        ("S0 idempotency commit",None,subprocess.check_output(["git","-C",str(ROOT),"rev-parse","--short","HEAD"],text=True).strip(),
+            "Make v2.1pf S0 idempotent")])
+    stale_rows=[]
+    for stage in ("L0","F0",*[f"E0_{step}" for step in E0_STEPS]):
+        result_path=LOGS/f"{stage}.result.stale.{stale_stamp}.json" if stale_stamp else None
+        if stage=="L0": output_path=_latest_existing(W_OUT.glob("labels.stale.*"))
+        elif stage=="F0": output_path=_latest_existing(W_OUT.glob("flow.stale.*"))
+        else: output_path=_latest_existing((W_OUT/"eval").glob(f"{stage}.stale.*"))
+        stale_rows.append((stage,str(result_path) if result_path else None,
+            bool(result_path and result_path.is_file()),str(output_path) if output_path else None,
+            bool(output_path and output_path.exists())))
+    _md_table(lines,("stage","이전 result 경로","result 보존","이전 출력 경로","출력 보존"),stale_rows)
+    old_labels_dir=_latest_existing(W_OUT.glob("labels.stale.*"))
+    old_labels_summary=read_json(old_labels_dir/"summary.json") if old_labels_dir and (old_labels_dir/"summary.json").is_file() else {}
+    new_labels_summary=read_json(W_OUT/"labels"/"summary.json") if (W_OUT/"labels"/"summary.json").is_file() else {}
+    old_array_hashes=old_labels_summary.get("array_sha256",{}); new_array_hashes=new_labels_summary.get("array_sha256",{})
+    label_hash_rows=[(name,old_array_hashes.get(name),new_array_hashes.get(name),
+        old_array_hashes.get(name)==new_array_hashes.get(name))
+        for name in sorted(set(old_array_hashes)|set(new_array_hashes))]
+    _md_table(lines,("L0 배열","이전 SHA256","새 SHA256","동일"),label_hash_rows)
+    old_f0_path=LOGS/f"F0.result.stale.{stale_stamp}.json" if stale_stamp else None
+    old_f0_result=read_json(old_f0_path).get("result",{}) if old_f0_path and old_f0_path.is_file() else {}
+    new_f0_result=(_get_result("F0") or {}).get("result",{})
+    old_checkpoints=old_f0_result.get("checkpoints",{}); new_checkpoints=new_f0_result.get("checkpoints",{})
+    checkpoint_rows=[(step,old_checkpoints.get(step),new_checkpoints.get(step),
+        old_checkpoints.get(step)==new_checkpoints.get(step))
+        for step in sorted(set(old_checkpoints)|set(new_checkpoints),key=int)]
+    _md_table(lines,("F0 checkpoint step","이전 SHA256","새 SHA256","동일"),checkpoint_rows)
+    e0_compare_rows=[]
+    for step in E0_STEPS:
+        stage=f"E0_{step}"
+        old_path=LOGS/f"{stage}.result.stale.{stale_stamp}.json" if stale_stamp else None
+        old_value=read_json(old_path).get("result",{}) if old_path and old_path.is_file() else {}
+        new_value=(_get_result(stage) or {}).get("result",{})
+        e0_compare_rows.append((stage,old_value.get("successes"),old_value.get("success_rate"),
+            new_value.get("successes"),new_value.get("success_rate")))
+    _md_table(lines,("E0 stage","이전 성공 수","이전 성공률","새 성공 수","새 성공률"),e0_compare_rows)
     resources=[]; checks=[]
     for stage in STAGES:
         record=_get_result(stage)

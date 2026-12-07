@@ -1843,8 +1843,13 @@ def render_report():
              if (_get_result(s) or {}).get("status","").startswith("skipped")]
     failures=[(s,(_get_result(s) or {}).get("error")) for s in STAGES
               if (_get_result(s) or {}).get("status")=="failed"]
+    revision_hash=subprocess.check_output(["git","-C",str(ROOT),"log","-1","--format=%H",
+        "--grep=^Revise v2.1pf solver to primal-dual Newton (rev1)",
+        f"{EXPECTED_ANCESTOR}..HEAD"],text=True).strip()
+    prior_fixes=subprocess.check_output(["git","-C",str(ROOT),"log","--oneline","--grep=^Fix v2.1pf",
+        f"{EXPECTED_ANCESTOR}..{revision_hash}"],text=True).splitlines()
     fixes=subprocess.check_output(["git","-C",str(ROOT),"log","--oneline","--grep=^Fix v2.1pf",
-        f"{EXPECTED_ANCESTOR}..HEAD"],text=True).splitlines()
+        f"{revision_hash}..HEAD"],text=True).splitlines()
     u4_spec_correction=subprocess.check_output(["git","-C",str(ROOT),"log","-1","--oneline",
         "--grep=^Fix v2.1pf rev1 U4 tolerance (spec correction)",
         f"{EXPECTED_ANCESTOR}..HEAD"],text=True).strip()
@@ -1852,11 +1857,11 @@ def render_report():
     revision=subprocess.check_output(["git","-C",str(ROOT),"log","-1","--oneline",
         "--grep=^Revise v2.1pf solver to primal-dual Newton (rev1)"],text=True).strip()
     lines.extend(("",f"- 실패 {failures}; 건너뜀 {skipped}; stale outputs {stale_out}; stale results {stale_results}.",
-        f"- R4 수정 커밋 수 {len(fixes)} (허용 2); 커밋 {fixes}; U4 명세 정정 커밋(수정 횟수 미포함) {u4_spec_correction}; 개정 커밋 {revision}; 입력 변경 {changed}; 보호 경로 mtime 변경 {mtime_changed}."))
+        f"- 개정 전 R4 수정 커밋 {prior_fixes}; 이번 개정 R4 수정 횟수 {len(fixes)} (허용 2); 이번 개정 수정 커밋 {fixes}; U4 명세 정정 커밋(수정 횟수 미포함) {u4_spec_correction}; 개정 커밋 {revision}; 입력 변경 {changed}; 보호 경로 mtime 변경 {mtime_changed}."))
     lines.extend(("","## 9. 산출물, 커밋, push 명령","",
         f"- 산출물 {W_OUT}; 보고서 {REPORT}.","- QC: 변경 없음; FQL: 변경 없음; DQC: 변경 없음.",
         *[f"- {line}" for line in commits],"","### push 명령","",
-        "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc"))
+        "cd /home/yjw/graphcritic && git status -sb && git log --oneline origin/v2.1oc..HEAD && git push origin v2.1oc"))
     REPORT.parent.mkdir(parents=True,exist_ok=True)
     REPORT.write_text("\n".join(lines)+"\n",encoding="utf-8")
     return {"report":str(REPORT),"sha256":sha(REPORT),"input_changed":bool(changed),

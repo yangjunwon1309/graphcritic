@@ -57,6 +57,7 @@ FLOW_STEPS_BY_ROUND = {r: 100000 + 20000 * r for r in range(5)}
 E0_STEPS = (25000, 50000, 75000, 100000)
 LABEL_BLOCK = 4096
 SOLVE_BATCH = 8192
+CHAIN_SOLVE_BATCH = 2048
 EXPECTED_ANCESTOR = "a487f1b"
 EXPECTED_CONSTANTS = "c71389d41ecc03172cdce6202763fe98aad662cbf548a03006b765d4f2a6f0ca"
 EXPECTED_RANGES = "17f27245b916eb8a6f0aed137b8b707075af36a0d5a3d960c38de9f5d6ed4fa6"
@@ -530,13 +531,15 @@ def _pd_kernel():
 
 
 def solve_pd(ga, gz, lin, wz, mask, *, kappa_t, kappa_z, rho=RHO, eps=EPS, sigma=PD_SIGMA,
-             K_use=None):
+             K_use=None, batch_size=SOLVE_BATCH):
     import jax
     import jax.numpy as jnp
     if not jax.config.read("jax_enable_x64"):
         raise RuntimeError("solve_pd requires jax_enable_x64=True before array creation")
     K_use=_configured_k() if K_use is None else int(K_use)
     if K_use < 1: raise ValueError(f"K_use must be positive, got {K_use}")
+    batch_size=int(batch_size)
+    if batch_size < 1: raise ValueError(f"batch_size must be positive, got {batch_size}")
     values = [np.asarray(ga, np.float64), np.asarray(gz, np.float64), np.asarray(lin, np.float64),
               np.asarray(wz, np.float64), np.asarray(mask, bool)]
     if values[0].ndim != 3 or values[0].shape[1:] != (16, 16):
@@ -546,20 +549,21 @@ def solve_pd(ga, gz, lin, wz, mask, *, kappa_t, kappa_z, rho=RHO, eps=EPS, sigma
         raise ValueError("solve_pd input shapes disagree")
     if np.any(values[4].sum(axis=1) == 0):
         raise ValueError("simplex mask has an empty row")
+    device=jax.devices()[0]
+    device_values=[jax.device_put(jnp.asarray(value),device) for value in values]
     outputs = [[] for _ in range(10)]
     started = time.perf_counter()
-    for lo in range(0, len(values[2]), SOLVE_BATCH):
-        hi = min(lo + SOLVE_BATCH, len(values[2])); count = hi - lo
-        block = [v[lo:hi] for v in values]
-        if count < SOLVE_BATCH:
-            pad = SOLVE_BATCH - count
-            block[0] = np.pad(block[0], ((0,pad),(0,0),(0,0)))
-            block[1] = np.pad(block[1], ((0,pad),(0,0),(0,0)))
-            block[2] = np.pad(block[2], ((0,pad),(0,0)))
-            block[3] = np.pad(block[3], (0,pad))
-            mask_pad = np.zeros((pad,16), bool); mask_pad[:,0] = True
-            block[4] = np.concatenate((block[4],mask_pad),axis=0)
-        result = _pd_kernel()(*(jnp.asarray(x) for x in block), jnp.float64(kappa_t),
+    for lo in range(0, len(values[2]), batch_size):
+        hi = min(lo + batch_size, len(values[2])); count = hi - lo
+        block = [v[lo:hi] for v in device_values]
+        if count < batch_size:
+            pad = batch_size - count
+            block[0] = jnp.pad(block[0], ((0,pad),(0,0),(0,0)))
+            block[1] = jnp.pad(block[1], ((0,pad),(0,0),(0,0)))
+            block[2] = jnp.pad(block[2], ((0,pad),(0,0)))
+            block[3] = jnp.pad(block[3], (0,pad))
+            block[4] = jnp.pad(block[4], ((0,pad),(0,0))).at[count:,0].set(True)
+        result = _pd_kernel()(*block, jnp.float64(kappa_t),
                               jnp.float64(kappa_z), jnp.float64(rho), jnp.float64(eps),
                               jnp.float64(sigma), K_use)
         for bucket, array in zip(outputs, result):
@@ -572,6 +576,25 @@ def solve_pd(ga, gz, lin, wz, mask, *, kappa_t, kappa_z, rho=RHO, eps=EPS, sigma
     # Diagnostic elapsed time is intentionally kept outside the solver return tuple.
     solve_pd.last_seconds = time.perf_counter() - started
     return result[:6]
+
+
+def _precompile_label_solvers(K_use):
+    """Compile the only label-solver shapes used by L0 before processing rows."""
+    K_use = int(K_use)
+    shapes = list(dict.fromkeys(((SOLVE_BATCH, K_use), (SOLVE_BATCH, 200),
+                                 (CHAIN_SOLVE_BATCH, K_use))))
+    for batch_size, K in shapes:
+        ga = np.zeros((batch_size, 16, 16), dtype=np.float32)
+        gz = np.zeros_like(ga)
+        lin = np.zeros((batch_size, 16), dtype=np.float32)
+        wz = np.zeros((batch_size,), dtype=np.float32)
+        mask = np.zeros((batch_size, 16), dtype=bool)
+        mask[:, 0] = True
+        started = time.perf_counter()
+        solve_pd(ga, gz, lin, wz, mask, kappa_t=1.0, kappa_z=1.0,
+                 K_use=K, batch_size=batch_size)
+        print(f"label_solver_precompile K={K} batch={batch_size} "
+              f"seconds={time.perf_counter()-started:.3f}", flush=True)
 
 
 def _enable_pd_x64():
@@ -724,6 +747,9 @@ def make_labels(round_id):
     tmp.mkdir(parents=True, exist_ok=True)
     constants = read_json(W_OUT / "constants.json")
     pf = read_json(W_OUT / "pf_constants.json")
+    precompile_started = time.perf_counter()
+    _precompile_label_solvers(int(pf["K"]))
+    precompile_seconds = time.perf_counter() - precompile_started
     observations, raw_s, normalized, phase, offsets = [
         data.array(folder, name) for name in ("observations", "raw_s", "normalized", "phase", "offsets")]
     n = len(observations)
@@ -804,9 +830,23 @@ def make_labels(round_id):
     solver_gap_v_values=[]
     solver_elapsed=0.0
     stability_elapsed=0.0
-    stability_d_lambda=[]; stability_dj=[]; stability_batch_records=[]
+    stability_capacity = 6*n + 3*24*math.ceil(n/LABEL_BLOCK)*256 + 4096
+    stability_tmp = {
+        "ga": np.lib.format.open_memmap(tmp/"stability_ga.npy", mode="w+",
+            dtype="float32", shape=(stability_capacity,16,16)),
+        "gz": np.lib.format.open_memmap(tmp/"stability_gz.npy", mode="w+",
+            dtype="float32", shape=(stability_capacity,16,16)),
+        "lin": np.lib.format.open_memmap(tmp/"stability_lin.npy", mode="w+",
+            dtype="float32", shape=(stability_capacity,16)),
+        "wz": np.lib.format.open_memmap(tmp/"stability_wz.npy", mode="w+",
+            dtype="float32", shape=(stability_capacity,)),
+        "mask": np.lib.format.open_memmap(tmp/"stability_mask.npy", mode="w+",
+            dtype="bool", shape=(stability_capacity,16)),
+    }
+    stability_count=0
+    stability_batch_records=[]
     def solve_record(*args, **kwargs):
-        nonlocal solver_elapsed,stability_elapsed
+        nonlocal solver_elapsed,stability_elapsed,stability_count
         result=solve_pd(*args, **kwargs)
         solver_elapsed+=solve_pd.last_seconds
         solver_records.append(tuple(np.asarray(value) for value in result[2:])+
@@ -828,18 +868,17 @@ def make_labels(round_id):
                 solver_gap_v_values.append(float(gap))
         batch_count=min(256,len(args[2]))
         if batch_count:
-            batch=tuple(np.asarray(value)[:batch_count] for value in args[:5])
-            diag_started=time.perf_counter()
-            diagnostic=lambda_stability(batch,int(kwargs.get("K_use",pf["K"])),200,
-                kappa_t=kwargs["kappa_t"],kappa_z=kwargs["kappa_z"],rho=kwargs.get("rho",RHO),
-                eps=kwargs.get("eps",EPS),sigma=kwargs.get("sigma",PD_SIGMA),return_vectors=True)
-            stability_elapsed+=time.perf_counter()-diag_started
-            dl=diagnostic.pop("_d_lambda_values"); dj=diagnostic.pop("_dJ_values")
-            stability_d_lambda.append(dl); stability_dj.append(dj)
+            end=stability_count+batch_count
+            if end>stability_capacity:
+                raise RuntimeError(f"lambda stability sample capacity exceeded: {end}>{stability_capacity}")
+            for name,value in zip(("ga","gz","lin","wz","mask"),args[:5]):
+                array=np.asarray(value)
+                if name!="mask" and array.dtype != np.float32:
+                    raise RuntimeError(f"stability input {name} expected float32, got {array.dtype}")
+                stability_tmp[name][stability_count:end]=array[:batch_count]
             stability_batch_records.append({"batch_index":len(stability_batch_records),
-                "problems":batch_count,
-                "d_lambda_p99":float(np.percentile(dl,99)),"d_lambda_max":float(np.max(dl)),
-                "dJ_max":float(np.max(dj))})
+                "start":stability_count,"problems":batch_count})
+            stability_count=end
         return result
     for k,(alpha,eta) in enumerate(CONDITIONS):
         base=temps[0]; store=base["map_abs"][:,k,:]; store[:]=0.0
@@ -861,7 +900,8 @@ def make_labels(round_id):
                 gz=_gram_rows(z1-zp[:,None,:],mask) if eta else np.zeros((len(ids),16,16),np.float32)
                 lam,jv,iters,converged,fallback,pg_res=solve_record(base["ga"][ids],gz,alpha*base["cost"][ids],
                     eta*mp.astype(np.float32),mask,kappa_t=pf["kappa_T"],kappa_z=pf["kappa_z"],
-                    rho=pf["rho"],eps=pf["epsilon"])
+                    rho=pf["rho"],eps=pf["epsilon"],
+                    batch_size=CHAIN_SOLVE_BATCH if eta else SOLVE_BATCH)
                 z2bar=np.einsum("bp,bpd->bd",lam,base["z2"][ids],optimize=True)
                 z2raw=z2bar*np.asarray(constants["sigma_z"])+np.asarray(constants["mu_z"])
                 store[ids]=_to_abs(base["obs"][ids],z2raw)
@@ -981,6 +1021,26 @@ def make_labels(round_id):
     r_a_all=np.concatenate([record[5] for record in solver_records])
     r_z_all=np.concatenate([record[6] for record in solver_records])
     gap_values=np.asarray(solver_gap_v_values,dtype=np.float64)
+    for value in stability_tmp.values():
+        value.flush()
+    stability_d_lambda=[]; stability_dj=[]
+    stability_started=time.perf_counter()
+    for lo in range(0,stability_count,SOLVE_BATCH):
+        hi=min(stability_count,lo+SOLVE_BATCH)
+        batch=tuple(np.asarray(stability_tmp[name][lo:hi]) for name in ("ga","gz","lin","wz","mask"))
+        diagnostic=lambda_stability(batch,int(pf["K"]),200,
+            kappa_t=pf["kappa_T"],kappa_z=pf["kappa_z"],rho=pf["rho"],
+            eps=pf["epsilon"],return_vectors=True)
+        stability_d_lambda.append(diagnostic.pop("_d_lambda_values"))
+        stability_dj.append(diagnostic.pop("_dJ_values"))
+    stability_elapsed=time.perf_counter()-stability_started
+    if stability_d_lambda:
+        all_d_lambda=np.concatenate(stability_d_lambda); all_dj=np.concatenate(stability_dj)
+        for record in stability_batch_records:
+            lo=record.pop("start"); hi=lo+record["problems"]
+            dl=all_d_lambda[lo:hi]; dj=all_dj[lo:hi]
+            record.update({"d_lambda_p99":float(np.percentile(dl,99)),
+                "d_lambda_max":float(np.max(dl)),"dJ_max":float(np.max(dj))})
     solver_summary={
         "iterations_p50_p99_max":[float(x) for x in np.percentile(iterations_all,[50,99])]+[int(np.max(iterations_all))],
         "converged_fraction":float(np.mean(converged_all.astype(bool))),
@@ -995,13 +1055,13 @@ def make_labels(round_id):
             [float(np.max(gap_values))] if len(gap_values) else [None,None,0.0]),
         "seconds":float(solver_elapsed),"problems":int(len(iterations_all))}
     if stability_d_lambda:
-        all_d_lambda=np.concatenate(stability_d_lambda); all_dj=np.concatenate(stability_dj)
         solver_summary["lambda_stability_batch_diagnostics"]={
             "K_use":int(pf["K"]),"K_ref":200,"batch_size":256,
             "batch_count":len(stability_batch_records),"problem_count":int(len(all_d_lambda)),
             "d_lambda_p99":float(np.percentile(all_d_lambda,99)),
             "d_lambda_max":float(np.max(all_d_lambda)),"dJ_max":float(np.max(all_dj)),
-            "extra_solver_seconds":float(stability_elapsed),"batches":stability_batch_records}
+            "extra_solver_seconds":float(stability_elapsed),"batches":stability_batch_records,
+            "padded_solver_batch":SOLVE_BATCH}
     solver_summary["notes"]={
         "iterations_p50_p99_max":solver_summary["iterations_p50_p99_max"],
         "converged_fraction":solver_summary["converged_fraction"],
@@ -1017,6 +1077,7 @@ def make_labels(round_id):
         "online_row_count":max(0,n-n0),
         "valid_by_variant":[int(np.count_nonzero(temps[v]["valid"])) for v in range(3)],
         "diagnostics":diagnostics,
+        "solver_precompile_seconds":float(precompile_seconds),
         "solver":solver_summary,
         "goal_path_max":float(goal_path_max),"goal_path_scale":goal_path_scale,
         "goal_path_limit":goal_path_limit,"disk_space":disk_space,"array_sha256":hashes,

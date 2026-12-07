@@ -387,8 +387,8 @@ def _solver_for(iterations):
 
         def body(step, carry):
             x, y, t, lipschitz, best, best_value, best_step = carry
-            ya = jnp.maximum(jnp.einsum("bij,bj->bi", ga, y), 0.0)
-            yz = jnp.maximum(jnp.einsum("bij,bj->bi", gz, y), 0.0)
+            ya = jnp.einsum("bij,bj->bi", ga, y)
+            yz = jnp.einsum("bij,bj->bi", gz, y)
             qa = jnp.maximum(jnp.sum(y*ya, axis=1), 0.0)
             qz = jnp.maximum(jnp.sum(y*yz, axis=1), 0.0)
             grad = (lin + kt*ya/jnp.sqrt(qa[:, None]+eps*eps)

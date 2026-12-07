@@ -548,8 +548,7 @@ def run_ps(step: int, workers: int):
                     histories[seed] = (last[-4:], closed)
                 current = np.asarray(observation, dtype=np.float64)
                 previous_item = previous[seed]
-                previous_obs = None if previous_item is None else previous_item[0]
-                condition_state = online.choose_inputs(current, previous_obs, stats)
+                condition_state = online.choose_inputs(current, _env_previous, stats)
                 m = int(previous_item is not None)
                 if m:
                     zhat_raw = goal(TRANSPORT, previous_item[0][None, :], current[None, :],

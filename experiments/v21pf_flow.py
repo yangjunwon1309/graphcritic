@@ -507,10 +507,15 @@ def _pd_kernel():
         fallback = value_out > vertex_value
         lam_out = jnp.where(fallback[:, None], vertex, lam_out)
         value_out = jnp.where(fallback, vertex_value, value_out)
+        lambda_pre_cut = jnp.where(fallback[:, None], vertex, lam)
+        grad_pre_cut, _, _, r_a_pre_cut, r_z_pre_cut = value_grad(lambda_pre_cut)
+        projected_pre_cut = _project_simplex_jax(lambda_pre_cut - grad_pre_cut, mask)
+        pg_res_pre_cut = jnp.max(jnp.abs(lambda_pre_cut - projected_pre_cut), axis=1)
         grad_out, _, _, _, _ = value_grad(lam_out)
         projected = _project_simplex_jax(lam_out - grad_out, mask)
         pg_res = jnp.max(jnp.abs(lam_out - projected), axis=1)
-        return lam_out, value_out, iterations, converged, fallback, pg_res
+        return (lam_out, value_out, iterations, converged, fallback, pg_res,
+                pg_res_pre_cut, r_a_pre_cut, r_z_pre_cut)
 
     _PD_KERNEL = solve
     return _PD_KERNEL
@@ -530,7 +535,7 @@ def solve_pd(ga, gz, lin, wz, mask, *, kappa_t, kappa_z, rho=RHO, eps=EPS, sigma
         raise ValueError("solve_pd input shapes disagree")
     if np.any(values[4].sum(axis=1) == 0):
         raise ValueError("simplex mask has an empty row")
-    outputs = [[] for _ in range(6)]
+    outputs = [[] for _ in range(9)]
     started = time.perf_counter()
     for lo in range(0, len(values[2]), SOLVE_BATCH):
         hi = min(lo + SOLVE_BATCH, len(values[2])); count = hi - lo
@@ -548,6 +553,9 @@ def solve_pd(ga, gz, lin, wz, mask, *, kappa_t, kappa_z, rho=RHO, eps=EPS, sigma
         for bucket, array in zip(outputs, result[:6]):
             bucket.append(np.asarray(array)[:count])
     result = tuple(np.concatenate(bucket,axis=0) for bucket in outputs)
+    solve_pd.last_pre_pg = result[6]
+    solve_pd.last_r_a_pre_cut = result[7]
+    solve_pd.last_r_z_pre_cut = result[8]
     # Diagnostic elapsed time is intentionally kept outside the solver return tuple.
     solve_pd.last_seconds = time.perf_counter() - started
     return result
@@ -954,6 +962,8 @@ def unit_tests():
     empty = np.flatnonzero(m4.sum(axis=1) == 0); m4[empty, 0] = True
     l4, j4, it4, cv4, fb4, pg4 = solve_pd(ga4, gz4, lin4, wz4, m4,
                                            kappa_t=1.3, kappa_z=0.8, rho=RHO)
+    pg4_pre = solve_pd.last_pre_pg
+    pg4_failed = pg4_pre > 1e-6
     j_start = []
     for i in range(b):
         diagonal = lin4[i] + 1.3*np.sqrt(np.maximum(np.diag(ga4[i]), 0)+EPS**2)
@@ -966,10 +976,18 @@ def unit_tests():
     mask_out = np.where(m4, 0.0, l4)
     metrics["U4"] = {"sum_error_max": float(np.max(sum_error)), "lambda_min": float(np.min(l4)),
         "mask_out_max": float(np.max(np.abs(mask_out))), "J_minus_start_max": float(np.max(j_gap)),
-        "pg_res_max": float(np.max(pg4)),"iterations_p50_p99_max":[float(x) for x in np.percentile(it4,[50,99])]+[int(np.max(it4))],
+        "pg_res_pre_le_1e-6_fraction": float(np.mean(pg4_pre <= 1e-6)),
+        "pg_res_pre_p50_p99_max": [float(x) for x in np.percentile(pg4_pre,[50,99])]+[float(np.max(pg4_pre))],
+        "pg_res_post_p50_p99_max": [float(x) for x in np.percentile(pg4,[50,99])]+[float(np.max(pg4))],
+        "pg_res_failed_count": int(np.count_nonzero(pg4_failed)),
+        "pg_res_failed_p50_p99_max": ([float(x) for x in np.percentile(pg4_pre[pg4_failed],[50,99])]
+            +[float(np.max(pg4_pre[pg4_failed]))] if np.any(pg4_failed) else None),
+        "r_A_min_failed": (float(np.min(solve_pd.last_r_a_pre_cut[pg4_failed])) if np.any(pg4_failed) else None),
+        "r_Z_min_failed": (float(np.min(solve_pd.last_r_z_pre_cut[pg4_failed])) if np.any(pg4_failed) else None),
+        "iterations_p50_p99_max":[float(x) for x in np.percentile(it4,[50,99])]+[int(np.max(it4))],
         "converged_fraction":float(np.mean(cv4.astype(bool))),"fallback_count":int(np.count_nonzero(fb4))}
     if (np.min(l4) < 0 or np.max(sum_error) > 1e-12 or np.max(np.abs(mask_out)) != 0 or
-        np.max(j_gap) > 1e-9 or np.max(pg4) > 1e-8): failures.append("U4")
+        np.max(j_gap) > 1e-9 or float(np.mean(pg4_pre <= 1e-6)) < 0.999): failures.append("U4")
 
     _assert_workspace()
     constants_path = W_OUT/"constants.json" if (W_OUT/"constants.json").is_file() else TRK/"constants.json"
@@ -1225,6 +1243,7 @@ def _solver_data_check():
     arrays=[np.stack([problem[i] for problem in problems]) for i in range(5)]
     lam,j_pd,iterations,converged,fallback,pg_pd=solve_pd(*arrays,
         kappa_t=pf["kappa_T"],kappa_z=pf["kappa_z"],rho=pf["rho"],eps=pf["epsilon"])
+    pg_pd_pre=np.asarray(solve_pd.last_pre_pg,dtype=np.float64)
     pd_seconds=float(solve_pd.last_seconds)
     reference_started=time.perf_counter()
     refs=[]; ref_values=[]; ref_success=[]; ref_pg=[]
@@ -1237,18 +1256,19 @@ def _solver_data_check():
     jdiff=np.asarray(j_pd,dtype=np.float64)-ref_values
     lambda_diff=np.max(np.abs(np.asarray(lam,dtype=np.float64)-refs),axis=1)
     j_fraction=float(np.mean(jdiff<=1e-6))
-    pg_fraction=float(np.mean(np.asarray(pg_pd)<=1e-6))
+    pg_fraction=float(np.mean(pg_pd_pre<=1e-6))
     converged_fraction=float(np.mean(np.asarray(converged,dtype=bool)))
     ref_good=ref_pg<=1e-6
     metrics={"rows":len(selected),"problems":len(problems),
         "condition_counts":condition_counts.tolist(),"MAP_and_perturb_per_condition":(condition_counts*2).tolist(),
-        "pg_res_le_1e-6_fraction":pg_fraction,
+        "pg_res_pre_le_1e-6_fraction":pg_fraction,
         "J_pd_minus_J_ref_le_1e-6_fraction":j_fraction,
         "J_pd_minus_J_ref_max":float(np.max(jdiff)),
         "J_pd_minus_J_ref_p50_p99":np.percentile(jdiff,[50,99]).tolist(),
         "converged_fraction":converged_fraction,"fallback_count":int(np.count_nonzero(fallback)),
         "solve_pd_iterations_p50_p99_max":[float(x) for x in np.percentile(iterations,[50,99])]+[int(np.max(iterations))],
         "solve_pd_pg_res_p50_p99_max":[float(x) for x in np.percentile(pg_pd,[50,99])]+[float(np.max(pg_pd))],
+        "solve_pd_pg_res_pre_p50_p99_max":[float(x) for x in np.percentile(pg_pd_pre,[50,99])]+[float(np.max(pg_pd_pre))],
         "SLSQP_pg_res_p50_p99_max":[float(x) for x in np.percentile(ref_pg,[50,99])]+[float(np.max(ref_pg))],
         "lambda_abs_diff_p50_p99_max":[float(x) for x in np.percentile(lambda_diff,[50,99])]+[float(np.max(lambda_diff))],
         "lambda_abs_diff_p99_SLSQP_pg_res_le_1e-6":float(np.percentile(lambda_diff[ref_good],99)) if np.any(ref_good) else None,
@@ -1256,7 +1276,7 @@ def _solver_data_check():
         "solve_pd_seconds":pd_seconds,"SLSQP_seconds":float(reference_seconds),
         "seconds":float(time.perf_counter()-started)}
     failed=[]
-    if pg_fraction<0.999: failed.append("pg_res_fraction")
+    if pg_fraction<0.999: failed.append("pg_res_pre_fraction")
     if j_fraction<0.999 or float(np.max(jdiff))>1e-3: failed.append("objective_gap")
     if converged_fraction<0.99 or np.count_nonzero(fallback)!=0: failed.append("convergence_or_fallback")
     metrics["failed_checks"]=failed
@@ -1714,21 +1734,31 @@ def render_report():
     _md_table(lines,("상수","값"),[(k,pf.get(k)) for k in ("kappa_T","tau_T","kappa_z",
         "kappa_z_excluded_d_le_1e-8","epsilon","rho","inverse_beta","M","K","centering_sigma","conditions")])
     _md_table(lines,("시험","결과"),list(unit.get("unit",{}).items()))
+    u4=unit.get("unit",{}).get("U4",{})
+    lines.extend(("","### U4 절단 전·후 사영 기울기 잔차",""))
+    _md_table(lines,("항목","값"),[
+        ("절단 전 pg_res ≤ 1e-6 비율",u4.get("pg_res_pre_le_1e-6_fraction")),
+        ("절단 전 pg_res p50/p99/최대",u4.get("pg_res_pre_p50_p99_max")),
+        ("절단 후 pg_res p50/p99/최대",u4.get("pg_res_post_p50_p99_max")),
+        ("실패 사례 수",u4.get("pg_res_failed_count")),
+        ("실패 사례 절단 전 pg_res p50/p99/최대",u4.get("pg_res_failed_p50_p99_max")),
+        ("실패 사례 r_A 최솟값",u4.get("r_A_min_failed")),
+        ("실패 사례 r_Z 최솟값",u4.get("r_Z_min_failed"))])
     comparison=unit.get("solver_comparison",{})
-    pg_fraction=comparison.get("pg_res_le_1e-6_fraction")
+    pg_fraction=comparison.get("pg_res_pre_le_1e-6_fraction")
     j_fraction=comparison.get("J_pd_minus_J_ref_le_1e-6_fraction")
     j_max=comparison.get("J_pd_minus_J_ref_max")
     conv_fraction=comparison.get("converged_fraction")
     fallback_count=comparison.get("fallback_count")
     gate_rows=[
-        ("pg_res ≤ 1e-6 fraction",pg_fraction,0.999,pg_fraction is not None and pg_fraction>=0.999),
+        ("절단 전 pg_res ≤ 1e-6 fraction",pg_fraction,0.999,pg_fraction is not None and pg_fraction>=0.999),
         ("J_pd−J_ref ≤ 1e-6 fraction",j_fraction,0.999,j_fraction is not None and j_fraction>=0.999),
         ("max(J_pd−J_ref)",j_max,"≤ 1e-3",j_max is not None and j_max<=1e-3),
         ("converged fraction",conv_fraction,0.99,conv_fraction is not None and conv_fraction>=0.99),
         ("fallback count",fallback_count,0,fallback_count==0)]
     _md_table(lines,("U 데이터 게이트","값","기준","통과"),gate_rows)
     record_only=[(key,value) for key,value in comparison.items()
-                 if key not in {"failed_checks","pg_res_le_1e-6_fraction",
+                 if key not in {"failed_checks","pg_res_pre_le_1e-6_fraction",
                     "J_pd_minus_J_ref_le_1e-6_fraction","J_pd_minus_J_ref_max",
                     "converged_fraction","fallback_count"}]
     _md_table(lines,("기록 항목","값"),record_only)

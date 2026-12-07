@@ -831,7 +831,7 @@ def train_horizon_flow():
 
     # Record the weighted training label kbar distribution with bounded memory.
     label_kbar = data.array(task_out / "labels", "candidate_kbar")
-    label_weights = data.array(task_out / "labels", "weights")
+    label_weights = data.array(task_out / "labels", "weights")[:rows]
     values, value_weights = [], []
     for lo in range(0, rows, 8192):
         values.append(np.asarray(label_kbar[lo:lo+8192]).reshape(-1))

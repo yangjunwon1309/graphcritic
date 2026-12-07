@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+ROOT=/home/yjw/graphcritic
+PY="$ROOT/.pixi/envs/bench/bin/python"
+DRIVER="$ROOT/experiments/v21ps.py"
+PS_DIR="$ROOT/outputs/robomimic/v21pf/transport_mh300/ps"
+LOGS="$ROOT/outputs/robomimic/v21pf/logs_ps"
+STAGES=(PS_L PS_F PS_E_25000 PS_E_50000 PS_E_75000 PS_E_100000 PS_report)
+
+cd "$ROOT"
+
+usage() {
+    echo "usage: $0 [--dry-run | --stage NAME]"
+}
+
+DRY_RUN=0
+ONLY_STAGE=""
+while (($#)); do
+    case "$1" in
+        --dry-run) DRY_RUN=1 ;;
+        --stage)
+            shift
+            (($#)) || { usage >&2; exit 2; }
+            ONLY_STAGE="$1"
+            ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+if [[ -n "$ONLY_STAGE" ]]; then
+    found=0
+    for stage in "${STAGES[@]}"; do [[ "$stage" == "$ONLY_STAGE" ]] && found=1; done
+    ((found)) || { echo "unknown stage: $ONLY_STAGE" >&2; exit 2; }
+    STAGES=("$ONLY_STAGE")
+fi
+
+result_path() { echo "$LOGS/$1.result.json"; }
+artifact_present() {
+    local stage="$1"
+    case "$stage" in
+        PS_L)
+            [[ -f "$PS_DIR/labels/summary.json" && -f "$PS_DIR/labels/states.npy" && \
+               -f "$PS_DIR/labels/zhat.npy" && -f "$PS_DIR/labels/mprev.npy" && \
+               -f "$PS_DIR/labels/targets.npy" && -f "$PS_DIR/labels/valid.npy" && \
+               -f "$PS_DIR/labels/source_ids.npy" ]]
+            ;;
+        PS_F)
+            [[ -f "$PS_DIR/flow/summary.json" && -f "$PS_DIR/flow/training_state.msgpack" && \
+               -f "$PS_DIR/flow/ema_25000.msgpack" && -f "$PS_DIR/flow/ema_50000.msgpack" && \
+               -f "$PS_DIR/flow/ema_75000.msgpack" && -f "$PS_DIR/flow/ema_100000.msgpack" ]]
+            ;;
+        PS_E_*)
+            local step="${stage#PS_E_}"
+            [[ -f "$PS_DIR/eval/E_$step/episodes.jsonl" && -f "$PS_DIR/eval/E_$step/summary.json" ]]
+            ;;
+        PS_report) [[ -f "$ROOT/docs/reports/v2.1ps_short_plambda_flow.md" ]] ;;
+        *) return 1 ;;
+    esac
+}
+
+is_completed() {
+    local stage="$1" record
+    record="$(result_path "$stage")"
+    [[ -f "$record" && "$(jq -r '.status // ""' "$record" 2>/dev/null)" == completed && \
+       "$(jq -r '.exit_code // -1' "$record" 2>/dev/null)" == 0 ]] && artifact_present "$stage"
+}
+
+prerequisites() {
+    case "$1" in
+        PS_F) echo PS_L ;;
+        PS_E_*) echo PS_F ;;
+        *) : ;;
+    esac
+}
+
+memory_max_bytes() {
+    local available_kb
+    available_kb="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+    [[ "$available_kb" =~ ^[0-9]+$ ]] || return 1
+    echo $((available_kb * 1024 * 4 / 5))
+}
+
+workers_for() {
+    local stage="$1" memory="$2"
+    if [[ "$stage" == PS_E_* ]]; then
+        awk -v m="$memory" 'BEGIN {w=int(0.8*m/1200000000); if(w<1) w=1; if(w>13) w=13; print w}'
+    else
+        echo 1
+    fi
+}
+
+if ((DRY_RUN)); then
+    for stage in "${STAGES[@]}"; do
+        if [[ "$stage" != PS_report ]] && is_completed "$stage"; then
+            echo "$stage: 완료(건너뜀)"
+            continue
+        fi
+        missing=()
+        for prereq in $(prerequisites "$stage"); do
+            is_completed "$prereq" || missing+=("$prereq")
+        done
+        if ((${#missing[@]})); then
+            echo "$stage: 실행 (선행 단계 미완료: ${missing[*]} → skipped_prerequisite 기록)"
+        else
+            echo "$stage: 실행"
+        fi
+    done
+    exit 0
+fi
+
+mkdir -p "$LOGS"
+exec 9>"$LOGS/.run_all.lock"
+flock -n 9 || { echo "another v21ps run_all process holds the lock" >&2; exit 73; }
+
+run_attempt() {
+    local stage="$1" flag_retry="$2" memory workers timestamp log result rc
+    memory="$(memory_max_bytes)" || { echo "cannot read MemAvailable" >&2; return 70; }
+    workers="$(workers_for "$stage" "$memory")"
+    timestamp="$(date +%Y%m%d%H%M%S)"
+    log="$LOGS/${stage}.attempt.${timestamp}.log"
+    result="$(result_path "$stage")"
+    if [[ -f "$result" ]]; then
+        mv "$result" "$LOGS/${stage}.result.previous.${timestamp}.json"
+    fi
+    echo "$stage: MemoryMax=$memory W=$workers log=$log"
+    local -a env_args=("XLA_PYTHON_CLIENT_PREALLOCATE=false"
+        "V21PS_MEMORY_MAX=$memory" "V21PS_WORKERS=$workers")
+    if [[ "$stage" == PS_F && "$flag_retry" == 0 ]]; then
+        env_args+=("XLA_FLAGS=--xla_gpu_deterministic_ops=true")
+    elif [[ "$stage" == PS_F && "$flag_retry" == 1 ]]; then
+        env_args+=("V21PS_DETERMINISTIC_FLAG_RETRIED=1")
+    fi
+
+    set +e
+    if [[ "$stage" == PS_F && "$flag_retry" == 1 ]]; then
+        systemd-run --user --scope -p "MemoryMax=$memory" -- \
+            /usr/bin/time -v env -u XLA_FLAGS "${env_args[@]}" "$PY" "$DRIVER" "$stage" 2>&1 | tee "$log"
+    else
+        systemd-run --user --scope -p "MemoryMax=$memory" -- \
+            /usr/bin/time -v env "${env_args[@]}" "$PY" "$DRIVER" "$stage" 2>&1 | tee "$log"
+    fi
+    rc=${PIPESTATUS[0]}
+    set -e
+
+    if [[ "$stage" == PS_F && "$flag_retry" == 0 && $rc -ne 0 ]] && \
+       grep -Eiq '(unknown|unrecognized|invalid).{0,80}xla_gpu_deterministic_ops|xla_gpu_deterministic_ops.{0,80}(unknown|unrecognized|invalid)' "$log"; then
+        if [[ -f "$result" ]]; then
+            mv "$result" "$LOGS/PS_F.result.deterministic_flag_failure.${timestamp}.json"
+        fi
+        echo "PS_F: XLA deterministic flag unsupported; retrying without XLA_FLAGS"
+        return 75
+    fi
+    if [[ ! -f "$result" ]]; then
+        "$PY" "$DRIVER" --record-launch-failure "$stage" "$rc" "$memory" "$workers" "$log"
+    fi
+    return "$rc"
+}
+
+set -e
+for stage in "${STAGES[@]}"; do
+    if [[ "$stage" != PS_report ]] && is_completed "$stage"; then
+        echo "$stage: 완료(건너뜀)"
+        continue
+    fi
+    missing=()
+    for prereq in $(prerequisites "$stage"); do
+        is_completed "$prereq" || missing+=("$prereq")
+    done
+    if ((${#missing[@]})); then
+        echo "$stage: skipped_prerequisite (${missing[*]})"
+        "$PY" "$DRIVER" --record-skipped "$stage" "$(IFS=,; echo "${missing[*]}")"
+        continue
+    fi
+
+    if [[ "$stage" == PS_F ]]; then
+        set +e
+        run_attempt "$stage" 0
+        rc=$?
+        set -e
+        if ((rc == 75)); then
+            set +e
+            run_attempt "$stage" 1
+            rc=$?
+            set -e
+        fi
+    else
+        set +e
+        run_attempt "$stage" 0
+        rc=$?
+        set -e
+    fi
+    if ((rc != 0)); then echo "$stage: 종료 코드 $rc" >&2; fi
+done

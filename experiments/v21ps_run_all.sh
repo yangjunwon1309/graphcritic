@@ -30,7 +30,11 @@ STAGES=(PS_L PS_F PS_E_25000 PS_E_50000 PS_E_75000 PS_E_100000 PS_report \
         LU_lo_collect_4 LU_lo_CX_L_4 LU_lo_F_4 LU_lo_E_4 \
         LU_hi_F_1 LU_hi_E_1 LU_hi_collect_2 LU_hi_CX_L_2 LU_hi_F_2 LU_hi_E_2 \
         LU_hi_collect_3 LU_hi_CX_L_3 LU_hi_F_3 LU_hi_E_3 \
-        LU_hi_collect_4 LU_hi_CX_L_4 LU_hi_F_4 LU_hi_E_4 LU_report)
+        LU_hi_collect_4 LU_hi_CX_L_4 LU_hi_F_4 LU_hi_E_4 LU_report \
+        AG_fail_graph_1 AG_fail_CX_L_1 AG_fail_F_1 AG_fail_E_1 AG_fail_collect_2 \
+        AG_fail_graph_2 AG_fail_CX_L_2 AG_fail_F_2 AG_fail_E_2 \
+        AG_all_graph_1 AG_all_CX_L_1 AG_all_F_1 AG_all_E_1 AG_all_collect_2 \
+        AG_all_graph_2 AG_all_CX_L_2 AG_all_F_2 AG_all_E_2 AG_report)
 
 cd "$ROOT"
 
@@ -373,6 +377,60 @@ artifact_present() {
             ;;
         LU_report) [[ -f "$ROOT/docs/reports/v2.1pm_long300_update.md" && \
                       -f "$ROOT/docs/reports/v2.1pm_long300_update_progress.md" ]] ;;
+        AG_*_collect_*)
+            local variant round_id directory
+            variant="${stage#AG_}"; variant="${variant%%_*}"
+            round_id="${stage##*_}"
+            directory="$PS_DIR/aug/$variant/round_$round_id/collection_full"
+            [[ -f "$directory/episodes.jsonl" && -f "$directory/meta_pre.json" && \
+               -f "$directory/meta_post.json" && -f "$directory/summary.json" ]] || return 1
+            for ((seed=2050; seed<2100; seed++)); do [[ -f "$directory/$seed.npz" ]] || return 1; done
+            ;;
+        AG_*_graph_*)
+            local variant round_id directory
+            variant="${stage#AG_}"; variant="${variant%%_*}"
+            round_id="${stage##*_}"
+            directory="$PS_DIR/aug/$variant/ws/round_$round_id/graph"
+            [[ -f "$directory/summary.json" && -f "$directory/node_rows.npy" && \
+               -f "$directory/node_demos.npy" && -f "$directory/node_cost.npy" && \
+               -f "$directory/cost_steps.npy" && -f "$directory/component_edges_upper.npy" && \
+               -f "$directory/local_radii.npy" && \
+               -f "$PS_DIR/aug/$variant/ws/round_$round_id/graph_stage_summary.json" && \
+               -f "$directory/candidates/cand_index.npy" && \
+               -f "$directory/candidates/cand_onew.npy" && \
+               -f "$directory/candidates/cand_C_self.npy" && \
+               -f "$directory/candidates/cand_C_succ.npy" && \
+               -f "$directory/candidates/cand_succ_index.npy" && \
+               -f "$directory/candidates/cand_is_online.npy" ]]
+            ;;
+        AG_*_CX_L_*)
+            local variant round_id directory
+            variant="${stage#AG_}"; variant="${variant%%_*}"
+            round_id="${stage##*_}"
+            directory="$PS_DIR/aug/$variant/round_$round_id/cx_labels"
+            [[ -f "$directory/summary.json" && -f "$directory/diagnostics.npz" && \
+               -f "$directory/states.npy" && -f "$directory/zhat.npy" && \
+               -f "$directory/mprev.npy" && -f "$directory/valid.npy" && \
+               -f "$directory/goals.npy" && -f "$directory/weights.npy" && \
+               -f "$directory/energy.npy" && -f "$directory/source.npy" && -f "$directory/rho.npy" ]]
+            ;;
+        AG_*_F_*)
+            local variant round_id step directory
+            variant="${stage#AG_}"; variant="${variant%%_*}"
+            round_id="${stage##*_}"; step=$((300000+20000*round_id))
+            directory="$PS_DIR/aug/$variant/round_$round_id/flow"
+            [[ -f "$directory/summary.json" && -f "$directory/ema_$step.msgpack" && \
+               -f "$directory/training_state.msgpack" ]]
+            ;;
+        AG_*_E_*)
+            local variant round_id directory
+            variant="${stage#AG_}"; variant="${variant%%_*}"
+            round_id="${stage##*_}"
+            directory="$PS_DIR/aug/$variant/round_$round_id/eval"
+            [[ -f "$directory/episodes.jsonl" && -f "$directory/summary.json" ]]
+            ;;
+        AG_report) [[ -f "$ROOT/docs/reports/v2.1pm_aug2.md" && \
+                      -f "$ROOT/docs/reports/v2.1pm_aug2_progress.md" ]] ;;
         *) return 1 ;;
     esac
 }
@@ -451,6 +509,18 @@ prerequisites() {
         LU_report)
             for chain in lo hi; do for round_id in 1 2 3 4; do echo "LU_${chain}_E_$round_id"; done; done
             ;;
+        AG_*_graph_1) echo LG_collect ;;
+        AG_*_graph_2)
+            local variant; variant="${1#AG_}"; variant="${variant%%_*}"
+            echo "AG_${variant}_collect_2"; echo "AG_${variant}_graph_1" ;;
+        AG_*_CX_L_*) local variant; variant="${1#AG_}"; variant="${variant%%_*}"; echo "AG_${variant}_graph_${1##*_}" ;;
+        AG_*_F_1) local variant; variant="${1#AG_}"; variant="${variant%%_*}"; echo "AG_${variant}_CX_L_1"; echo LG_F ;;
+        AG_*_F_2) local variant; variant="${1#AG_}"; variant="${variant%%_*}"; echo "AG_${variant}_CX_L_2"; echo "AG_${variant}_F_1" ;;
+        AG_*_E_*) local variant; variant="${1#AG_}"; variant="${variant%%_*}"; echo "AG_${variant}_F_${1##*_}" ;;
+        AG_*_collect_2) local variant; variant="${1#AG_}"; variant="${variant%%_*}"; echo "AG_${variant}_F_1" ;;
+        AG_report)
+            for variant in fail all; do for round_id in 1 2; do echo "AG_${variant}_E_$round_id"; done; done
+            ;;
         *) : ;;
     esac
 }
@@ -470,7 +540,8 @@ workers_for() {
           "$stage" == AB_E_* || "$stage" == CX_E || "$stage" == CX2_E || \
           "$stage" == LG_E_* || "$stage" == LG_collect || "$stage" == LG_B0_E || "$stage" == LG_B1_E || \
           "$stage" == LR_collect_* || "$stage" == LR_E_* || "$stage" == LS_E_* || \
-          "$stage" == LU_*_collect_* || "$stage" == LU_*_E_* ]]; then
+          "$stage" == LU_*_collect_* || "$stage" == LU_*_E_* || \
+          "$stage" == AG_*_collect_* || "$stage" == AG_*_E_* ]]; then
         awk -v m="$memory" 'BEGIN {w=int(0.8*m/1200000000); if(w<1) w=1; if(w>13) w=13; print w}'
     else
         echo 1
@@ -532,7 +603,9 @@ run_attempt() {
           "$stage" == LG_B0_E || "$stage" == LG_B1_E || "$stage" == LR_collect_* || \
           "$stage" == LR_CX_L_* || "$stage" == LR_F_* || "$stage" == LR_E_* || "$stage" == LS_E_* || \
           "$stage" == LU_*_collect_* || "$stage" == LU_*_CX_L_* || \
-          "$stage" == LU_*_F_* || "$stage" == LU_*_E_* ]]; then
+          "$stage" == LU_*_F_* || "$stage" == LU_*_E_* || \
+          "$stage" == AG_*_collect_* || "$stage" == AG_*_graph_* || \
+          "$stage" == AG_*_CX_L_* || "$stage" == AG_*_F_* || "$stage" == AG_*_E_* ]]; then
         {
             echo "[$stage] GPU preflight: nvidia-smi"
             nvidia-smi

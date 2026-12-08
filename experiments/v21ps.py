@@ -42,6 +42,8 @@ PM_AB_LABELS_OFF = PM_ABLATION_R1 / "labels_offcand"
 PM_AB_REPORT = ROOT / "docs/reports/v2.1pm_online_ablation_r1.md"
 PM_CROSSING_R1 = PS / "crossing_r1"
 PM_CX_REPORT = ROOT / "docs/reports/v2.1pm_crossing_r1.md"
+PM_CROSSING2_R1 = PS / "crossing2_r1"
+PM_CX2_REPORT = ROOT / "docs/reports/v2.1pm_crossing2_r1.md"
 SEEDS = tuple(range(1000, 1050))
 E_STEPS = (25000, 50000, 75000, 100000)
 LABEL_BLOCK = 4096
@@ -68,7 +70,8 @@ AB_VARIANTS = ("V1", "V2", "V3")
 AB_STAGES = ("AB_L_off", *(f"AB_F_{variant}" for variant in AB_VARIANTS),
              *(f"AB_E_{variant}" for variant in AB_VARIANTS), "AB_report")
 CX_STAGES = ("CX_L", "CX_F", "CX_E", "CX_report")
-STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES, *AB_STAGES, *CX_STAGES)
+CX2_STAGES = ("CX2_L", "CX2_F", "CX2_E", "CX2_report")
+STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES, *AB_STAGES, *CX_STAGES, *CX2_STAGES)
 
 sys.path[:0] = [str(ROOT), str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"),
                 str(ROOT / "third_party/fql"), str(ROOT / "experiments")]
@@ -168,6 +171,14 @@ def output_path(stage: str) -> Path:
         return PM_CROSSING_R1 / "eval" / "E"
     if stage == "CX_report":
         return PM_CX_REPORT
+    if stage == "CX2_L":
+        return PM_CROSSING2_R1 / "labels"
+    if stage == "CX2_F":
+        return PM_CROSSING2_R1 / "flow"
+    if stage == "CX2_E":
+        return PM_CROSSING2_R1 / "eval" / "E"
+    if stage == "CX2_report":
+        return PM_CX2_REPORT
     raise ValueError(stage)
 
 
@@ -291,6 +302,23 @@ def artifacts_exist(stage: str) -> bool:
         return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
     if stage == "CX_report":
         return PM_CX_REPORT.is_file()
+    if stage == "CX2_L":
+        directory = PM_CROSSING2_R1 / "labels"
+        return (PM_CROSSING_R1 / "thresholds.json").is_file() and \
+            all((directory / f"{name}.npy").is_file() for name in
+                ("states", "zhat", "mprev", "valid", "goals", "weights", "energy", "source", "rho")) and \
+            (directory / "summary.json").is_file() and (directory / "kd_traces.json").is_file()
+    if stage == "CX2_F":
+        directory = PM_CROSSING2_R1 / "flow"
+        summary = directory / "summary.json"
+        return summary.is_file() and (read_json(summary).get("N_on") == 0 or
+            ((directory / "ema_120000.msgpack").is_file() and
+             (directory / "training_state.msgpack").is_file()))
+    if stage == "CX2_E":
+        directory = PM_CROSSING2_R1 / "eval" / "E"
+        return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
+    if stage == "CX2_report":
+        return PM_CX2_REPORT.is_file()
     return False
 
 
@@ -2547,7 +2575,225 @@ def make_cx_labels(thresholds=None):
     return summary
 
 
-def train_cx():
+def make_cx2_labels():
+    """Build crossing labels using the round-1 successful-rollout support boundary."""
+    import v21gf_transport as transport
+    import v21gf_transport_data as data
+    from v21gf_candidates import query_candidates
+    from v21gf_task import TRANSPORT, raw_state
+
+    started = time.perf_counter()
+    thresholds = read_json(PM_CROSSING_R1 / "thresholds.json")
+    stats = read_json(W_OUT / "constants.json")
+    pf_constants = read_json(W_OUT / "pf_constants.json")
+    kappa_t = float(pf_constants["kappa_T"])
+    tau = float(pf_constants["tau_T"])
+    table = transport.table_for(0)
+    graph_observations = data.array(data.graph_dir(0), "observations")
+    _directory, episodes = _cx_collection_episodes()
+    perturb_scale = float(read_json(TRK_PATH / "constants.json")["perturb_scale"])
+
+    success_kd, failure_kd = [], []
+    failed_episode_count = sum(not episode["success"] for episode in episodes)
+    per_episode = {}
+    for episode in episodes:
+        records = episode["records"]
+        if not records:
+            per_episode[int(episode["seed"])] = {"records": records, "success": episode["success"],
+                                                   "kd": np.empty(0), "inside_E": np.empty(0, bool)}
+            continue
+        observations = np.stack([record["observation"] for record in records])
+        query = data.normalize(raw_state(TRANSPORT, observations), stats, "T")
+        queried = query_candidates(query, table, tau, kappa_t)
+        kd = kappa_t * np.asarray(queried.nearest_dist, dtype=np.float64)
+        inside_e = np.asarray(queried.E_size > 0, dtype=bool)
+        for index, record in enumerate(records):
+            record["kd"] = float(kd[index])
+            record["E_size"] = int(queried.E_size[index])
+            record["inside_E"] = bool(inside_e[index])
+        (success_kd if episode["success"] else failure_kd).append(kd)
+        per_episode[int(episode["seed"])] = {"records": records, "success": bool(episode["success"]),
+                                               "kd": kd, "inside_E": inside_e}
+    success_kd = np.concatenate(success_kd) if success_kd else np.empty(0, dtype=np.float64)
+    failure_kd = np.concatenate(failure_kd) if failure_kd else np.empty(0, dtype=np.float64)
+    if not len(success_kd):
+        raise RuntimeError("CX2 requires successful round-1 collection decisions to set q_succ")
+    q_succ = float(np.percentile(success_kd, 90))
+
+    def departure_indices(flags):
+        flags = np.asarray(flags, dtype=bool)
+        return [index for index, inside in enumerate(flags) if inside and
+                not np.any(flags[index + 1:min(index + 4, len(flags))])]
+
+    crossing_by_key = {}
+    cx2_departures, cx_departures, trace_rows = {}, {}, []
+    for seed, episode in per_episode.items():
+        if episode["success"]:
+            continue
+        records = episode["records"]
+        support = episode["kd"] <= q_succ
+        new_departures = departure_indices(support)
+        old_departures = departure_indices(episode["inside_E"])
+        cx2_departures[seed] = [int(records[index]["decision"]) for index in new_departures]
+        cx_departures[seed] = [int(records[index]["decision"]) for index in old_departures]
+        episode_traces = []
+        for departure in new_departures:
+            for index in range(max(0, departure - 3), departure + 1):
+                if support[index]:
+                    record = records[index]
+                    key = (int(record["seed"]), int(record["frame"]), int(record["decision"]))
+                    crossing_by_key[key] = record
+            trace = []
+            for index in range(max(0, departure - 10), min(len(records), departure + 11)):
+                record = records[index]
+                trace.append({
+                    "offset": int(index - departure),
+                    "decision": int(record["decision"]),
+                    "kd": float(episode["kd"][index]),
+                    "support": bool(support[index]),
+                    "E_size": int(record["E_size"]),
+                })
+            episode_traces.append({"departure_decision": int(records[departure]["decision"]),
+                                   "trace": trace})
+        trace_rows.append({"seed": seed, "departure_decisions": cx2_departures[seed],
+                           "departures": episode_traces})
+
+    crossing = list(crossing_by_key.values())
+    original = _cx_label_many(crossing, stats=stats, pf_constants=pf_constants, table=table,
+                              graph_observations=graph_observations, thresholds=thresholds)
+    crossing_count = len(crossing)
+    dist_score = np.asarray([record["kd"] for record in crossing], dtype=np.float64)
+    e_present = np.asarray(original["valid"], dtype=bool)
+    e_empty_count = int(np.count_nonzero(~e_present))
+
+    cosine_by_variant = []
+    perturb_for_test = {}
+    for variant in range(1, 5):
+        perturbed = _cx_perturb_records(crossing, variant, stats=stats,
+                                        perturb_scale=perturb_scale)
+        labeled = _cx_label_many(perturbed, stats=stats, pf_constants=pf_constants, table=table,
+                                 graph_observations=graph_observations, thresholds=thresholds)
+        perturb_for_test[variant] = labeled
+        cosine = _cx_cosine(original["best_motion"], labeled["best_motion"])
+        cosine[~e_present | ~np.asarray(labeled["valid"], dtype=bool)] = 0.0
+        cosine_by_variant.append(cosine)
+    cosine_mean = np.mean(np.stack(cosine_by_variant), axis=0) if crossing_count else np.empty(0)
+    pass_perturb = e_present & (cosine_mean >= 0.8)
+    passed_indices = np.flatnonzero(pass_perturb)
+    passed_records = [crossing[int(index)] for index in passed_indices]
+
+    row_values = {name: [] for name in
+                  ("states", "zhat", "mprev", "goals", "weights", "energy", "source", "rho")}
+    map_slot_rows = []
+
+    def append_rows(records_for_rows, labeled_rows, variant):
+        valid_rows = np.flatnonzero(np.asarray(labeled_rows["valid"], dtype=bool))
+        for local in valid_rows:
+            record = records_for_rows[int(local)]
+            for name in ("states", "zhat", "mprev", "goals", "weights", "energy"):
+                row_values[name].append(labeled_rows[name][local])
+            row_values["source"].append((record["seed"], record["frame"], record["decision"], variant))
+            row_values["rho"].append(labeled_rows["rho"][local])
+            map_slot_rows.append(bool(labeled_rows["map_slot"][local]))
+
+    if len(passed_indices):
+        base_passed = {key: np.asarray(value)[passed_indices] for key, value in original.items()}
+        append_rows(passed_records, base_passed, 0)
+        for variant in range(1, 5):
+            variant_rows = {key: np.asarray(value)[passed_indices]
+                            for key, value in perturb_for_test[variant].items()}
+            variant_records = _cx_perturb_records(crossing, variant, stats=stats,
+                                                  perturb_scale=perturb_scale)
+            append_rows([variant_records[int(index)] for index in passed_indices], variant_rows, variant)
+        for variant in range(5, 9):
+            perturbed = _cx_perturb_records(passed_records, variant, stats=stats,
+                                            perturb_scale=perturb_scale)
+            labeled = _cx_label_many(perturbed, stats=stats, pf_constants=pf_constants, table=table,
+                                     graph_observations=graph_observations, thresholds=thresholds)
+            append_rows(perturbed, labeled, variant)
+
+    def array(name, dtype, shape):
+        return np.asarray(row_values[name], dtype=dtype).reshape(shape)
+
+    arrays = {
+        "states": array("states", np.float32, (-1, 119)),
+        "zhat": array("zhat", np.float32, (-1, 16)),
+        "mprev": array("mprev", np.uint8, (-1,)),
+        "valid": np.ones(len(row_values["source"]), dtype=bool),
+        "goals": array("goals", np.float32, (-1, 17, 16)),
+        "weights": array("weights", np.float32, (-1, 17)),
+        "energy": array("energy", np.float32, (-1, 17)),
+        "source": array("source", np.int32, (-1, 4)),
+        "rho": array("rho", np.float32, (-1,)),
+    }
+    output = PM_CROSSING2_R1 / "labels"
+    output.mkdir(parents=True, exist_ok=True)
+    array_hashes = {}
+    for name, values in arrays.items():
+        path = output / f"{name}.npy"
+        temporary = path.with_suffix(".npy.tmp")
+        with temporary.open("wb") as stream:
+            np.save(stream, values, allow_pickle=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+        array_hashes[name] = sha(path)
+
+    paired_differences = []
+    for seed in sorted(set(cx_departures) & set(cx2_departures)):
+        for old_decision, new_decision in zip(cx_departures[seed], cx2_departures[seed]):
+            paired_differences.append(old_decision - new_decision)
+
+    def p10_p50_p90(values):
+        values = np.asarray(values, dtype=np.float64)
+        return np.percentile(values, [10, 50, 90]).tolist() if len(values) else None
+
+    crossing_rho = np.asarray(original["rho"], dtype=np.float64)[e_present]
+    passed_rho = np.asarray(original["rho"], dtype=np.float64)[passed_indices]
+    passed = np.flatnonzero(pass_perturb)
+    summary = {
+        "q_succ": q_succ,
+        "success_decision_kd_p10_p50_p90": p10_p50_p90(success_kd),
+        "failure_decision_kd_p10_p50_p90": p10_p50_p90(failure_kd),
+        "failed_episode_count": int(failed_episode_count),
+        "departure_point_count": int(sum(len(value) for value in cx2_departures.values())),
+        "crossing_state_count": int(crossing_count),
+        "empty_E_crossing_state_count": e_empty_count,
+        "perturbation_consistency_pass_count": int(np.count_nonzero(pass_perturb)),
+        "training_row_count": int(len(arrays["valid"])),
+        "crossing_state_metrics": {
+            "kd_p10_p50_p90": p10_p50_p90(dist_score),
+            "rho_p10_p50_p90": p10_p50_p90(crossing_rho),
+            "rho_defined_count": int(len(crossing_rho)),
+            "cosine_mean_p10_p50_p90": p10_p50_p90(cosine_mean),
+        },
+        "passed_state_metrics": {
+            "kd_p10_p50_p90": p10_p50_p90(dist_score[passed]),
+            "rho_p10_p50_p90": p10_p50_p90(passed_rho),
+            "cosine_mean_p10_p50_p90": p10_p50_p90(cosine_mean[passed]),
+            "gbar_norm_preclip_p50": float(np.percentile(original["gbar_norm_preclip"][passed], 50))
+                if len(passed) else None,
+            "gbar_norm_postclip_p50": float(np.percentile(original["gbar_norm_postclip"][passed], 50))
+                if len(passed) else None,
+            "map_slot_fraction": float(np.mean(map_slot_rows)) if map_slot_rows else None,
+        },
+        "cx_departure_pairing": {
+            "pair_count": int(len(paired_differences)),
+            "cx_minus_cx2_decision_p50": float(np.percentile(paired_differences, 50))
+                if paired_differences else None,
+            "pairing": "within-episode departure order",
+        },
+        "thresholds": thresholds,
+        "array_sha256": array_hashes,
+        "arrays": {name: str(output / f"{name}.npy") for name in arrays},
+        "seconds": time.perf_counter() - started,
+    }
+    write_json(output / "summary.json", summary)
+    write_json(output / "kd_traces.json", trace_rows)
+    return summary
+
+
+def train_cx(crossing_root=PM_CROSSING_R1, stage_name="CX_F"):
     import flax.serialization as serial
     import jax
     import jax.numpy as jnp
@@ -2555,13 +2801,13 @@ def train_cx():
     from agents.dqc import DQCAgent
 
     started = time.perf_counter()
-    output = PM_CROSSING_R1 / "flow"
+    output = crossing_root / "flow"
     output.mkdir(parents=True, exist_ok=True)
     global_start, global_end = 100000, 120000
     fields = ("states", "zhat", "mprev", "goals", "weights")
     offline = {name: np.load(PM_LABELS / f"{name}.npy", mmap_mode="r", allow_pickle=False)
                for name in (*fields, "valid")}
-    online_dir = PM_CROSSING_R1 / "labels"
+    online_dir = crossing_root / "labels"
     online_data = {name: np.load(online_dir / f"{name}.npy", mmap_mode="r", allow_pickle=False)
                    for name in (*fields, "valid")}
     offline_rows = np.flatnonzero(offline["valid"])
@@ -2635,7 +2881,7 @@ def train_cx():
         if completed_steps % 5000 == 0:
             mse = float(loss)
             mse_history.append({"step": global_start + completed_steps, "mse": mse})
-            print(f"CX_F step={completed_steps}/20000 global={global_start + completed_steps} "
+            print(f"{stage_name} step={completed_steps}/20000 global={global_start + completed_steps} "
                   f"mse={mse:.8g}", flush=True)
 
     ema_path = output / f"ema_{global_end}.msgpack"
@@ -2652,6 +2898,10 @@ def train_cx():
         "devices": [str(device) for device in jax.devices()]}
     write_json(output / "summary.json", result)
     return result
+
+
+def train_cx2():
+    return train_cx(PM_CROSSING2_R1, stage_name="CX2_F")
 
 
 def generate_pm_crossing_report():
@@ -2769,6 +3019,137 @@ def generate_pm_crossing_report():
     return {"report": str(PM_CX_REPORT), "sha256": sha(PM_CX_REPORT)}
 
 
+def generate_pm_crossing2_report():
+    cx_label_path = PM_CROSSING_R1 / "labels" / "summary.json"
+    cx2_label_path = PM_CROSSING2_R1 / "labels" / "summary.json"
+    cx_flow_path = PM_CROSSING2_R1 / "flow" / "summary.json"
+    cx_eval_path = PM_CROSSING2_R1 / "eval" / "E" / "summary.json"
+    cx = read_json(cx_label_path) if cx_label_path.is_file() else {}
+    cx2 = read_json(cx2_label_path) if cx2_label_path.is_file() else {}
+    flow = read_json(cx_flow_path) if cx_flow_path.is_file() else {}
+    evaluation = read_json(cx_eval_path) if cx_eval_path.is_file() else {}
+    cx_metrics = cx.get("crossing_state_metrics", {})
+    cx2_metrics = cx2.get("crossing_state_metrics", {})
+    passed = cx2.get("passed_state_metrics", {})
+    thresholds = cx2.get("thresholds", {})
+
+    def score(summary):
+        if not summary:
+            return "건너뜀"
+        return f"{summary.get('successes', '—')}/50 ({_fmt(summary.get('success_length_p50'))})"
+
+    lines = ["# Graph Critic v2.1pm crossing-state fine-tuning 2", "",
+        f"HEAD: `{subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()}`",
+        "", "## 1. Fixed-seed results (1000–1049)", ""]
+    rows = [
+        ("CX2", f"q_succ={_fmt(cx2.get('q_succ'))}", flow.get("N_on", cx2.get("training_row_count", "—")),
+         f"{_fmt(flow.get('f'))} / {_fmt(flow.get('actual_online_fraction'))}",
+         _fmt(flow.get("online_row_average_reuse")), score(evaluation)),
+        ("CX (E boundary)", "E_size > 0", 1287, "0.0125684 / 0.0117188", "46.62", "26/50 (526.5)"),
+        ("π₀", "offline 100k", 0, "0 / 0", 0, "26/50 (486.5)"),
+        ("V3", "offline candidates / natural fraction", 34, "5.79049e-05 / 6.11328e-05", "9.20588", "20/50 (495.5)"),
+        ("V2", "online candidates / natural fraction", 2129, "0.00361298 / 0.00363379", "8.73884", "16/50 (478)"),
+        ("V1", "offline candidates / 0.25", 34, "0.25 / 0.25", "37647.1", "14/50 (499.5)"),
+        ("π₁", "online candidates / 0.25", 2129, "0.25 / 0.25", "601.221", "10/50 (526)"),
+    ]
+    _table(lines, ("policy", "departure boundary", "online rows", "f target / actual", "mean reuse",
+                   "success (/50, successful length p50)"), rows)
+
+    lines.extend(("", "## 2. Label summary", ""))
+    _table(lines, ("setting", "value"), [
+        ("support boundary", "κ_T d_min ≤ q_succ"),
+        ("q_succ percentile", 90),
+        ("departure horizon L (decisions)", 3),
+        ("crossing context K (decisions)", 4),
+        ("perturbation consistency threshold", 0.8),
+        ("consistency perturbation variants", 4),
+        ("training perturbation variants", 8),
+        ("online row reuse cap R", 50),
+        ("label candidate set", "E; empty E excluded"),
+    ])
+    label_rows = [
+        ("q_succ", cx2.get("q_succ"), "—"),
+        ("success decision kd p10/p50/p90", cx2.get("success_decision_kd_p10_p50_p90"), "—"),
+        ("failure decision kd p10/p50/p90", cx2.get("failure_decision_kd_p10_p50_p90"), "—"),
+        ("failed episodes", cx2.get("failed_episode_count"), 31),
+        ("departure points", cx2.get("departure_point_count"), 62),
+        ("crossing states", cx2.get("crossing_state_count"), cx.get("crossing_state_count")),
+        ("empty E crossing states", cx2.get("empty_E_crossing_state_count"), "—"),
+        ("perturbation consistency pass / accepted", cx2.get("perturbation_consistency_pass_count"),
+         cx.get("criterion_counts", {}).get("accepted_crossing_states")),
+        ("training rows", cx2.get("training_row_count"), cx.get("training_row_count")),
+        ("crossing kd p10/p50/p90", cx2_metrics.get("kd_p10_p50_p90"),
+         cx_metrics.get("kappa_T_d_min_p10_p50_p90")),
+        ("crossing rho p10/p50/p90", cx2_metrics.get("rho_p10_p50_p90"),
+         cx_metrics.get("rho_p10_p50_p90")),
+        ("rho defined count", cx2_metrics.get("rho_defined_count"), cx.get("crossing_state_count")),
+        ("crossing cosine mean p10/p50/p90", cx2_metrics.get("cosine_mean_p10_p50_p90"),
+         cx_metrics.get("perturbation_cosine_mean_p10_p50_p90")),
+        ("passing kd p10/p50/p90", passed.get("kd_p10_p50_p90"), "—"),
+        ("passing rho p10/p50/p90", passed.get("rho_p10_p50_p90"), "—"),
+        ("passing cosine mean p10/p50/p90", passed.get("cosine_mean_p10_p50_p90"), "—"),
+        ("passing gbar norm preclip p50", passed.get("gbar_norm_preclip_p50"), "—"),
+        ("passing gbar norm postclip p50", passed.get("gbar_norm_postclip_p50"), "—"),
+        ("passing MAP slot fraction", passed.get("map_slot_fraction"), "—"),
+        ("P_max arm 0/1", thresholds.get("P_max"), "same as CX"),
+        ("R_max arm 0/1", thresholds.get("R_max"), "same as CX"),
+        ("D_max", thresholds.get("D_max"), "same as CX"),
+        ("CX minus CX2 paired departure decision p50",
+         cx2.get("cx_departure_pairing", {}).get("cx_minus_cx2_decision_p50"), "—"),
+        ("paired departures", cx2.get("cx_departure_pairing", {}).get("pair_count"), "—"),
+    ]
+    _table(lines, ("item", "CX2", "CX (E boundary)"), label_rows)
+
+    lines.extend(("", "## 3. kd trace around departures", ""))
+    trace_path = PM_CROSSING2_R1 / "labels" / "kd_traces.json"
+    traces = read_json(trace_path) if trace_path.is_file() else []
+    trace_rows = []
+    for offset in range(-10, 11):
+        values = [float(point["kd"]) for episode in traces
+                  for departure in episode.get("departures", [])
+                  for point in departure.get("trace", []) if int(point["offset"]) == offset]
+        trace_rows.append((offset, len(values), _fmt(float(np.median(values)) if values else None)))
+    _table(lines, ("decision offset", "n", "kd p50"), trace_rows)
+
+    lines.extend(("", "## 4. Decision diagnostics", ""))
+    _table(lines, ("stage", "frame", "decisions", "zbar outside old arm0", "zbar outside old arm1",
+        "coherence p50", "gripper sign-change arm0", "gripper sign-change arm1"), _decision_summary("CX2_E"))
+    lines.extend(("", "### Progress reached ratio", ""))
+    episodes = _read_episodes("CX2_E")
+    progress_rows = []
+    for success in (True, False):
+        selected = [episode for episode in episodes if bool(episode.get("success")) == success]
+        reached = []
+        for index in range(5):
+            count = sum(len(ep.get("progress_first_frame", [])) > index and
+                        ep["progress_first_frame"][index] is not None for ep in selected)
+            reached.append(_fmt(count / len(selected) if selected else None))
+        progress_rows.append(("success" if success else "failure", len(selected), *reached))
+    _table(lines, ("outcome", "episodes", "lid", "lift", "deliver", "payload_bin", "trash_bin"),
+           progress_rows)
+
+    lines.extend(("", "## 5. Stage time and resources", ""))
+    stage_rows = []
+    for stage in ("CX2_L", "CX2_F", "CX2_E", "CX2_report"):
+        record = _get_record(stage)
+        eps = 50.0 / float(record["wall_time_seconds"]) if stage == "CX2_E" and record.get("wall_time_seconds") else None
+        stage_rows.append((stage, record.get("status", "not_run"), record.get("exit_code", "—"),
+            _fmt(record.get("wall_time_seconds")), record.get("MemoryMax", "—"), record.get("W", "—"),
+            record.get("max_process_tree_PSS_bytes", "—"), record.get("max_process_tree_RSS_bytes", "—"),
+            _fmt(eps), record.get("GPU", "—")))
+    _table(lines, ("stage", "status", "exit", "wall s", "MemoryMax", "W", "max PSS", "max RSS",
+        "episodes/s", "GPU"), stage_rows)
+    lines.extend(("", "## Commits", ""))
+    commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline",
+        "origin/v2.1oc..HEAD"], text=True).splitlines()
+    lines.extend(f"- {commit}" for commit in commits)
+    lines.extend(("", "## push 명령", "",
+        "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc"))
+    PM_CX2_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    PM_CX2_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"report": str(PM_CX2_REPORT), "sha256": sha(PM_CX2_REPORT)}
+
+
 def _stage_dispatch(stage: str, workers: int):
     if stage == "PS_L":
         pf._enable_pd_x64()
@@ -2859,6 +3240,20 @@ def _stage_dispatch(stage: str, workers: int):
                       eval_dir=PM_CROSSING_R1 / "eval", stage_prefix="CX", eval_name="E")
     if stage == "CX_report":
         return {"report": str(PM_CX_REPORT), "generated": generate_pm_crossing_report()}
+    if stage == "CX2_L":
+        pf._enable_pd_x64()
+        import jax
+        return {"labels": make_cx2_labels(), "devices": [str(device) for device in jax.devices()]}
+    if stage == "CX2_F":
+        return train_cx2()
+    if stage == "CX2_E":
+        flow_summary = read_json(PM_CROSSING2_R1 / "flow" / "summary.json")
+        if int(flow_summary.get("N_on", -1)) == 0:
+            return {"skipped": "N_on=0", "N_on": 0}
+        return run_ps(120000, workers, flow_dir=PM_CROSSING2_R1 / "flow",
+                      eval_dir=PM_CROSSING2_R1 / "eval", stage_prefix="CX2", eval_name="E")
+    if stage == "CX2_report":
+        return {"report": str(PM_CX2_REPORT), "generated": generate_pm_crossing2_report()}
     raise ValueError(stage)
 
 
@@ -2897,6 +3292,8 @@ def _run_cli_stage(stage: str):
             generate_pm_ablation_report()
         elif stage == "CX_report":
             generate_pm_crossing_report()
+        elif stage == "CX2_report":
+            generate_pm_crossing2_report()
         print(json.dumps({k: record[k] for k in ("stage", "status", "exit_code", "MemoryMax",
             "W", "wall_time_seconds", "max_process_tree_PSS_bytes", "max_process_tree_RSS_bytes", "GPU")},
             ensure_ascii=False), flush=True)
@@ -2944,7 +3341,7 @@ def _get_record(stage):
 
 def _read_episodes(stage):
     if stage.startswith(("ON_collect_", "ON2_collect_")) or stage in (
-            "ON_E4", "ON2_E4", *ON2_FIXED_EVALS, "CX_E") or stage.startswith("AB_E_"):
+            "ON_E4", "ON2_E4", *ON2_FIXED_EVALS, "CX_E", "CX2_E") or stage.startswith("AB_E_"):
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
     if not (stage.startswith("PS_E_") or stage.startswith("PM_E_")):
         return []

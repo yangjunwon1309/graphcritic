@@ -37,6 +37,9 @@ PM_ON_REPORT = ROOT / "docs/reports/v2.1pm_online.md"
 PM_ONLINE2 = PS / "online2"
 PM_ON2_REPORT = ROOT / "docs/reports/v2.1pm_online2.md"
 PM_ON2_FIXED_REPORT = ROOT / "docs/reports/v2.1pm_online2_fixed_seed.md"
+PM_ABLATION_R1 = PS / "ablation_r1"
+PM_AB_LABELS_OFF = PM_ABLATION_R1 / "labels_offcand"
+PM_AB_REPORT = ROOT / "docs/reports/v2.1pm_online_ablation_r1.md"
 SEEDS = tuple(range(1000, 1050))
 E_STEPS = (25000, 50000, 75000, 100000)
 LABEL_BLOCK = 4096
@@ -59,7 +62,10 @@ ON2_STAGES = tuple(
         f"ON2_L_{round_id}", f"ON2_F_{round_id}")) + (
             "ON2_E4", "ON2_report", "ON2_E1", "ON2_E2", "ON2_E3", "ON2_evalcmp_report")
 ON2_FIXED_EVALS = ("ON2_E1", "ON2_E2", "ON2_E3")
-STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES)
+AB_VARIANTS = ("V1", "V2", "V3")
+AB_STAGES = ("AB_L_off", *(f"AB_F_{variant}" for variant in AB_VARIANTS),
+             *(f"AB_E_{variant}" for variant in AB_VARIANTS), "AB_report")
+STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES, *AB_STAGES)
 
 sys.path[:0] = [str(ROOT), str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"),
                 str(ROOT / "third_party/fql"), str(ROOT / "experiments")]
@@ -143,6 +149,14 @@ def output_path(stage: str) -> Path:
         return PM_ON2_REPORT
     if stage == "ON2_evalcmp_report":
         return PM_ON2_FIXED_REPORT
+    if stage == "AB_L_off":
+        return PM_AB_LABELS_OFF
+    if stage.startswith("AB_F_"):
+        return PM_ABLATION_R1 / f"flow_{stage.removeprefix('AB_F_')}"
+    if stage.startswith("AB_E_"):
+        return PM_ABLATION_R1 / "eval" / stage.removeprefix("AB_E_")
+    if stage == "AB_report":
+        return PM_AB_REPORT
     raise ValueError(stage)
 
 
@@ -234,6 +248,20 @@ def artifacts_exist(stage: str) -> bool:
     if stage == "ON2_report":
         return PM_ON2_REPORT.is_file()
     if stage == "ON2_evalcmp_report":
+        return PM_ON2_FIXED_REPORT.is_file()
+    if stage == "AB_L_off":
+        directory = output_path(stage)
+        return all((directory / f"{name}.npy").is_file() for name in
+            ("states", "zhat", "mprev", "valid", "goals", "weights", "energy", "source", "delta")) and \
+            (directory / "summary.json").is_file()
+    if stage.startswith("AB_F_"):
+        directory = output_path(stage)
+        return (directory / "ema_120000.msgpack").is_file() and \
+            (directory / "training_state.msgpack").is_file() and (directory / "summary.json").is_file()
+    if stage.startswith("AB_E_"):
+        directory = output_path(stage)
+        return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
+    if stage == "AB_report":
         return False
     return False
 
@@ -1525,7 +1553,8 @@ def make_pm_dagger_labels(round_id: int):
     return summary
 
 
-def make_pm_dagger2_labels(round_id: int):
+def make_pm_dagger2_labels(round_id: int, *, candidate_round_id: int | None = None,
+                           output_dir: Path | None = None):
     """Build online2 labels without the long-distance nearest-candidate replacement."""
     import v21gf_transport_data as data
     from v21gf_task import TRANSPORT, velocity
@@ -1534,10 +1563,11 @@ def make_pm_dagger2_labels(round_id: int):
 
     started = time.perf_counter()
     round_id = int(round_id)
+    candidate_round_id = round_id if candidate_round_id is None else int(candidate_round_id)
     stats = read_json(W_OUT / "constants.json")
     pf_constants = read_json(W_OUT / "pf_constants.json")
-    table = transport.table_for(round_id)
-    graph_observations = data.array(data.graph_dir(round_id), "observations")
+    table = transport.table_for(candidate_round_id)
+    graph_observations = data.array(data.graph_dir(candidate_round_id), "observations")
     directory = collection_dir(round_id)
     episode_records = _read_jsonl(directory / "episodes.jsonl")
     records = []
@@ -1564,7 +1594,7 @@ def make_pm_dagger2_labels(round_id: int):
     if not records:
         raise RuntimeError(f"collection round {round_id} has no decision records")
 
-    label_dir = _online2_round_dir(round_id, "labels")
+    label_dir = Path(output_dir) if output_dir is not None else _online2_round_dir(round_id, "labels")
     label_dir.mkdir(parents=True, exist_ok=True)
     base_outputs = []
     base_valid_record_indices = []
@@ -2018,6 +2048,130 @@ def train_pm_online2(round_id: int):
     return result
 
 
+def train_pm_ablation(variant: str):
+    """Fine-tune one round-1 teacher/sampling ablation from the offline PM state."""
+    import flax.serialization as serial
+    import jax
+    import jax.numpy as jnp
+    import optax
+    from agents.dqc import DQCAgent
+
+    variant = str(variant)
+    if variant not in AB_VARIANTS:
+        raise ValueError(f"unknown round-1 ablation: {variant}")
+    started = time.perf_counter()
+    output = output_path(f"AB_F_{variant}")
+    output.mkdir(parents=True, exist_ok=True)
+    global_start, global_end = 100000, 120000
+    online_dir = PM_AB_LABELS_OFF if variant in ("V1", "V3") else _online2_round_dir(1, "labels")
+    fields = ("states", "zhat", "mprev", "goals", "weights")
+    offline = {name: np.load(PM_LABELS / f"{name}.npy", mmap_mode="r", allow_pickle=False)
+               for name in (*fields, "valid")}
+    online_data = {name: np.load(online_dir / f"{name}.npy", mmap_mode="r", allow_pickle=False)
+                   for name in (*fields, "valid")}
+    offline_rows = np.flatnonzero(offline["valid"])
+    online_rows = np.flatnonzero(online_data["valid"])
+    n_off, n_on = len(offline_rows), len(online_rows)
+    if n_off == 0 or n_on == 0:
+        raise RuntimeError(f"ablation sampler lacks rows: offline={n_off}, online={n_on}")
+
+    model, params_template = _flow_model()
+    optimizer = optax.scale_by_adam()
+    state_template = (params_template, params_template, optimizer.init(params_template), jax.random.PRNGKey(0))
+    params, ema, opt_state, key = serial.from_bytes(state_template,
+        (PM_FLOW / "training_state.msgpack").read_bytes())
+
+    @jax.jit
+    def update(params, ema, opt_state, key, global_step, condition, goal_target):
+        key, kt, ke = jax.random.split(key, 3)
+        times = DQCAgent.sample_adaln_flow_times(kt, FLOW_BATCH)
+        noise = jax.random.normal(ke, goal_target.shape)
+        mixed = (1.0 - times) * noise + times * goal_target
+
+        def objective(current):
+            prediction = model.apply({"params": current}, condition, actions=mixed, times=times)
+            return jnp.mean((prediction - (goal_target - noise)) ** 2)
+
+        loss, grad = jax.value_and_grad(objective)(params)
+        updates, opt_state = optimizer.update(grad, opt_state, params)
+        params = optax.apply_updates(params, jax.tree.map(lambda value: -pf.PEAK_LR * 0.1 * value, updates))
+        decay = DQCAgent.ema_decay(global_step)
+        ema = jax.tree.map(lambda old, new: decay * old + (1.0 - decay) * new, ema, params)
+        return params, ema, opt_state, key, loss
+
+    rng = np.random.default_rng(1)
+    sampled_map = 0
+    sampled_online = 0
+    mse_history = []
+    row_ids = np.arange(FLOW_BATCH)
+    for local_step in range(20000):
+        if variant == "V1":
+            offline_selected = rng.choice(offline_rows, size=192, replace=True)
+            online_selected = rng.integers(0, n_on, size=64, endpoint=False)
+            online_mask = np.r_[np.zeros(192, dtype=bool), np.ones(64, dtype=bool)]
+            batch = {name: np.concatenate((np.asarray(offline[name][offline_selected]),
+                np.asarray(online_data[name][online_rows[online_selected]])), axis=0) for name in fields}
+        else:
+            selected = rng.integers(0, n_off + n_on, size=FLOW_BATCH, endpoint=False)
+            online_mask = selected >= n_off
+            batch = {}
+            for name in fields:
+                values = np.empty((FLOW_BATCH, *offline[name].shape[1:]), dtype=offline[name].dtype)
+                if np.any(~online_mask):
+                    values[~online_mask] = offline[name][offline_rows[selected[~online_mask]]]
+                if np.any(online_mask):
+                    values[online_mask] = online_data[name][online_rows[selected[online_mask] - n_off]]
+                batch[name] = values
+
+        sampled_online += int(np.count_nonzero(online_mask))
+        if variant == "V1":
+            offline_cdf = np.cumsum(np.asarray(batch["weights"][:192], dtype=np.float64), axis=1)
+            offline_draw = rng.random(192)[:, None] * offline_cdf[:, -1:]
+            offline_slot = np.count_nonzero(offline_cdf <= offline_draw, axis=1)
+            online_cdf = np.cumsum(np.asarray(batch["weights"][192:], dtype=np.float64), axis=1)
+            online_draw = rng.random(64)[:, None] * online_cdf[:, -1:]
+            online_slot = np.count_nonzero(online_cdf <= online_draw, axis=1)
+            slots = np.concatenate((offline_slot, online_slot))
+        else:
+            cdf = np.cumsum(np.asarray(batch["weights"], dtype=np.float64), axis=1)
+            draw = rng.random(FLOW_BATCH)[:, None] * cdf[:, -1:]
+            slots = np.count_nonzero(cdf <= draw, axis=1)
+        if np.any(slots >= 17):
+            raise RuntimeError("categorical target slot out of range")
+        sampled_map += int(np.count_nonzero(slots == 16))
+        goal_target = np.asarray(batch["goals"][row_ids, slots], dtype=np.float32)
+        condition = np.concatenate((np.asarray(batch["states"], dtype=np.float32),
+            np.asarray(batch["mprev"][:, None] * batch["zhat"], dtype=np.float32),
+            np.asarray(batch["mprev"][:, None], dtype=np.float32)), axis=1)
+        if condition.shape[0] != FLOW_BATCH:
+            raise RuntimeError(f"bad ablation batch size: {condition.shape}")
+        params, ema, opt_state, key, loss = update(
+            params, ema, opt_state, key, np.int32(global_start + local_step), condition, goal_target)
+        completed_steps = local_step + 1
+        if completed_steps % 5000 == 0:
+            mse = float(loss)
+            mse_history.append({"step": global_start + completed_steps, "mse": mse})
+            print(f"AB_F_{variant} step={completed_steps}/20000 global={global_start + completed_steps} "
+                  f"mse={mse:.8g}", flush=True)
+
+    ema_path = output / f"ema_{global_end}.msgpack"
+    checkpoint_sha = _save_tree(ema_path, ema)
+    _save_tree(output / "training_state.msgpack", (params, ema, opt_state, key))
+    result = {"variant": variant, "steps": 20000, "global_step_start": global_start,
+        "global_step_end": global_end, "learning_rate": pf.PEAK_LR * 0.1,
+        "seconds": time.perf_counter() - started, "mse_every_5000": mse_history,
+        "ema_sha256": checkpoint_sha, "training_state_sha256": sha(output / "training_state.msgpack"),
+        "N_on": n_on, "N_off": n_off,
+        "actual_online_fraction": sampled_online / (20000 * FLOW_BATCH),
+        "online_rows_sampled": sampled_online,
+        "online_row_average_reuse": sampled_online / n_on,
+        "online_batch_fraction_target": 0.25 if variant == "V1" else n_on / (n_off + n_on),
+        "sampled_map_slot_fraction": sampled_map / (20000 * FLOW_BATCH),
+        "devices": [str(device) for device in jax.devices()]}
+    write_json(output / "summary.json", result)
+    return result
+
+
 def _stage_dispatch(stage: str, workers: int):
     if stage == "PS_L":
         pf._enable_pd_x64()
@@ -2081,6 +2235,17 @@ def _stage_dispatch(stage: str, workers: int):
     if stage == "ON2_evalcmp_report":
         return {"report": str(PM_ON2_FIXED_REPORT),
                 "generated": generate_pm_online2_fixed_seed_report()}
+    if stage == "AB_L_off":
+        pf._enable_pd_x64()
+        return make_pm_dagger2_labels(1, candidate_round_id=0, output_dir=PM_AB_LABELS_OFF)
+    if stage.startswith("AB_F_"):
+        return train_pm_ablation(stage.removeprefix("AB_F_"))
+    if stage.startswith("AB_E_"):
+        variant = stage.removeprefix("AB_E_")
+        return run_ps(120000, workers, flow_dir=output_path(f"AB_F_{variant}"),
+                      eval_dir=PM_ABLATION_R1 / "eval", stage_prefix="AB_E", eval_name=variant)
+    if stage == "AB_report":
+        return {"report": str(PM_AB_REPORT), "generated": generate_pm_ablation_report()}
     raise ValueError(stage)
 
 
@@ -2115,6 +2280,8 @@ def _run_cli_stage(stage: str):
             generate_pm_online2_report()
         elif stage == "ON2_evalcmp_report":
             generate_pm_online2_fixed_seed_report()
+        elif stage == "AB_report":
+            generate_pm_ablation_report()
         print(json.dumps({k: record[k] for k in ("stage", "status", "exit_code", "MemoryMax",
             "W", "wall_time_seconds", "max_process_tree_PSS_bytes", "max_process_tree_RSS_bytes", "GPU")},
             ensure_ascii=False), flush=True)
@@ -2162,7 +2329,7 @@ def _get_record(stage):
 
 def _read_episodes(stage):
     if stage.startswith(("ON_collect_", "ON2_collect_")) or stage in (
-            "ON_E4", "ON2_E4", *ON2_FIXED_EVALS):
+            "ON_E4", "ON2_E4", *ON2_FIXED_EVALS) or stage.startswith("AB_E_"):
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
     if not (stage.startswith("PS_E_") or stage.startswith("PM_E_")):
         return []
@@ -2619,6 +2786,112 @@ def generate_pm_online2_fixed_seed_report():
     PM_ON2_FIXED_REPORT.parent.mkdir(parents=True, exist_ok=True)
     PM_ON2_FIXED_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {"report": str(PM_ON2_FIXED_REPORT), "sha256": sha(PM_ON2_FIXED_REPORT)}
+
+
+def generate_pm_ablation_report():
+    import v21gf_transport_online as online
+
+    lines = ["# Graph Critic v2.1pm 온라인 라운드 1 절제 — 교사 후보와 온라인 비율", "",
+        f"HEAD: `{subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()}`",
+        "", "## 1. 고정 seed 결과 (1000–1049)", ""]
+
+    def load_summary(path):
+        return read_json(path) if path.is_file() else {}
+
+    def score(summary):
+        return (f"{summary.get('successes', '—')}/50 ({_fmt(summary.get('success_length_p50'))})"
+                if summary else "—")
+
+    rows = [
+        ("π₀", "오프라인", "0", "0", "0", "26/50 (486.5)"),
+        ("기존 π₁", "온라인 포함", "0.25", "2129", "약 601", "10/50 (526)"),
+    ]
+    for variant in AB_VARIANTS:
+        flow_summary = load_summary(output_path(f"AB_F_{variant}") / "summary.json")
+        eval_summary = load_summary(output_path(f"AB_E_{variant}") / "summary.json")
+        teacher = "오프라인 행만" if variant in ("V1", "V3") else "온라인 포함"
+        rows.append((variant, teacher, _fmt(flow_summary.get("actual_online_fraction")),
+            flow_summary.get("N_on", "—"), _fmt(flow_summary.get("online_row_average_reuse")), score(eval_summary)))
+    _table(lines, ("정책", "교사 후보", "온라인 비율(실제)", "N_on", "온라인 행 반복", "성공 (/50, 성공 길이 p50)"), rows)
+    _table(lines, ("참조", "성공 (/50)"), [
+        ("오프라인 PM 25k", "10/50"), ("오프라인 PM 50k", "20/50"),
+        ("오프라인 PM 75k", "16/50"), ("온라인 1 E4", "7/50")])
+
+    lines.extend(("", "## 2. 라벨 비교", ""))
+    labels_off = load_summary(PM_AB_LABELS_OFF / "summary.json")
+    labels_on = load_summary(_online2_round_dir(1, "labels") / "summary.json")
+
+    def pair_count(summary, outcome, key):
+        return summary.get("eligibility_distribution", {}).get(outcome, {}).get(key, "—")
+
+    def pair_total(summary, outcome):
+        return summary.get("eligibility_distribution", {}).get(outcome, {}).get("total", "—")
+
+    def goal_norm(summary):
+        return summary.get("online1_rule_metrics", {}).get("short_neighbor", {}).get("goal_norm_p50_p90", "—")
+
+    label_rows = []
+    for label_name, summary in (("AB_L_off", labels_off), ("ON2_L_1", labels_on)):
+        distribution = summary.get("eligibility_distribution", {})
+        decision_counts = f"{pair_total(summary, 'success')}/{pair_total(summary, 'failure')}"
+        e_empty = f"{pair_count(summary, 'success', 'E_empty')}/{pair_count(summary, 'failure', 'E_empty')}"
+        e_only = f"{pair_count(summary, 'success', 'E_nonempty_Es_empty')}/{pair_count(summary, 'failure', 'E_nonempty_Es_empty')}"
+        es_nonempty = f"{pair_count(summary, 'success', 'Es_nonempty')}/{pair_count(summary, 'failure', 'Es_nonempty')}"
+        valid = summary.get("valid_by_outcome", {})
+        valid_pair = f"{valid.get('success', '—')}/{valid.get('failure', '—')}"
+        label_rows.append((label_name, decision_counts, e_empty, e_only, es_nonempty, valid_pair,
+            summary.get("valid_count", "—"), summary.get("selected_count", "—"), goal_norm(summary),
+            summary.get("delta_p50_p90", "—"), _fmt(summary.get("map_slot_fraction"))))
+    _table(lines, ("labels", "decisions success/failure", "E empty", "E nonempty, Es empty", "Es nonempty",
+        "valid success/failure", "valid total", "selected", "||Ḡ|| p50/p90", "δ p50/p90", "MAP slot fraction"), label_rows)
+
+    lines.extend(("", "## 3. 결정 진단", ""))
+    diagnostics = []
+    for variant in AB_VARIANTS:
+        diagnostics.extend(_decision_summary(f"AB_E_{variant}"))
+    _table(lines, ("stage", "frame", "decisions", "zbar outside old arm0", "zbar outside old arm1",
+        "coherence p50", "gripper sign-change arm0", "gripper sign-change arm1"), diagnostics)
+
+    lines.extend(("", "### 진행 단계 도달 비율", ""))
+    progress_names = ("lid", "lift", "deliver", "payload_bin", "trash_bin")
+    progress_rows = []
+    for variant in AB_VARIANTS:
+        stage = f"AB_E_{variant}"
+        episodes = _read_episodes(stage)
+        for success in (True, False):
+            selected = [episode for episode in episodes if bool(episode.get("success")) == success]
+            reached = []
+            for index in range(5):
+                count = sum(len(ep.get("progress_first_frame", [])) > index and
+                            ep["progress_first_frame"][index] is not None for ep in selected)
+                reached.append(_fmt(count / len(selected) if selected else None))
+            progress_rows.append((variant, "success" if success else "failure", len(selected), *reached))
+    _table(lines, ("variant", "outcome", "episodes", *progress_names), progress_rows)
+
+    lines.extend(("", "## 4. 단계별 시간 및 자원", ""))
+    stage_rows = []
+    stages = ("AB_L_off", *(f"AB_F_{v}" for v in AB_VARIANTS),
+              *(f"AB_E_{v}" for v in AB_VARIANTS), "AB_report")
+    for stage in stages:
+        record = _get_record(stage)
+        eps = (50.0 / float(record["wall_time_seconds"])
+               if stage.startswith("AB_E_") and record.get("wall_time_seconds") else None)
+        stage_rows.append((stage, record.get("status", "not_run"), record.get("exit_code", "—"),
+            _fmt(record.get("wall_time_seconds")), record.get("MemoryMax", "—"), record.get("W", "—"),
+            record.get("max_process_tree_PSS_bytes", "—"), record.get("max_process_tree_RSS_bytes", "—"),
+            _fmt(eps), record.get("GPU", "—")))
+    _table(lines, ("stage", "status", "exit", "wall s", "MemoryMax", "W", "max PSS", "max RSS",
+        "episodes/s", "GPU"), stage_rows)
+
+    lines.extend(("", "## 커밋 목록", ""))
+    commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline",
+        "origin/v2.1oc..HEAD"], text=True).splitlines()
+    lines.extend(f"- {commit}" for commit in commits)
+    lines.extend(("", "## push 명령", "",
+        "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc"))
+    PM_AB_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    PM_AB_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"report": str(PM_AB_REPORT), "sha256": sha(PM_AB_REPORT)}
 
 
 def generate_report():

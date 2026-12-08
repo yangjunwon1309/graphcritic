@@ -16,7 +16,8 @@ STAGES=(PS_L PS_F PS_E_25000 PS_E_50000 PS_E_75000 PS_E_100000 PS_report \
         ON2_collect_2 ON2_graph_2 ON2_table_2 ON2_L_2 ON2_F_2 \
         ON2_collect_3 ON2_graph_3 ON2_table_3 ON2_L_3 ON2_F_3 \
         ON2_collect_4 ON2_graph_4 ON2_table_4 ON2_L_4 ON2_F_4 ON2_E4 ON2_report \
-        ON2_E1 ON2_E2 ON2_E3 ON2_evalcmp_report)
+        ON2_E1 ON2_E2 ON2_E3 ON2_evalcmp_report \
+        AB_L_off AB_F_V1 AB_F_V2 AB_F_V3 AB_E_V1 AB_E_V2 AB_E_V3 AB_report)
 
 cd "$ROOT"
 
@@ -192,7 +193,25 @@ artifact_present() {
                -f "$PS_DIR/online2/eval/$eval_name/summary.json" ]]
             ;;
         ON2_report) [[ -f "$ROOT/docs/reports/v2.1pm_online2.md" ]] ;;
-        ON2_evalcmp_report) return 1 ;;
+        ON2_evalcmp_report) [[ -f "$ROOT/docs/reports/v2.1pm_online2_fixed_seed.md" ]] ;;
+        AB_L_off)
+            local directory="$PS_DIR/ablation_r1/labels_offcand"
+            [[ -f "$directory/summary.json" && -f "$directory/states.npy" && \
+               -f "$directory/zhat.npy" && -f "$directory/mprev.npy" && \
+               -f "$directory/valid.npy" && -f "$directory/goals.npy" && \
+               -f "$directory/weights.npy" && -f "$directory/energy.npy" && \
+               -f "$directory/source.npy" && -f "$directory/delta.npy" ]]
+            ;;
+        AB_F_*)
+            local variant="${stage#AB_F_}" directory="$PS_DIR/ablation_r1/flow_${stage#AB_F_}"
+            [[ -f "$directory/summary.json" && -f "$directory/ema_120000.msgpack" && \
+               -f "$directory/training_state.msgpack" ]]
+            ;;
+        AB_E_*)
+            local variant="${stage#AB_E_}" directory="$PS_DIR/ablation_r1/eval/${stage#AB_E_}"
+            [[ -f "$directory/episodes.jsonl" && -f "$directory/summary.json" ]]
+            ;;
+        AB_report) return 1 ;;
         *) return 1 ;;
     esac
 }
@@ -228,6 +247,10 @@ prerequisites() {
         ON2_F_*) local round_id="${1#ON2_F_}"; echo "ON2_L_$round_id"; echo "ON2_F_$((round_id-1))" ;;
         ON2_E4) echo ON2_F_4 ;;
         ON2_E1|ON2_E2|ON2_E3) local round_id="${1#ON2_E}"; echo "ON2_F_$round_id" ;;
+        AB_L_off) echo ON_table_1 ;;
+        AB_F_V1|AB_F_V3) echo AB_L_off ;;
+        AB_F_V2) echo ON2_L_1 ;;
+        AB_E_*) local variant="${1#AB_E_}"; echo "AB_F_$variant" ;;
         *) : ;;
     esac
 }
@@ -243,7 +266,8 @@ workers_for() {
     local stage="$1" memory="$2"
     if [[ "$stage" == PS_E_* || "$stage" == PM_E_* || "$stage" == ON_collect_* || \
           "$stage" == ON_E4 || "$stage" == ON2_collect_* || "$stage" == ON2_E4 || \
-          "$stage" == ON2_E1 || "$stage" == ON2_E2 || "$stage" == ON2_E3 ]]; then
+          "$stage" == ON2_E1 || "$stage" == ON2_E2 || "$stage" == ON2_E3 || \
+          "$stage" == AB_E_* ]]; then
         awk -v m="$memory" 'BEGIN {w=int(0.8*m/1200000000); if(w<1) w=1; if(w>13) w=13; print w}'
     else
         echo 1
@@ -251,6 +275,7 @@ workers_for() {
 }
 
 if ((DRY_RUN)); then
+    planned=()
     for stage in "${STAGES[@]}"; do
         if is_completed "$stage"; then
             echo "$stage: 완료(건너뜀)"
@@ -258,12 +283,20 @@ if ((DRY_RUN)); then
         fi
         missing=()
         for prereq in $(prerequisites "$stage"); do
-            is_completed "$prereq" || missing+=("$prereq")
+            if is_completed "$prereq"; then
+                continue
+            fi
+            planned_prereq=0
+            for planned_stage in "${planned[@]}"; do
+                [[ "$planned_stage" == "$prereq" ]] && planned_prereq=1
+            done
+            ((planned_prereq)) || missing+=("$prereq")
         done
         if ((${#missing[@]})); then
             echo "$stage: 실행 (선행 단계 미완료: ${missing[*]} → skipped_prerequisite 기록)"
         else
             echo "$stage: 실행"
+            planned+=("$stage")
         fi
     done
     exit 0
@@ -287,7 +320,8 @@ run_attempt() {
     if [[ "$stage" == PM_L || "$stage" == PM_F || "$stage" == PM_E_* || \
           "$stage" == ON_collect_* || "$stage" == ON_L_* || "$stage" == ON_F_* || "$stage" == ON_E4 || \
           "$stage" == ON2_collect_* || "$stage" == ON2_L_* || "$stage" == ON2_F_* || \
-          "$stage" == ON2_E4 || "$stage" == ON2_E1 || "$stage" == ON2_E2 || "$stage" == ON2_E3 ]]; then
+          "$stage" == ON2_E4 || "$stage" == ON2_E1 || "$stage" == ON2_E2 || "$stage" == ON2_E3 || \
+          "$stage" == AB_L_off || "$stage" == AB_F_* || "$stage" == AB_E_* ]]; then
         {
             echo "[$stage] GPU preflight: nvidia-smi"
             nvidia-smi

@@ -666,7 +666,7 @@ run_attempt() {
     timestamp="$(date +%Y%m%d%H%M%S)"
     log="$LOGS/${stage}.attempt.${timestamp}.log"
     result="$(result_path "$stage")"
-    if [[ -f "$result" ]]; then
+    if [[ -f "$result" && "$stage" != PP_report ]]; then
         mv "$result" "$LOGS/${stage}.result.previous.${timestamp}.json"
     fi
     echo "$stage: MemoryMax=$memory W=$workers log=$log"

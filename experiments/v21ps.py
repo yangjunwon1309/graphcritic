@@ -2665,9 +2665,9 @@ def generate_pm_crossing_report():
 
     reference_rows = []
     for variant, teacher, fallback_score in (
-            ("V1", "오프라인 행만·0.25", "14/50 (499.5)"),
+            ("V3", "오프라인 후보·자연 비율", "20/50 (495.5)"),
             ("V2", "온라인 포함·자연 비율", "16/50 (478)"),
-            ("V3", "오프라인 후보·자연 비율", "20/50 (495.5)")):
+            ("V1", "오프라인 행만·0.25", "14/50 (499.5)")):
         flow_path = PM_ABLATION_R1 / f"flow_{variant}" / "summary.json"
         eval_path = PM_ABLATION_R1 / "eval" / variant / "summary.json"
         ref_flow = read_json(flow_path) if flow_path.is_file() else {}
@@ -2684,15 +2684,15 @@ def generate_pm_crossing_report():
     online1_eval = read_json(online1_eval_path) if online1_eval_path.is_file() else {}
     online1_target = online1_flow.get("online_batch_fraction", 0.25)
     online1_actual = online1_flow.get("online_batch_fraction", 0.25)
-    rows = [("π₀", "오프라인 100k", "0 / 0", "0", "0", "26/50 (486.5)"),
+    rows = [("CX", "교차 상태", f"{_fmt(flow_summary.get('f'))} / {_fmt(flow_summary.get('actual_online_fraction'))}",
+         flow_summary.get("N_on", label_summary.get("training_row_count", "—")),
+         _fmt(flow_summary.get("online_row_average_reuse")), score(eval_summary)),
+        ("π₀", "오프라인 100k", "0 / 0", "0", "0", "26/50 (486.5)"),
         *reference_rows,
         ("기존 π₁", "온라인 포함·0.25", f"{_fmt(online1_target)} / {_fmt(online1_actual)}",
          online1_flow.get("online_rows_cumulative", 2129),
          _fmt(online1_flow.get("online_row_average_reuse")),
-         score(online1_eval) if online1_eval else "10/50 (526)"),
-        ("CX", "교차 상태", f"{_fmt(flow_summary.get('f'))} / {_fmt(flow_summary.get('actual_online_fraction'))}",
-         flow_summary.get("N_on", label_summary.get("training_row_count", "—")),
-         _fmt(flow_summary.get("online_row_average_reuse")), score(eval_summary))]
+         score(online1_eval) if online1_eval else "10/50 (526)")]
     _table(lines, ("정책", "온라인 라벨", "f target / actual", "온라인 행 수", "평균 반복", "성공 (/50, 성공 길이 p50)"), rows)
 
     lines.extend(("", "## 2. Label summary", ""))

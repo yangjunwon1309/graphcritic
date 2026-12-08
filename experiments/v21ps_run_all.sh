@@ -42,7 +42,7 @@ STAGES=(PS_L PS_F PS_E_25000 PS_E_50000 PS_E_75000 PS_E_100000 PS_report \
         PP_W_avg_2 PP_W_E_2_s1 PP_W_E_2_s2 PP_M_collect_2 PP_M_CX_L_2 PP_M_F_2 \
         PP_M_E_2_s1 PP_M_E_2_s2 PP_report \
         PV_E_r1_s1 PV_E_r1_s2 PV_E_ex2_s1 PV_E_ex2_s2 PV_collect_2 PV_CX_L_2 PV_F_2 \
-        PV_E_2_s1 PV_E_2_s2 PV_report)
+        PV_E_2_s1 PV_E_2_s2 PV_report DF_diag DF_report)
 
 cd "$ROOT"
 
@@ -519,7 +519,13 @@ artifact_present() {
             [[ -f "$directory/summary.json" && -f "$directory/ema_340000.msgpack" && \
                -f "$directory/training_state.msgpack" ]]
             ;;
-        PV_report) return 1 ;;
+        PV_report) [[ -f "$ROOT/docs/reports/v2.1pm_post_value.md" ]] ;;
+        DF_diag)
+            local directory="$PS_DIR/diag_feas"
+            [[ -f "$directory/summary.json" && -f "$directory/per_state.npz" ]]
+            ;;
+        DF_report) [[ -f "$ROOT/docs/reports/v2.1pm_feas_diag.md" && \
+                      -f "$PS_DIR/diag_feas/summary.json" ]] ;;
         *) return 1 ;;
     esac
 }
@@ -638,6 +644,8 @@ prerequisites() {
         PV_E_2_s1) echo PV_F_2 ;;
         PV_E_2_s2) echo PV_E_2_s1 ;;
         PV_report) : ;;
+        DF_diag) echo PV_report ;;
+        DF_report) echo DF_diag ;;
         *) : ;;
     esac
 }
@@ -730,7 +738,8 @@ run_attempt() {
           "$stage" == PP_W_CX_L_2 || "$stage" == PP_M_CX_L_2 || \
           "$stage" == PP_W_F_2 || "$stage" == PP_M_F_2 || \
           "$stage" == PP_E_* || "$stage" == PP_W_E_2_* || "$stage" == PP_M_E_2_* || \
-          "$stage" == PV_E_* || "$stage" == PV_collect_2 || "$stage" == PV_CX_L_2 || "$stage" == PV_F_2 ]]; then
+          "$stage" == PV_E_* || "$stage" == PV_collect_2 || "$stage" == PV_CX_L_2 || "$stage" == PV_F_2 || \
+          "$stage" == DF_diag ]]; then
         {
             echo "[$stage] GPU preflight: nvidia-smi"
             nvidia-smi

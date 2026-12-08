@@ -69,6 +69,8 @@ PM_POST_PROGRESS = ROOT / "docs/reports/v2.1pm_post_progress.md"
 PM_POST_VALUE = PM_POST / "V"
 PM_POST_VALUE_REPORT = ROOT / "docs/reports/v2.1pm_post_value.md"
 PM_POST_VALUE_PROGRESS = ROOT / "docs/reports/v2.1pm_post_value_progress.md"
+PM_FEAS_DIAG = PS / "diag_feas"
+PM_FEAS_DIAG_REPORT = ROOT / "docs/reports/v2.1pm_feas_diag.md"
 SEEDS = tuple(range(1000, 1050))
 E_STEPS = (25000, 50000, 75000, 100000)
 LABEL_BLOCK = 4096
@@ -129,9 +131,10 @@ PV_EX2_EVALS = ("PV_E_ex2_s1", "PV_E_ex2_s2")
 PV_E2_EVALS = ("PV_E_2_s1", "PV_E_2_s2")
 PV_STAGES = (*PV_R1_EVALS, *PV_EX2_EVALS, "PV_collect_2", "PV_CX_L_2", "PV_F_2",
              *PV_E2_EVALS, "PV_report")
+DF_STAGES = ("DF_diag", "DF_report")
 STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES, *AB_STAGES,
           *CX_STAGES, *CX2_STAGES, *LG_STAGES, *LR_ALL_STAGES, *LU_STAGES,
-          *AUG_STAGES, *PP_STAGES, *PV_STAGES)
+          *AUG_STAGES, *PP_STAGES, *PV_STAGES, *DF_STAGES)
 
 sys.path[:0] = [str(ROOT), str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"),
                 str(ROOT / "third_party/fql"), str(ROOT / "experiments")]
@@ -344,6 +347,10 @@ def output_path(stage: str) -> Path:
         return PM_POST_VALUE / "round_2" / "flow"
     if stage == "PV_report":
         return PM_POST_VALUE_REPORT
+    if stage == "DF_diag":
+        return PM_FEAS_DIAG
+    if stage == "DF_report":
+        return PM_FEAS_DIAG_REPORT
     raise ValueError(stage)
 
 
@@ -637,7 +644,12 @@ def artifacts_exist(stage: str) -> bool:
         return (directory / "ema_340000.msgpack").is_file() and \
             (directory / "training_state.msgpack").is_file() and (directory / "summary.json").is_file()
     if stage == "PV_report":
-        return False
+        return PM_POST_VALUE_REPORT.is_file()
+    if stage == "DF_diag":
+        return (PM_FEAS_DIAG / "summary.json").is_file() and \
+            (PM_FEAS_DIAG / "per_state.npz").is_file()
+    if stage == "DF_report":
+        return PM_FEAS_DIAG_REPORT.is_file() and (PM_FEAS_DIAG / "summary.json").is_file()
     return False
 
 
@@ -6093,6 +6105,555 @@ def generate_pm_crossing2_report():
     return {"report": str(PM_CX2_REPORT), "sha256": sha(PM_CX2_REPORT)}
 
 
+def _inverse_members():
+    """Load the existing five inverse models and return unclipped 70D predictions."""
+    import flax.serialization as serial
+    import jax
+    import jax.numpy as jnp
+    import v21gf_transport_data as data
+    from v21iq_inverse import _model_factory
+
+    model = _model_factory(data.CHUNK_DIM)
+    template = model.init(
+        jax.random.PRNGKey(0), jnp.zeros((1, data.STATE_DIM + data.GOAL_DIM), dtype=jnp.float32)
+    )["params"]
+    folder = data.graph_dir(0).parent / "inverse"
+    params = [serial.from_bytes(template, (folder / f"seed_{index}.msgpack").read_bytes())
+              for index in range(5)]
+
+    @jax.jit
+    def apply(inputs):
+        return jnp.stack([model.apply({"params": item}, inputs) for item in params], axis=0)
+
+    def predict(inputs):
+        values = np.asarray(inputs, dtype=np.float32)
+        if values.ndim != 2 or values.shape[1] != data.STATE_DIM + data.GOAL_DIM:
+            raise ValueError(f"inverse input must have shape (B, 135), got {values.shape}")
+        outputs = []
+        for start in range(0, len(values), 4096):
+            batch = values[start:start + 4096]
+            if len(batch) < 4096:
+                padded = np.zeros((4096, values.shape[1]), dtype=np.float32)
+                padded[:len(batch)] = batch
+                batch = padded
+            outputs.append(np.asarray(apply(jnp.asarray(batch)), dtype=np.float64)[:, :len(values[start:start + 4096])])
+        if not outputs:
+            return np.empty((5, 0, data.CHUNK_DIM), dtype=np.float64)
+        return np.concatenate(outputs, axis=1)
+
+    return predict
+
+
+def _feas_sigma(predictions):
+    values = np.asarray(predictions, dtype=np.float64)
+    if values.ndim != 3 or values.shape[0] != 5 or values.shape[2] != 70:
+        raise ValueError(f"expected inverse ensemble output (5, B, 70), got {values.shape}")
+    spread = np.std(values, axis=0, ddof=0)
+    grip = np.arange(70) % 7 == 6
+    return (spread.mean(axis=1), spread[:, grip].mean(axis=1),
+            spread[:, ~grip].mean(axis=1))
+
+
+def _feas_percentiles(values, percentiles=(50, 90, 99)):
+    array = np.asarray(values, dtype=np.float64).reshape(-1)
+    array = array[np.isfinite(array)]
+    if not len(array):
+        return None
+    return [float(value) for value in np.percentile(array, percentiles)]
+
+
+def _feas_diag_records(stats, pf_constants, table):
+    import v21gf_transport_data as data
+    from v21gf_candidates import query_candidates
+    from v21gf_task import TRANSPORT, raw_state
+
+    collections = (
+        ("r1", PM_LONG300_COLLECTION),
+        ("r2", PM_LONG300_ONLINE / "round_2" / "collection"),
+        ("r3", PM_LONG300_ONLINE / "round_3" / "collection"),
+        ("r4", PM_LONG300_ONLINE / "round_4" / "collection"),
+    )
+    graph_observations = data.array(data.graph_dir(0), "observations")
+    tau = float(pf_constants["tau_T"])
+    kappa_t = float(pf_constants["kappa_T"])
+    count_by_collection = {}
+    total_decisions = 0
+    failed_episode_count = 0
+    departure_points = []
+    crossing_keys = set()
+    crossing_in_g = set()
+    grouped = {name: [] for name in ("A", "B", "C")}
+
+    for collection_name, collection_path in collections:
+        _directory, episodes = _cx_collection_episodes(collection_path)
+        json_episodes = {int(row["seed"]): row for row in _read_jsonl(collection_path / "episodes.jsonl")}
+        collection_count = 0
+        for episode in episodes:
+            seed = int(episode["seed"])
+            source_episode = json_episodes[seed]
+            decisions = source_episode.get("decisions", [])
+            records = episode["records"]
+            if len(decisions) != len(records):
+                raise ValueError(f"decision/record count mismatch: {collection_name}/{seed}: "
+                                 f"{len(decisions)} != {len(records)}")
+            for record, decision in zip(records, decisions):
+                if "zbar" not in decision:
+                    raise KeyError(f"missing zbar in {collection_name}/{seed}/{decision.get('decision')}")
+                record["zbar_recorded"] = np.asarray(decision["zbar"], dtype=np.float32)
+                record["collection"] = collection_name
+
+            n = len(records)
+            collection_count += n
+            total_decisions += n
+            if not episode["success"]:
+                failed_episode_count += 1
+            episode_g = np.zeros(n, dtype=bool)
+            phase = np.stack([np.asarray(record["phase"], dtype=bool) for record in records]) \
+                if records else np.empty((0, 2), dtype=bool)
+            if n > 1:
+                transitions = np.flatnonzero(np.any(phase[1:] != phase[:-1], axis=1)) + 1
+                for transition in transitions:
+                    episode_g[max(0, transition - 2):min(n, transition + 3)] = True
+
+            if n:
+                observations = np.stack([record["observation"] for record in records]).astype(np.float64)
+                q = data.normalize(raw_state(TRANSPORT, observations), stats, "T")
+                queried = query_candidates(q, table, tau, kappa_t)
+                inside = np.asarray(queried.E_size > 0, dtype=bool)
+            else:
+                inside = np.empty(0, dtype=bool)
+            departures = []
+            crossing_local = set()
+            if not episode["success"]:
+                for index, is_inside in enumerate(inside):
+                    if not is_inside:
+                        continue
+                    future = inside[index + 1:min(index + 4, n)]
+                    if not np.any(future):
+                        departures.append(index)
+                for index in departures:
+                    key = (collection_name, seed, int(index))
+                    departure_points.append((key, bool(episode_g[index])))
+                    for crossing_index in range(max(0, index - 3), index + 1):
+                        if inside[crossing_index]:
+                            crossing_local.add(crossing_index)
+                            crossing_keys.add((collection_name, seed, int(crossing_index)))
+                            if episode_g[crossing_index]:
+                                crossing_in_g.add((collection_name, seed, int(crossing_index)))
+
+            for index, record in enumerate(records):
+                if not episode_g[index]:
+                    continue
+                key = (collection_name, seed, int(index))
+                record["_g"] = True
+                record["_inside"] = bool(inside[index])
+                record["_crossing"] = key in crossing_local
+                if episode["success"]:
+                    grouped["A"].append(record)
+                elif key in crossing_local:
+                    grouped["C"].append(record)
+                else:
+                    grouped["B"].append(record)
+        count_by_collection[collection_name] = int(collection_count)
+
+    crossing_by_collection = {}
+    for collection_name, _path in collections:
+        crossing_by_collection[collection_name] = {
+            "all": int(sum(key[0] == collection_name for key in crossing_keys)),
+            "in_G": int(sum(key[0] == collection_name for key in crossing_in_g)),
+        }
+    segment = {
+        "total_decisions": int(total_decisions),
+        "G_decisions": int(sum(len(grouped[name]) for name in grouped)),
+        "G_fraction": (float(sum(len(grouped[name]) for name in grouped) / total_decisions)
+                       if total_decisions else None),
+        "failed_episodes": int(failed_episode_count),
+        "departures": int(len(departure_points)),
+        "departures_in_G": int(sum(in_g for _key, in_g in departure_points)),
+        "departure_G_fraction": (float(sum(in_g for _key, in_g in departure_points) / len(departure_points))
+                                 if departure_points else None),
+        "crossing_states": int(len(crossing_keys)),
+        "crossing_states_in_G": int(len(crossing_in_g)),
+        "crossing_G_fraction": float(len(crossing_in_g) / len(crossing_keys)) if crossing_keys else None,
+        "group_counts": {name: int(len(grouped[name])) for name in ("A", "B", "C")},
+        "collection_decisions": count_by_collection,
+        "crossing_by_collection": crossing_by_collection,
+    }
+    return grouped, segment
+
+
+def make_feas_diag():
+    import jax
+    import v21gf_transport as transport
+    import v21gf_transport_data as data
+    from v21gf_task import TRANSPORT, raw_state
+
+    started = time.perf_counter()
+    pf._enable_pd_x64()
+    graph_directory = data.graph_dir(0)
+    w_out = Path(graph_directory).parent
+    candidate_directory = graph_directory / "candidates"
+    candidate_names = ("cand_index", "cand_onew", "cand_C_self", "cand_C_succ",
+                       "cand_succ_index", "cand_is_online")
+    collection_paths = (
+        ("r1", PM_LONG300_COLLECTION),
+        ("r2", PM_LONG300_ONLINE / "round_2" / "collection"),
+        ("r3", PM_LONG300_ONLINE / "round_3" / "collection"),
+        ("r4", PM_LONG300_ONLINE / "round_4" / "collection"),
+    )
+    inverse_directory = graph_directory.parent / "inverse"
+    reference_path = Path("/home/yjw/graphcritic/outputs/robomimic/transport_mh/v21gf_tr2/mh300/inverse/val_x.npy")
+    required = [w_out / "constants.json", w_out / "pf_constants.json",
+                graph_directory / "observations.npy", *[candidate_directory / f"{name}.npy"
+                                                         for name in candidate_names]]
+    required.extend(inverse_directory / f"seed_{index}.msgpack" for index in range(5))
+    collection_episode_counts = {}
+    for _name, collection in collection_paths:
+        required.append(collection / "episodes.jsonl")
+        if (collection / "episodes.jsonl").is_file():
+            episodes = _read_jsonl(collection / "episodes.jsonl")
+            collection_episode_counts[_name] = len(episodes)
+            if len(episodes) != 50:
+                raise FileNotFoundError(f"incomplete diagnostic collection {_name}: {len(episodes)} of 50 episodes")
+            for episode in episodes:
+                required.append(collection / f"{int(episode['seed'])}.npz")
+    missing = [str(path) for path in required if not path.is_file()]
+    if missing:
+        raise FileNotFoundError("missing diagnostic input files: " + ", ".join(missing))
+
+    stats = read_json(w_out / "constants.json")
+    pf_constants = read_json(w_out / "pf_constants.json")
+    table = transport.table_for(0)
+    reference_present = reference_path.is_file()
+    source_inverse_dir = Path(pf.TR2) / "inverse"
+    seed_comparison = {}
+    for index in range(5):
+        source = source_inverse_dir / f"seed_{index}.msgpack"
+        target = inverse_directory / f"seed_{index}.msgpack"
+        seed_comparison[str(index)] = {
+            "source": str(source), "source_sha256": sha(source) if source.is_file() else None,
+            "W_OUT": str(target), "W_OUT_sha256": sha(target),
+            "sha256_match": bool(source.is_file() and sha(source) == sha(target)),
+        }
+    source_constants = source_inverse_dir.parent / "constants.json"
+    constants_comparison = {
+        "TR2": str(source_constants),
+        "TR2_sha256": sha(source_constants) if source_constants.is_file() else None,
+        "W_OUT": str(w_out / "constants.json"),
+        "W_OUT_sha256": sha(w_out / "constants.json") if (w_out / "constants.json").is_file() else None,
+        "sha256_match": (bool(source_constants.is_file() and (w_out / "constants.json").is_file() and
+                              sha(source_constants) == sha(w_out / "constants.json"))
+                         if source_constants.is_file() and (w_out / "constants.json").is_file() else None),
+    }
+
+    grouped, segment = _feas_diag_records(stats, pf_constants, table)
+    predictor = _inverse_members()
+    devices = [str(device) for device in jax.devices()]
+    reference = {"path": str(reference_path), "present": bool(reference_present), "rows": 0,
+                 "sigma_p50_p90_p99": None, "sigma_grip_p50_p90_p99": None,
+                 "sigma_arm_p50_p90_p99": None}
+    sigma_ref_p90 = None
+    if reference_present:
+        reference_array = np.load(reference_path, mmap_mode="r", allow_pickle=False)
+        if reference_array.ndim != 2 or reference_array.shape[1] != 135:
+            raise ValueError(f"val_x shape must be (N, 135), got {reference_array.shape}")
+        reference_rows = min(20000, len(reference_array))
+        ref_sigma_parts, ref_grip_parts, ref_arm_parts = [], [], []
+        for start in range(0, reference_rows, 4096):
+            batch = np.asarray(reference_array[start:start + 4096], dtype=np.float32)
+            sig, grip, arm = _feas_sigma(predictor(batch))
+            ref_sigma_parts.append(sig); ref_grip_parts.append(grip); ref_arm_parts.append(arm)
+        ref_sigma = np.concatenate(ref_sigma_parts) if ref_sigma_parts else np.empty(0)
+        ref_grip = np.concatenate(ref_grip_parts) if ref_grip_parts else np.empty(0)
+        ref_arm = np.concatenate(ref_arm_parts) if ref_arm_parts else np.empty(0)
+        reference.update({"rows": int(reference_rows),
+                          "sigma_p50_p90_p99": _feas_percentiles(ref_sigma),
+                          "sigma_grip_p50_p90_p99": _feas_percentiles(ref_grip),
+                          "sigma_arm_p50_p90_p99": _feas_percentiles(ref_arm)})
+        sigma_ref_p90 = reference["sigma_p50_p90_p99"][1]
+
+    exec_values = {}
+    for group_name, records in grouped.items():
+        if not records:
+            exec_values[group_name] = {key: np.empty(0, dtype=np.float64) for key in
+                                       ("sigma", "grip", "arm")}
+            continue
+        states = np.stack([np.asarray(record["observation"], dtype=np.float64) for record in records])
+        velocities = np.stack([np.asarray(record["velocity"], dtype=np.float64) for record in records])
+        state_norm = data.normalize(np.column_stack((raw_state(TRANSPORT, states), velocities))
+                                    .astype(np.float32), stats, "s")
+        goals = np.stack([record["zbar_recorded"] for record in records]).astype(np.float32)
+        sigma, grip, arm = _feas_sigma(predictor(np.column_stack((state_norm, goals))))
+        exec_values[group_name] = {"sigma": sigma, "grip": grip, "arm": arm}
+
+    group_summaries = {}
+    per_state_rows = {name: [] for name in (
+        "group", "rule", "collection", "seed", "decision", "frame", "valid",
+        "sigma_MAP", "sigma_node", "sigma_node_max", "sigma_best", "sigma_exec",
+        "sigma_MAP_grip", "sigma_node_grip", "sigma_exec_grip", "sigma_MAP_arm",
+        "sigma_node_arm", "sigma_exec_arm", "hull", "w_MAP")}
+    for group_name, records in grouped.items():
+        group_summaries[group_name] = {}
+        for rule_name, options in (("S", (True, False)), ("E", (False, True))):
+            n_total = len(records)
+            valid_all = np.zeros(n_total, dtype=bool)
+            map_all = np.zeros(n_total, dtype=bool)
+            sigma_map_all = np.full(n_total, np.nan, dtype=np.float64)
+            sigma_node_all = np.full(n_total, np.nan, dtype=np.float64)
+            sigma_node_max_all = np.full(n_total, np.nan, dtype=np.float64)
+            sigma_best_all = np.full(n_total, np.nan, dtype=np.float64)
+            sigma_map_grip_all = np.full(n_total, np.nan, dtype=np.float64)
+            sigma_node_grip_all = np.full(n_total, np.nan, dtype=np.float64)
+            sigma_map_arm_all = np.full(n_total, np.nan, dtype=np.float64)
+            sigma_node_arm_all = np.full(n_total, np.nan, dtype=np.float64)
+            hull_all = np.full(n_total, np.nan, dtype=np.float64)
+            w_map_all = np.full(n_total, np.nan, dtype=np.float64)
+            for start in range(0, n_total, LABEL_BLOCK):
+                end = min(n_total, start + LABEL_BLOCK)
+                output = _pm_teacher_batch(records[start:end], stats=stats, pf_constants=pf_constants,
+                    table=table, graph_observations=data.array(data.graph_dir(0), "observations"),
+                    allow_nearest_replacement=options[0], use_full_E=options[1])
+                local_valid = np.flatnonzero(np.asarray(output["valid"], dtype=bool))
+                if not len(local_valid):
+                    continue
+                absolute = start + local_valid
+                valid_all[absolute] = True
+                map_slot = np.asarray(output["map_slot"][local_valid], dtype=bool)
+                map_all[absolute] = map_slot
+                w_map_all[absolute] = np.asarray(output["weights"][local_valid, 16], dtype=np.float64)
+                active = np.isfinite(np.asarray(output["energy"][local_valid, :16], dtype=np.float64))
+                node_positions = np.argwhere(active)
+                if not len(node_positions):
+                    raise RuntimeError(f"valid teacher rows have no finite node slots: {group_name}/{rule_name}")
+                node_local, node_slot = node_positions[:, 0], node_positions[:, 1]
+                node_state = np.asarray(output["states"][local_valid[node_local]], dtype=np.float32)
+                node_goal = np.asarray(output["goals"][local_valid[node_local], node_slot], dtype=np.float32)
+                node_sigma, node_grip, node_arm = _feas_sigma(
+                    predictor(np.column_stack((node_state, node_goal))))
+                local_sigma = np.full((len(local_valid), 16), np.nan, dtype=np.float64)
+                local_grip = np.full_like(local_sigma, np.nan)
+                local_arm = np.full_like(local_sigma, np.nan)
+                local_sigma[node_local, node_slot] = node_sigma
+                local_grip[node_local, node_slot] = node_grip
+                local_arm[node_local, node_slot] = node_arm
+                node_weights = np.asarray(output["weights"][local_valid, :16], dtype=np.float64)
+                node_weights[~active] = 0.0
+                weight_sum = node_weights.sum(axis=1)
+                if np.any(weight_sum <= 0):
+                    raise RuntimeError(f"valid teacher row has zero node weight: {group_name}/{rule_name}")
+                normalized_weights = node_weights / weight_sum[:, None]
+                sigma_node_all[absolute] = np.nansum(normalized_weights * local_sigma, axis=1)
+                sigma_node_grip_all[absolute] = np.nansum(normalized_weights * local_grip, axis=1)
+                sigma_node_arm_all[absolute] = np.nansum(normalized_weights * local_arm, axis=1)
+                sigma_node_max_all[absolute] = np.nanmax(local_sigma, axis=1)
+                best_slot = np.argmax(node_weights, axis=1)
+                rows = np.arange(len(local_valid))
+                sigma_best_all[absolute] = local_sigma[rows, best_slot]
+                map_rows = np.flatnonzero(map_slot)
+                if len(map_rows):
+                    map_state = np.asarray(output["states"][local_valid[map_rows]], dtype=np.float32)
+                    map_goal = np.asarray(output["goals"][local_valid[map_rows], 16], dtype=np.float32)
+                    map_sigma, map_grip, map_arm = _feas_sigma(
+                        predictor(np.column_stack((map_state, map_goal))))
+                    map_absolute = absolute[map_rows]
+                    sigma_map_all[map_absolute] = map_sigma
+                    sigma_map_grip_all[map_absolute] = map_grip
+                    sigma_map_arm_all[map_absolute] = map_arm
+                    hull_all[map_absolute] = (map_sigma > np.nanmax(local_sigma[map_rows], axis=1)).astype(np.float64)
+
+            valid_indices = np.flatnonzero(valid_all)
+            map_indices = np.flatnonzero(valid_all & map_all)
+            group_summary = {
+                "state_count": int(n_total),
+                "valid_count": int(len(valid_indices)),
+                "valid_fraction": float(len(valid_indices) / n_total) if n_total else 0.0,
+                "map_slot_fraction": float(len(map_indices) / len(valid_indices)) if len(valid_indices) else 0.0,
+                "w_MAP_p50": float(np.nanpercentile(w_map_all[valid_indices], 50)) if len(valid_indices) else None,
+                "sigma_MAP_p50_p90": _feas_percentiles(sigma_map_all[map_indices], (50, 90)),
+                "sigma_node_p50_p90": _feas_percentiles(sigma_node_all[valid_indices], (50, 90)),
+                "sigma_best_p50": _feas_percentiles(sigma_best_all[valid_indices], (50,))[0]
+                    if len(valid_indices) else None,
+                "sigma_node_max_p50": _feas_percentiles(sigma_node_max_all[valid_indices], (50,))[0]
+                    if len(valid_indices) else None,
+                "hull_fraction": float(np.nanmean(hull_all[map_indices])) if len(map_indices) else None,
+                "sigma_MAP_gt_ref_p90_fraction": (float(np.mean(sigma_map_all[map_indices] > sigma_ref_p90))
+                    if len(map_indices) and sigma_ref_p90 is not None else None),
+                "sigma_best_gt_ref_p90_fraction": (float(np.mean(sigma_best_all[valid_indices] > sigma_ref_p90))
+                    if len(valid_indices) and sigma_ref_p90 is not None else None),
+                "sigma_MAP_grip_p50": _feas_percentiles(sigma_map_grip_all[map_indices], (50,))[0]
+                    if len(map_indices) else None,
+                "sigma_node_grip_p50": _feas_percentiles(sigma_node_grip_all[valid_indices], (50,))[0]
+                    if len(valid_indices) else None,
+            }
+            group_summaries[group_name][rule_name] = group_summary
+            exec_group = exec_values[group_name]
+            for index, record in enumerate(records):
+                per_state_rows["group"].append(group_name)
+                per_state_rows["rule"].append(rule_name)
+                per_state_rows["collection"].append(record["collection"])
+                per_state_rows["seed"].append(int(record["seed"]))
+                per_state_rows["decision"].append(int(record["decision"]))
+                per_state_rows["frame"].append(int(record["frame"]))
+                per_state_rows["valid"].append(bool(valid_all[index]))
+                per_state_rows["sigma_MAP"].append(float(sigma_map_all[index]))
+                per_state_rows["sigma_node"].append(float(sigma_node_all[index]))
+                per_state_rows["sigma_node_max"].append(float(sigma_node_max_all[index]))
+                per_state_rows["sigma_best"].append(float(sigma_best_all[index]))
+                per_state_rows["sigma_exec"].append(float(exec_group["sigma"][index]))
+                per_state_rows["sigma_MAP_grip"].append(float(sigma_map_grip_all[index]))
+                per_state_rows["sigma_node_grip"].append(float(sigma_node_grip_all[index]))
+                per_state_rows["sigma_exec_grip"].append(float(exec_group["grip"][index]))
+                per_state_rows["sigma_MAP_arm"].append(float(sigma_map_arm_all[index]))
+                per_state_rows["sigma_node_arm"].append(float(sigma_node_arm_all[index]))
+                per_state_rows["sigma_exec_arm"].append(float(exec_group["arm"][index]))
+                per_state_rows["hull"].append(float(hull_all[index]))
+                per_state_rows["w_MAP"].append(float(w_map_all[index]))
+
+    execution_summaries = {}
+    for group_name, values in exec_values.items():
+        execution_summaries[group_name] = {
+            "state_count": int(len(values["sigma"])),
+            "sigma_exec_p50_p90": _feas_percentiles(values["sigma"], (50, 90)),
+            "sigma_exec_gt_ref_p90_fraction": (float(np.mean(values["sigma"] > sigma_ref_p90))
+                if len(values["sigma"]) and sigma_ref_p90 is not None else None),
+            "sigma_exec_grip_p50": _feas_percentiles(values["grip"], (50,))[0]
+                if len(values["grip"]) else None,
+        }
+    collection_c = {}
+    for collection_name, _path in collection_paths:
+        collection_c[collection_name] = {}
+        c_records = grouped["C"]
+        selected = [index for index, record in enumerate(c_records)
+                    if record["collection"] == collection_name]
+        collection_c[collection_name]["state_count"] = int(len(selected))
+        collection_c[collection_name]["sigma_exec_p50"] = (
+            float(np.percentile(exec_values["C"]["sigma"][selected], 50)) if selected else None)
+        for rule_name in ("S", "E"):
+            summary = group_summaries["C"][rule_name]
+            per_rows = [row for row, collection in enumerate(per_state_rows["collection"])
+                        if collection == collection_name and per_state_rows["group"][row] == "C" and
+                        per_state_rows["rule"][row] == rule_name]
+            hull_values = np.asarray([per_state_rows["hull"][row] for row in per_rows], dtype=np.float64)
+            hull_values = hull_values[np.isfinite(hull_values)]
+            collection_c[collection_name][f"hull_fraction_{rule_name}"] = (
+                float(np.mean(hull_values)) if len(hull_values) else None)
+
+    arrays = {}
+    string_names = {"group", "rule", "collection"}
+    integer_names = {"seed", "decision", "frame"}
+    boolean_names = {"valid"}
+    for name, values in per_state_rows.items():
+        dtype = ("U2" if name in string_names else np.int32 if name in integer_names else
+                 np.bool_ if name in boolean_names else np.float64)
+        arrays[name] = np.asarray(values, dtype=dtype)
+    PM_FEAS_DIAG.mkdir(parents=True, exist_ok=True)
+    temp_npz = PM_FEAS_DIAG / "per_state.tmp.npz"
+    with temp_npz.open("wb") as stream:
+        np.savez(stream, **arrays)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temp_npz.replace(PM_FEAS_DIAG / "per_state.npz")
+    summary = {
+        "reference": reference,
+        "input_path_checks": {
+            "collection_episode_counts": collection_episode_counts,
+            "reference_path": str(reference_path), "reference_present": bool(reference_present),
+            "inverse_seed_sha256_comparison": seed_comparison,
+            "TR2_W_OUT_constants_sha256_comparison": constants_comparison,
+        },
+        "segments": segment,
+        "group_rule": group_summaries,
+        "execution": execution_summaries,
+        "collection_C": collection_c,
+        "per_state": str(PM_FEAS_DIAG / "per_state.npz"),
+        "seconds": float(time.perf_counter() - started),
+        "devices": devices,
+    }
+    write_json(PM_FEAS_DIAG / "summary.json", summary)
+    return {"summary": summary, "devices": devices}
+
+
+def generate_pm_feas_diag_report():
+    summary = read_json(PM_FEAS_DIAG / "summary.json")
+    lines = ["# Graph Critic v2.1pm feasibility diagnostic", "", "## 1. Reference", "",
+             "| σ reference | p50 | p90 | p99 | rows | source |",
+             "|---|---:|---:|---:|---:|---|"]
+    reference = summary["reference"]
+    for label, key in (("σ_ref", "sigma_p50_p90_p99"), ("σ_ref_grip", "sigma_grip_p50_p90_p99")):
+        values = reference.get(key)
+        p50, p90, p99 = (values if values is not None else ("없음", "없음", "없음"))
+        lines.append(f"| {label} | {p50} | {p90} | {p99} | {reference.get('rows', 0)} | "
+                     f"{reference.get('path', '없음')} |")
+    checks = summary["input_path_checks"]
+    lines.extend(("", "## 2. Gripper transition segments", "",
+        "| total decisions | G decisions | G fraction | failed episodes | departures | departures in G | "
+        "departure G fraction | crossing states | crossing states in G | crossing G fraction | A | B | C |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"))
+    seg = summary["segments"]
+    counts = seg["group_counts"]
+    lines.append("| " + " | ".join(str(value) for value in (
+        seg["total_decisions"], seg["G_decisions"], seg["G_fraction"], seg["failed_episodes"],
+        seg["departures"], seg["departures_in_G"], seg["departure_G_fraction"],
+        seg["crossing_states"], seg["crossing_states_in_G"], seg["crossing_G_fraction"],
+        counts["A"], counts["B"], counts["C"])) + " |")
+    lines.extend(("", "## 3. Group × label rule", "",
+        "| group | rule | states | valid fraction | MAP slot fraction | w_MAP p50 | σ_MAP p50/p90 | "
+        "σ_node p50/p90 | σ_best p50 | σ_node_max p50 | hull fraction | σ_MAP > σ_ref p90 | "
+        "σ_best > σ_ref p90 | σ_MAP_grip p50 | σ_node_grip p50 |",
+        "|---|---|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|"))
+    for group_name in ("A", "B", "C"):
+        for rule_name in ("S", "E"):
+            item = summary["group_rule"][group_name][rule_name]
+            values = (group_name, rule_name, item["state_count"], item["valid_fraction"],
+                item["map_slot_fraction"], item["w_MAP_p50"], item["sigma_MAP_p50_p90"],
+                item["sigma_node_p50_p90"], item["sigma_best_p50"], item["sigma_node_max_p50"],
+                item["hull_fraction"], item["sigma_MAP_gt_ref_p90_fraction"],
+                item["sigma_best_gt_ref_p90_fraction"], item["sigma_MAP_grip_p50"],
+                item["sigma_node_grip_p50"])
+            lines.append("| " + " | ".join(str(value) for value in values) + " |")
+    lines.extend(("", "## 4. Executed targets", "",
+        "| group | states | σ_exec p50/p90 | σ_exec > σ_ref p90 | σ_exec_grip p50 |",
+        "|---|---:|---|---:|---:|"))
+    for group_name in ("A", "B", "C"):
+        item = summary["execution"][group_name]
+        lines.append(f"| {group_name} | {item['state_count']} | {item['sigma_exec_p50_p90']} | "
+                     f"{item['sigma_exec_gt_ref_p90_fraction']} | {item['sigma_exec_grip_p50']} |")
+    lines.extend(("", "## 5. Collection C", "",
+        "| collection | C states | hull S | hull E | σ_exec p50 |",
+        "|---|---:|---:|---:|---:|"))
+    for collection_name in ("r1", "r2", "r3", "r4"):
+        item = summary["collection_C"][collection_name]
+        lines.append(f"| {collection_name} | {item['state_count']} | {item['hull_fraction_S']} | "
+                     f"{item['hull_fraction_E']} | {item['sigma_exec_p50']} |")
+    lines.extend(("", "## Input hash comparisons", "",
+        "| seed | source SHA256 | W_OUT SHA256 | match |", "|---:|---|---|---|") )
+    for index in range(5):
+        item = checks["inverse_seed_sha256_comparison"][str(index)]
+        lines.append(f"| {index} | {item['source_sha256']} | {item['W_OUT_sha256']} | {item['sha256_match']} |")
+    constants = checks["TR2_W_OUT_constants_sha256_comparison"]
+    lines.extend(("", "| constants | TR2 SHA256 | W_OUT SHA256 | match |", "|---|---|---|---|",
+                  f"| constants.json | {constants['TR2_sha256']} | {constants['W_OUT_sha256']} | "
+                  f"{constants['sha256_match']} |"))
+    lines.extend(("", "## 6. Stage resources", "",
+        "| stage | status | exit | MemoryMax bytes | wall seconds | max PSS bytes | max RSS bytes | GPU |",
+        "|---|---|---:|---:|---:|---:|---:|---|") )
+    for stage in DF_STAGES:
+        path = result_path(stage)
+        if path.is_file():
+            record = read_json(path)
+            lines.append("| " + " | ".join(str(record.get(key)) for key in (
+                "stage", "status", "exit_code", "MemoryMax", "wall_time_seconds",
+                "max_process_tree_PSS_bytes", "max_process_tree_RSS_bytes", "GPU")) + " |")
+    head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], text=True).strip()
+    title = subprocess.check_output(["git", "-C", str(ROOT), "log", "-1", "--format=%s"], text=True).strip()
+    lines.extend(("", "## Commits", "", f"- {head} {title}", "", "## push 명령", "",
+        "QC/FQL/DQC: 변경 없음", "",
+        "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc"))
+    PM_FEAS_DIAG_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    PM_FEAS_DIAG_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"report": str(PM_FEAS_DIAG_REPORT), "sha256": sha(PM_FEAS_DIAG_REPORT)}
+
+
 def _stage_dispatch(stage: str, workers: int):
     if stage == "PS_L":
         pf._enable_pd_x64()
@@ -6452,6 +7013,11 @@ def _stage_dispatch(stage: str, workers: int):
     if stage == "PV_report":
         return {"report": str(PM_POST_VALUE_REPORT),
                 "generated": generate_pm_post_value_report()}
+    if stage == "DF_diag":
+        return make_feas_diag()
+    if stage == "DF_report":
+        return {"report": str(PM_FEAS_DIAG_REPORT),
+                "generated": generate_pm_feas_diag_report()}
     raise ValueError(stage)
 
 
@@ -6508,6 +7074,11 @@ def _run_cli_stage(stage: str):
             write_json(result_path(stage), record)
         elif stage == "PV_report":
             generated = generate_pm_post_value_report()
+            record["wall_time_seconds"] = float(time.perf_counter() - started)
+            record.setdefault("result", {})["generated"] = generated
+            write_json(result_path(stage), record)
+        elif stage == "DF_report":
+            generated = generate_pm_feas_diag_report()
             record["wall_time_seconds"] = float(time.perf_counter() - started)
             record.setdefault("result", {})["generated"] = generated
             write_json(result_path(stage), record)

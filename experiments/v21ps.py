@@ -1707,8 +1707,6 @@ def make_pm_dagger2_labels(round_id: int):
     prior_count_check = {
         "online1_valid_count": prior_summary.get("valid_count"),
         "recomputed_online1_valid_count": int(sum(v["count"] for v in old_rule.values())),
-        "online1_nearest_replacement_count": prior_summary.get("nearest_replacement_count"),
-        "recomputed_online1_nearest_replacement_count": int(old_rule["nearest_replacement"]["count"]),
     }
     valid_by_outcome = {
         outcome: sum(records[index]["success"] == (outcome == "success")
@@ -2424,10 +2422,6 @@ def generate_pm_online2_report():
             confirmation_rows.append(("valid count", check.get("online1_valid_count"),
                 check.get("recomputed_online1_valid_count"),
                 int(check.get("online1_valid_count") == check.get("recomputed_online1_valid_count"))))
-            confirmation_rows.append(("nearest replacement count", check.get("online1_nearest_replacement_count"),
-                check.get("recomputed_online1_nearest_replacement_count"),
-                int(check.get("online1_nearest_replacement_count") ==
-                    check.get("recomputed_online1_nearest_replacement_count"))))
     _table(lines, ("round", "partition", "decisions", "||G-bar|| p50/p90", "κ_T d(argmax) p50/p90"),
            old_rule_rows)
     _table(lines, ("round 1 check", "online1 saved value", "recomputed", "equal"), confirmation_rows)

@@ -6436,7 +6436,10 @@ def make_feas_diag():
                 local_sigma[node_local, node_slot] = node_sigma
                 local_grip[node_local, node_slot] = node_grip
                 local_arm[node_local, node_slot] = node_arm
-                node_weights = np.asarray(output["weights"][local_valid, :16], dtype=np.float64)
+                node_energy = np.asarray(output["energy"][local_valid, :16], dtype=np.float64)
+                finite_node_energy = np.where(active, node_energy, np.inf)
+                minimum_node_energy = np.min(finite_node_energy, axis=1, keepdims=True)
+                node_weights = np.exp(-(finite_node_energy - minimum_node_energy))
                 node_weights[~active] = 0.0
                 weight_sum = node_weights.sum(axis=1)
                 if np.any(weight_sum <= 0):
@@ -6446,7 +6449,7 @@ def make_feas_diag():
                 sigma_node_grip_all[absolute] = np.nansum(normalized_weights * local_grip, axis=1)
                 sigma_node_arm_all[absolute] = np.nansum(normalized_weights * local_arm, axis=1)
                 sigma_node_max_all[absolute] = np.nanmax(local_sigma, axis=1)
-                best_slot = np.argmax(node_weights, axis=1)
+                best_slot = np.argmin(finite_node_energy, axis=1)
                 rows = np.arange(len(local_valid))
                 sigma_best_all[absolute] = local_sigma[rows, best_slot]
                 map_rows = np.flatnonzero(map_slot)

@@ -63,6 +63,9 @@ PM_LONG300_UPDATE_PROGRESS = ROOT / "docs/reports/v2.1pm_long300_update_progress
 PM_AUG = PS / "aug"
 PM_AUG_REPORT = ROOT / "docs/reports/v2.1pm_aug2.md"
 PM_AUG_PROGRESS = ROOT / "docs/reports/v2.1pm_aug2_progress.md"
+PM_POST = PS / "post"
+PM_POST_REPORT = ROOT / "docs/reports/v2.1pm_post.md"
+PM_POST_PROGRESS = ROOT / "docs/reports/v2.1pm_post_progress.md"
 SEEDS = tuple(range(1000, 1050))
 E_STEPS = (25000, 50000, 75000, 100000)
 LABEL_BLOCK = 4096
@@ -108,8 +111,19 @@ AUG_STAGES = tuple(stage for variant in AUG_VARIANTS for round_id in (1, 2) for 
     f"AG_{variant}_graph_{round_id}", f"AG_{variant}_CX_L_{round_id}",
     f"AG_{variant}_F_{round_id}", f"AG_{variant}_E_{round_id}",
     *((f"AG_{variant}_collect_2",) if round_id == 1 else ()))) + ("AG_report",)
+PP_R1_EVALS = tuple(f"PP_E_r1_{name}_{seed}" for name in
+    ("w050", "w075", "med") for seed in ("s1", "s2"))
+PP_EX2_EVALS = ("PP_E_ex2_base_s2", *(f"PP_E_ex2_{name}_{seed}" for name in
+    ("wsel", "soup", "med") for seed in ("s1", "s2")))
+PP_W_STAGES = ("PP_W_collect_2", "PP_W_CX_L_2", "PP_W_F_2", "PP_W_avg_2",
+               "PP_W_E_2_s1", "PP_W_E_2_s2")
+PP_M_STAGES = ("PP_M_collect_2", "PP_M_CX_L_2", "PP_M_F_2",
+               "PP_M_E_2_s1", "PP_M_E_2_s2")
+PP_STAGES = ("PP_avg_r1", *PP_R1_EVALS, "PP_alpha", "PP_avg_ex2", *PP_EX2_EVALS,
+             *PP_W_STAGES, *PP_M_STAGES, "PP_report")
 STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES, *AB_STAGES,
-          *CX_STAGES, *CX2_STAGES, *LG_STAGES, *LR_ALL_STAGES, *LU_STAGES, *AUG_STAGES)
+          *CX_STAGES, *CX2_STAGES, *LG_STAGES, *LR_ALL_STAGES, *LU_STAGES,
+          *AUG_STAGES, *PP_STAGES)
 
 sys.path[:0] = [str(ROOT), str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"),
                 str(ROOT / "third_party/fql"), str(ROOT / "experiments")]
@@ -281,6 +295,34 @@ def output_path(stage: str) -> Path:
             return directory / "flow"
         if kind == "E":
             return directory / "eval"
+    if stage == "PP_avg_r1":
+        return PM_POST / "weights"
+    if stage == "PP_alpha":
+        return PM_POST / "alpha.json"
+    if stage == "PP_avg_ex2":
+        return PM_POST / "weights"
+    if stage.startswith("PP_E_"):
+        return PM_POST / "eval" / stage.removeprefix("PP_E_")
+    if stage.startswith("PP_W_collect_"):
+        return PM_POST / "W" / "round_2" / "collection"
+    if stage.startswith("PP_M_collect_"):
+        return PM_POST / "M" / "round_2" / "collection"
+    if stage.startswith("PP_W_CX_L_"):
+        return PM_POST / "W" / "round_2" / "cx_labels"
+    if stage.startswith("PP_M_CX_L_"):
+        return PM_POST / "M" / "round_2" / "cx_labels"
+    if stage.startswith("PP_W_F_"):
+        return PM_POST / "W" / "round_2" / "flow"
+    if stage.startswith("PP_W_avg_"):
+        return PM_POST / "weights" / "W_r2_wsel"
+    if stage.startswith("PP_M_F_"):
+        return PM_POST / "M" / "round_2" / "flow"
+    if stage.startswith("PP_W_E_"):
+        return PM_POST / "eval" / f"W_r2_{stage.rsplit('_', 1)[1]}"
+    if stage.startswith("PP_M_E_"):
+        return PM_POST / "eval" / f"M_r2_{stage.rsplit('_', 1)[1]}"
+    if stage == "PP_report":
+        return PM_POST_REPORT
     raise ValueError(stage)
 
 
@@ -524,6 +566,38 @@ def artifacts_exist(stage: str) -> bool:
                 (directory / "training_state.msgpack").is_file() and (directory / "summary.json").is_file()
         if kind == "E":
             return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
+    if stage == "PP_avg_r1":
+        return all((PM_POST / "weights" / name / f"ema_{step}.msgpack").is_file() and
+                   (PM_POST / "weights" / name / "average.json").is_file()
+                   for name, step in (("r1_w050", 320000), ("r1_w075", 320000)))
+    if stage == "PP_alpha":
+        return output_path(stage).is_file()
+    if stage == "PP_avg_ex2":
+        return all((PM_POST / "weights" / name / f"ema_{step}.msgpack").is_file() and
+                   (PM_POST / "weights" / name / "average.json").is_file()
+                   for name, step in (("ex2_wsel", 340000), ("ex2_soup", 340000)))
+    if stage.startswith("PP_E_") or stage.startswith(("PP_W_E_", "PP_M_E_")):
+        directory = output_path(stage)
+        return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
+    if stage in ("PP_W_collect_2", "PP_M_collect_2"):
+        directory = output_path(stage)
+        return all((directory / f"{seed}.npz").is_file() for seed in range(2050, 2100)) and all(
+            (directory / name).is_file() for name in
+            ("episodes.jsonl", "meta_pre.json", "meta_post.json", "summary.json"))
+    if stage in ("PP_W_CX_L_2", "PP_M_CX_L_2"):
+        directory = output_path(stage)
+        return all((directory / f"{name}.npy").is_file() for name in
+            ("states", "zhat", "mprev", "valid", "goals", "weights", "energy", "source", "rho")) and \
+            (directory / "summary.json").is_file()
+    if stage in ("PP_W_F_2", "PP_M_F_2"):
+        directory = output_path(stage)
+        return (directory / "ema_340000.msgpack").is_file() and \
+            (directory / "training_state.msgpack").is_file() and (directory / "summary.json").is_file()
+    if stage == "PP_W_avg_2":
+        directory = output_path(stage)
+        return (directory / "ema_340000.msgpack").is_file() and (directory / "average.json").is_file()
+    if stage == "PP_report":
+        return False
     return False
 
 
@@ -1064,6 +1138,101 @@ def _flow_model():
     return model, template
 
 
+def validate_post_inputs():
+    required = [
+        PM_LONG300_FLOW / "ema_300000.msgpack",
+        PM_LONG300_FT_B1 / "ema_320000.msgpack",
+        PM_LONG300_FT_B1 / "training_state.msgpack",
+        PM_LONG300_ONLINE / "round_2/flow/ema_340000.msgpack",
+    ]
+    for directory, names in (
+        (PM_LONG300_CX_ROOT, ("summary.json", "states.npy", "zhat.npy", "mprev.npy", "valid.npy",
+                              "goals.npy", "weights.npy", "energy.npy", "source.npy", "rho.npy")),
+        (PM_LABELS, ("summary.json", "states.npy", "zhat.npy", "mprev.npy", "valid.npy",
+                     "source_ids.npy", "goals.npy", "weights.npy", "energy.npy")),
+    ):
+        required.extend(Path(directory) / name for name in names)
+    missing = [str(path) for path in required if not Path(path).is_file()]
+    if missing:
+        raise FileNotFoundError("missing post-processing inputs: " + ", ".join(missing))
+    return {"required_files": len(required), "missing_files": [],
+            "paths": [str(path) for path in required]}
+
+
+def average_flow(sources: list[tuple[Path, float]], output_path: Path):
+    """Create a weighted EMA-parameter average and record source/output digests."""
+    import flax.serialization as serial
+    import jax
+
+    if not sources:
+        raise ValueError("average_flow requires at least one source")
+    weight_sum = float(sum(float(weight) for _, weight in sources))
+    if not math.isclose(weight_sum, 1.0, rel_tol=0.0, abs_tol=1e-12):
+        raise ValueError(f"average weights must sum to 1, got {weight_sum}")
+    _, template = _flow_model()
+
+    def restore(path):
+        return serial.from_bytes(template, Path(path).read_bytes())
+
+    values = [restore(path) for path, _ in sources]
+    baseline_path = PM_LONG300_FLOW / "ema_300000.msgpack"
+    baseline = restore(baseline_path)
+    structures = [jax.tree_util.tree_structure(value) for value in values]
+    if any(structure != structures[0] for structure in structures[1:]):
+        raise ValueError("source flow tree structures differ")
+    leaf_sets = [jax.tree_util.tree_leaves(value) for value in values]
+    baseline_leaves = jax.tree_util.tree_leaves(baseline)
+    for index in range(len(leaf_sets[0])):
+        ref = np.asarray(jax.device_get(leaf_sets[0][index]))
+        if any(np.asarray(jax.device_get(leaves[index])).shape != ref.shape or
+               np.asarray(jax.device_get(leaves[index])).dtype != ref.dtype
+               for leaves in leaf_sets[1:]):
+            raise ValueError(f"source flow leaf shape/dtype differs at leaf {index}")
+        base = np.asarray(jax.device_get(baseline_leaves[index]))
+        if base.shape != ref.shape or base.dtype != ref.dtype:
+            raise ValueError(f"baseline flow leaf shape/dtype differs at leaf {index}")
+
+    averaged_leaves = []
+    norms = [0.0 for _ in sources]
+    baseline_norm_sq = 0.0
+    for index, base_leaf in enumerate(baseline_leaves):
+        base = np.asarray(jax.device_get(base_leaf), dtype=np.float64)
+        baseline_norm_sq += float(np.sum(base * base, dtype=np.float64))
+        source_arrays = [np.asarray(jax.device_get(leaves[index])) for leaves in leaf_sets]
+        target_dtype = source_arrays[0].dtype
+        avg = np.zeros(source_arrays[0].shape, dtype=np.float64)
+        for source_index, ((_, weight), source_value) in enumerate(zip(sources, source_arrays)):
+            source64 = np.asarray(source_value, dtype=np.float64)
+            diff = source64 - base
+            norms[source_index] += float(np.sum(diff * diff, dtype=np.float64))
+            avg += float(weight) * source64
+        averaged_leaves.append(avg.astype(target_dtype))
+    averaged = jax.tree_util.tree_unflatten(structures[0], averaged_leaves)
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output_path.with_suffix(".tmp")
+    temporary.write_bytes(serial.to_bytes(averaged))
+    temporary.replace(output_path)
+    restored = serial.from_bytes(template, output_path.read_bytes())
+    restored_leaves = jax.tree_util.tree_leaves(restored)
+    if jax.tree_util.tree_structure(restored) != structures[0] or any(
+            np.asarray(jax.device_get(a)).shape != np.asarray(b).shape or
+            np.asarray(jax.device_get(a)).dtype != np.asarray(b).dtype
+            for a, b in zip(restored_leaves, averaged_leaves)):
+        raise RuntimeError("averaged flow failed serialization round-trip shape/dtype check")
+    denominator = math.sqrt(baseline_norm_sq)
+    record = {
+        "sources": [{"path": str(Path(path)), "sha256": sha(path), "weight": float(weight)}
+                    for path, weight in sources],
+        "output_path": str(output_path), "output_sha256": sha(output_path),
+        "relative_l2_from_theta0": [float(math.sqrt(value) / denominator) for value in norms],
+        "theta0_path": str(baseline_path), "theta0_sha256": sha(baseline_path),
+        "weight_sum": weight_sum, "devices": [str(device) for device in jax.devices()],
+    }
+    write_json(output_path.parent / "average.json", record)
+    return record
+
+
 def _save_tree(path: Path, value):
     import flax.serialization as serial
     import jax
@@ -1308,29 +1477,61 @@ def train_pm_long():
     return result
 
 
-def _load_flow_predictor(step: int, flow_dir: Path = FLOW):
+def _load_flow_predictor(step: int, flow_dir: Path = FLOW, samples: int = 1):
     import flax.serialization as serial
     import jax
     import jax.numpy as jnp
+    samples = int(samples)
+    if samples < 1:
+        raise ValueError(f"flow samples must be positive, got {samples}")
     model, template = _flow_model()
     params = serial.from_bytes(template, (flow_dir / f"ema_{step}.msgpack").read_bytes())
 
+    if samples == 1:
+        @jax.jit
+        def sample(condition, key):
+            initial_key = jax.random.split(key, 1)[0]
+            z0 = jax.random.normal(initial_key, (FLOW_GOAL_DIM,), dtype=jnp.float32)
+
+            def integrate(index, z):
+                t = jnp.full((1, 1), index / FLOW_EULER_STEPS, dtype=jnp.float32)
+                velocity = model.apply({"params": params}, condition[None, :],
+                                       actions=z[None, :], times=t)[0]
+                return z + velocity / FLOW_EULER_STEPS
+
+            return jax.lax.fori_loop(0, FLOW_EULER_STEPS, integrate, z0)
+
+        def predict(condition, seed, decision):
+            key = jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(0), int(seed)), int(decision))
+            return np.asarray(sample(jnp.asarray(condition, dtype=jnp.float32), key), dtype=np.float32)
+
+        return predict
+
     @jax.jit
-    def sample(condition, key):
-        initial_key = jax.random.split(key, 1)[0]
-        z0 = jax.random.normal(initial_key, (FLOW_GOAL_DIM,), dtype=jnp.float32)
+    def sample_many(condition, initial):
+        conditions = jnp.broadcast_to(condition[None, :], (samples, FLOW_STATE_DIM))
 
         def integrate(index, z):
-            t = jnp.full((1, 1), index / FLOW_EULER_STEPS, dtype=jnp.float32)
-            velocity = model.apply({"params": params}, condition[None, :],
-                                   actions=z[None, :], times=t)[0]
+            times = jnp.full((samples, 1), index / FLOW_EULER_STEPS, dtype=jnp.float32)
+            velocity = model.apply({"params": params}, conditions, actions=z, times=times)
             return z + velocity / FLOW_EULER_STEPS
 
-        return jax.lax.fori_loop(0, FLOW_EULER_STEPS, integrate, z0)
+        return jax.lax.fori_loop(0, FLOW_EULER_STEPS, integrate, initial)
 
     def predict(condition, seed, decision):
         key = jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(0), int(seed)), int(decision))
-        return np.asarray(sample(jnp.asarray(condition, dtype=jnp.float32), key), dtype=np.float32)
+        keys = [jax.random.split(key, 1)[0]] + [jax.random.fold_in(key, 1000 + index)
+                                                for index in range(1, samples)]
+        initial = jnp.stack([jax.random.normal(sample_key, (FLOW_GOAL_DIM,), dtype=jnp.float32)
+                             for sample_key in keys])
+        predictions = np.asarray(sample_many(jnp.asarray(condition, dtype=jnp.float32), initial),
+                                 dtype=np.float32)
+        distances = np.linalg.norm(predictions.astype(np.float64)[:, None, :] -
+                                   predictions.astype(np.float64)[None, :, :], axis=2)
+        medoid_index = int(np.argmin(np.sum(distances, axis=1)))
+        off_diagonal = distances[~np.eye(samples, dtype=bool)]
+        spread = float(np.mean(off_diagonal)) if len(off_diagonal) else 0.0
+        return predictions[medoid_index], {"medoid_index": medoid_index, "sample_spread": spread}
 
     return predict
 
@@ -1353,7 +1554,7 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
            stage_prefix: str = "PS", collect_round: int | None = None,
            eval_name: str | None = None, collection_output_dir: Path | None = None,
            seed_ids: tuple[int, ...] | None = None,
-           eval_output_directory: Path | None = None):
+           eval_output_directory: Path | None = None, flow_samples: int = 1):
     import v21gf_transport_data as data
     import v21gf_transport_online as online
     import v21gf_transport_learning as inverse_learning
@@ -1383,7 +1584,8 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
         raise RuntimeError(f"unexpected seed in {episode_path}")
     remaining = sorted(set(seeds) - {int(episode["seed"]) for episode in episodes})
     stats = read_json(W_OUT / "constants.json")
-    flow = _load_flow_predictor(step, flow_dir)
+    flow_samples = int(flow_samples)
+    flow = _load_flow_predictor(step, flow_dir, samples=flow_samples)
     predict = inverse_learning.inverse_predictor(0, clip=True)
     ranges = read_json(W_OUT / "gates/z_ranges.json")["old"]
     z_low, z_high = np.asarray(ranges["low"], np.float64), np.asarray(ranges["high"], np.float64)
@@ -1420,7 +1622,12 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
                     zhat = np.zeros(16, dtype=np.float32)
                 flow_input = np.concatenate((np.asarray(condition_state, np.float32),
                     np.asarray(m * zhat, np.float32), np.asarray([m], np.float32)))
-                zbar = flow(flow_input, seed, int(decision))
+                sampled = flow(flow_input, seed, int(decision))
+                sample_info = None
+                if flow_samples == 1:
+                    zbar = sampled
+                else:
+                    zbar, sample_info = sampled
                 inverse_input = np.concatenate((np.asarray(condition_state, np.float32), zbar), axis=0)[None, :]
                 action = np.asarray(predict(inverse_input)[0], dtype=np.float32)
                 chunk = action.reshape(5, 14)
@@ -1429,6 +1636,8 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
                     "zbar": zbar.astype(float).tolist(),
                     "coherence": float(np.linalg.norm(zbar - zhat)) if m else None,
                     "zbar_outside_old_by_arm": [bool(np.any(out[:8])), bool(np.any(out[8:]))]}
+                if sample_info is not None:
+                    detail.update(sample_info)
                 previous[seed] = (current.copy(), list(closed))
                 pool.replies[wid].put((req, chunk, detail))
             elif kind == "task_done":
@@ -1465,8 +1674,20 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
         "worker_memory": worker_memory, "episodes_path": str(episode_path),
         "flow_sha256": sha(flow_dir / f"ema_{step}.msgpack"),
         "inverse_sha256": [sha(W_OUT / "inverse" / f"seed_{i}.msgpack") for i in range(5)],
+        "flow_samples": flow_samples,
         "devices": [str(d) for d in __import__("jax").devices()],
         "failed_checks": []})
+    if flow_samples > 1:
+        decisions = [decision for episode in episodes for decision in episode.get("decisions", [])
+                     if decision.get("medoid_index") is not None and
+                     decision.get("sample_spread") is not None]
+        summary["medoid_index_zero_fraction"] = (
+            sum(int(decision["medoid_index"]) == 0 for decision in decisions) / len(decisions)
+            if decisions else None)
+        spread = np.asarray([float(decision["sample_spread"]) for decision in decisions], dtype=np.float64)
+        summary["sample_spread_p50_p90"] = ([float(x) for x in np.percentile(spread, [50, 90])]
+                                            if len(spread) else [None, None])
+        summary["medoid_decision_count"] = len(decisions)
     write_json(directory / "summary.json", summary)
     return summary
 
@@ -1655,6 +1876,55 @@ def collect_pm_long300_round(round_id: int, workers: int):
             if attempt == 3:
                 raise
     raise RuntimeError("unreachable long300 online-round collection retry state")
+
+
+def collect_post_round2(chain: str, workers: int):
+    """Collect post-processing round two with either weighted flow or medoid flow."""
+    chain = str(chain)
+    if chain not in ("W", "M"):
+        raise ValueError(f"unknown post-processing chain: {chain}")
+    if chain == "W":
+        alpha = float(read_json(PM_POST / "alpha.json")["alpha_star"])
+        weight_name = "r1_w050" if alpha == 0.5 else "r1_w075"
+        flow_dir, flow_samples = PM_POST / "weights" / weight_name, 1
+    else:
+        flow_dir, flow_samples = PM_LONG300_FT_B1, 8
+    flow_step = 320000
+    flow_path = flow_dir / f"ema_{flow_step}.msgpack"
+    directory = PM_POST / chain / "round_2" / "collection"
+    seed_list = list(range(2050, 2100))
+    attempts = []
+    for attempt in range(1, 4):
+        if directory.exists():
+            shutil.rmtree(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        write_json(directory / "meta_pre.json", {
+            "chain": chain, "round": 2, "seed_list": seed_list,
+            "flow_path": str(flow_path), "flow_sha256": sha(flow_path),
+            "flow_step": flow_step, "flow_samples": flow_samples})
+        try:
+            result = run_ps(flow_step, workers, flow_dir=flow_dir, collect_round=2,
+                stage_prefix=f"PP_{chain}", collection_output_dir=directory,
+                flow_samples=flow_samples)
+            write_json(directory / "meta_post.json", {
+                "episodes": int(result.get("episodes", 0)),
+                "success_count": int(result.get("successes", 0)),
+                "env_step_sum": int(result.get("env_steps", 0)), "retries": attempt})
+            result.update({"chain": chain, "round": 2, "retries": attempt,
+                "attempt_errors": attempts, "flow_sha256": sha(flow_path),
+                "flow_step": flow_step, "flow_samples": flow_samples,
+                "flow_path": str(flow_path), "seed_list": seed_list})
+            write_json(directory / "summary.json", result)
+            return result
+        except MemoryLimitExceeded:
+            raise
+        except BaseException as exc:
+            attempts.append({"attempt": attempt, "type": type(exc).__name__,
+                "message": str(exc), "traceback": traceback.format_exc()})
+            write_json(LOGS / f"PP_{chain}_collect_2.retry_{attempt}.json", attempts[-1])
+            if attempt == 3:
+                raise
+    raise RuntimeError("unreachable post-processing collection retry state")
 
 
 def augment_pm_graph(round_id: int):
@@ -3790,7 +4060,8 @@ def train_pm_annealed(variant: str):
     return result
 
 
-def train_annealed_round(round_id: int):
+def train_annealed_round(round_id: int, *, online_label_dirs: list[Path] | None = None,
+                         output_dir: Path | None = None):
     """Continue the long300 flow for one round using cumulative CX labels."""
     import flax.serialization as serial
     import jax
@@ -3802,7 +4073,7 @@ def train_annealed_round(round_id: int):
     if round_id not in (2, 3, 4):
         raise ValueError(f"unsupported long300 fine-tuning round: {round_id}")
     started = time.perf_counter()
-    output = _long300_round_dir(round_id, "flow")
+    output = Path(output_dir) if output_dir is not None else _long300_round_dir(round_id, "flow")
     output.mkdir(parents=True, exist_ok=True)
     global_start = 300000 + 20000 * (round_id - 1)
     global_end = 300000 + 20000 * round_id
@@ -3815,9 +4086,12 @@ def train_annealed_round(round_id: int):
 
     online_groups = []
     round_counts = {}
-    for label_round in range(1, round_id + 1):
-        label_dir = (PM_LONG300_CX_ROOT if label_round == 1 else
-                     _long300_round_dir(label_round, "cx_labels"))
+    label_sources = ([(label_round, Path(label_dir)) for label_round, label_dir in
+                      enumerate(online_label_dirs, start=1)] if online_label_dirs is not None else
+                     [(label_round, PM_LONG300_CX_ROOT if label_round == 1 else
+                       _long300_round_dir(label_round, "cx_labels"))
+                      for label_round in range(1, round_id + 1)])
+    for label_round, label_dir in label_sources:
         arrays = {name: np.load(label_dir / f"{name}.npy", mmap_mode="r", allow_pickle=False)
                   for name in (*fields, "valid")}
         valid_rows = np.flatnonzero(arrays["valid"])
@@ -4891,6 +5165,190 @@ def generate_pm_long300_update_report():
     return {"report": str(PM_LONG300_UPDATE_REPORT), "sha256": sha(PM_LONG300_UPDATE_REPORT)}
 
 
+def _append_post_progress(name: str, seed_name: str, summary: dict):
+    line = (f"[{name}, {seed_name}] 성공 {summary.get('successes', '—')}/50 "
+            f"(성공 길이 p50 {_fmt(summary.get('success_length_p50'))})")
+    if int(summary.get("flow_samples", 1)) > 1:
+        spread = summary.get("sample_spread_p50_p90", [None, None])
+        line += (f", medoid_index==0 {_fmt(summary.get('medoid_index_zero_fraction'))}, "
+                 f"sample_spread p50 {_fmt(spread[0])}")
+    PM_POST_PROGRESS.parent.mkdir(parents=True, exist_ok=True)
+    lines = PM_POST_PROGRESS.read_text(encoding="utf-8").splitlines() if PM_POST_PROGRESS.is_file() else [
+        "# Graph Critic v2.1pm post-processing progress", ""]
+    prefix = f"[{name}, {seed_name}]"
+    for index, old in enumerate(lines):
+        if old.startswith(prefix):
+            lines[index] = line
+            break
+    else:
+        lines.append(line)
+    temporary = PM_POST_PROGRESS.with_suffix(".md.tmp")
+    temporary.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    temporary.replace(PM_POST_PROGRESS)
+    print(line, flush=True)
+    return line
+
+
+def generate_pm_post_report():
+    def load(path):
+        return read_json(path) if Path(path).is_file() else {}
+
+    def summary_for(stage):
+        return load(output_path(stage) / "summary.json")
+
+    def successes(summary):
+        return int(summary.get("successes", 0)) if summary else 0
+
+    def score(summary, include_length=True):
+        if not summary:
+            return "—"
+        text = f"{summary.get('successes', '—')}/50"
+        return f"{text} ({_fmt(summary.get('success_length_p50'))})" if include_length else text
+
+    alpha_record = load(PM_POST / "alpha.json")
+    alpha_star = float(alpha_record.get("alpha_star", 0.5))
+    lines = ["# Graph Critic v2.1pm post-processing: weight averaging and zbar medoid", "",
+        f"HEAD: `{subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()}`",
+        "", "## 1. Fixed-seed success", ""]
+    policy_rows = [
+        ("π₀′", "none", "26/50 (519)", "24/50", "50/100"),
+        ("existing π₁", "none", "32/50 (543)", "32/50", "64/100"),
+    ]
+    ex2_base = summary_for("PP_E_ex2_base_s2")
+    policy_rows.append(("existing π₂", "none", "34/50 (550)", score(ex2_base, False),
+                        f"{34 + successes(ex2_base)}/100"))
+    eval_policy_rows = [
+        ("π₁ W(0.5)", "PP_E_r1_w050_s1", "PP_E_r1_w050_s2"),
+        ("π₁ W(0.75)", "PP_E_r1_w075_s1", "PP_E_r1_w075_s2"),
+        ("π₁ M", "PP_E_r1_med_s1", "PP_E_r1_med_s2"),
+        (f"existing π₂ W({alpha_star:g})", "PP_E_ex2_wsel_s1", "PP_E_ex2_wsel_s2"),
+        ("existing π₂ soup", "PP_E_ex2_soup_s1", "PP_E_ex2_soup_s2"),
+        ("existing π₂ M", "PP_E_ex2_med_s1", "PP_E_ex2_med_s2"),
+        (f"W-chain π₂ W({alpha_star:g})", "PP_W_E_2_s1", "PP_W_E_2_s2"),
+        ("M-chain π₂ M", "PP_M_E_2_s1", "PP_M_E_2_s2"),
+    ]
+    for label, s1_stage, s2_stage in eval_policy_rows:
+        s1, s2 = summary_for(s1_stage), summary_for(s2_stage)
+        policy_rows.append((label, "postprocessed", score(s1), score(s2, False),
+                            f"{successes(s1) + successes(s2)}/100"))
+    _table(lines, ("policy", "post-processing", "seed 1000–1049 (/50, p50)",
+        "seed 1050–1099 (/50)", "total (/100)"), policy_rows)
+
+    lines.extend(("", "## 2. Alpha selection and weighted averages", ""))
+    alpha_rows = []
+    for alpha in (0.5, 0.75):
+        scores = alpha_record.get("scores", {}).get(str(alpha), {})
+        alpha_rows.append((alpha, scores.get("s1_successes", "—"),
+                           scores.get("s2_successes", "—"),
+                           "selected" if alpha == alpha_star else ""))
+    _table(lines, ("alpha", "seed 1000–1049 successes", "seed 1050–1099 successes", "selection"), alpha_rows)
+    average_paths = (
+        PM_POST / "weights/r1_w050/average.json", PM_POST / "weights/r1_w075/average.json",
+        PM_POST / "weights/ex2_wsel/average.json", PM_POST / "weights/ex2_soup/average.json",
+        PM_POST / "weights/W_r2_wsel/average.json")
+    average_rows = []
+    for path in average_paths:
+        average = load(path)
+        sources = average.get("sources", [])
+        average_rows.append((str(path.relative_to(ROOT)),
+            "; ".join(f"{item.get('path')} × {item.get('weight')}" for item in sources),
+            "; ".join(item.get("sha256", "—") for item in sources),
+            average.get("output_sha256", "—"), average.get("relative_l2_from_theta0", "—")))
+    _table(lines, ("average.json", "sources and weights", "source SHA256", "output SHA256",
+        "||θᵢ−θ₀′||₂ / ||θ₀′||₂"), average_rows)
+
+    lines.extend(("", "## 3. Round-2 collection, crossing labels, and fine-tuning", ""))
+    collection_rows, label_rows, training_rows = [], [], []
+    for chain in ("W", "M"):
+        collection = load(PM_POST / chain / "round_2/collection/summary.json")
+        labels = load(PM_POST / chain / "round_2/cx_labels/summary.json")
+        training = load(PM_POST / chain / "round_2/flow/summary.json")
+        collection_rows.append((chain, collection.get("episodes", "—"),
+            collection.get("successes", "—"), collection.get("env_steps", "—")))
+        metrics = labels.get("crossing_state_metrics", {})
+        criteria = labels.get("criterion_counts", {})
+        passed = labels.get("passed_states", {})
+        label_rows.append((chain, labels.get("failed_episode_count", "—"),
+            labels.get("departure_point_count", "—"), labels.get("crossing_state_count", "—"),
+            criteria.get("perturbation_consistency_pass", "—"),
+            criteria.get("accepted_crossing_states", "—"), labels.get("training_row_count", "—"),
+            metrics.get("kappa_T_d_min_p10_p50_p90", "—"), metrics.get("rho_p10_p50_p90", "—"),
+            metrics.get("perturbation_cosine_mean_p10_p50_p90", "—"),
+            labels.get("same_episode_excluded_candidate_count", "—"),
+            labels.get("map_slot_fraction", "—")))
+        training_rows.append((chain, training.get("N_on_by_round", "—"), training.get("N_on", "—"),
+            _fmt(training.get("f")), _fmt(training.get("actual_online_fraction")),
+            _fmt(training.get("online_row_average_reuse")), training.get("ema_sha256", "—")))
+    _table(lines, ("chain", "episodes", "successes", "env steps"), collection_rows)
+    lines.append("")
+    _table(lines, ("chain", "failed episodes", "departures", "crossing states", "perturbation pass",
+        "accepted states", "training rows", "κT dmin p10/p50/p90", "ρ p10/p50/p90",
+        "cosine p10/p50/p90", "same-episode candidates removed", "MAP slot"), label_rows)
+    lines.append("")
+    _table(lines, ("chain", "N_on by round", "N_on", "f", "actual online fraction",
+        "online row average reuse", "EMA SHA256"), training_rows)
+    lines.append("Existing chain round-2 collection success: 27/50.")
+
+    lines.extend(("", "## 4. Medoid diagnostics", ""))
+    medoid_stages = [stage for stage in PP_R1_EVALS if "_med_" in stage]
+    medoid_stages.extend(stage for stage in PP_EX2_EVALS if "_med_" in stage)
+    medoid_stages.extend(("PP_M_collect_2", "PP_M_E_2_s1", "PP_M_E_2_s2"))
+    medoid_rows = []
+    for stage in medoid_stages:
+        summary = (load(output_path(stage) / "summary.json") if stage.startswith("PP_M_collect_")
+                   else summary_for(stage))
+        spread = summary.get("sample_spread_p50_p90", [None, None])
+        medoid_rows.append((stage, summary.get("flow_samples", "—"),
+            _fmt(summary.get("medoid_index_zero_fraction")),
+            _fmt(spread[0] if spread else None), _fmt(spread[1] if len(spread) > 1 else None)))
+    _table(lines, ("stage", "K", "medoid_index==0 fraction", "sample_spread p50", "sample_spread p90"),
+        medoid_rows)
+
+    lines.extend(("", "## 5. Decision diagnostics and progress reached ratio", ""))
+    rollout_stages = (*PP_R1_EVALS, *PP_EX2_EVALS, "PP_W_collect_2", "PP_W_E_2_s1",
+                      "PP_W_E_2_s2", "PP_M_collect_2", "PP_M_E_2_s1", "PP_M_E_2_s2")
+    diagnostics = []
+    for stage in rollout_stages:
+        diagnostics.extend(_decision_summary(stage))
+    _table(lines, ("stage", "frame", "decisions", "zbar outside old arm0", "zbar outside old arm1",
+        "coherence p50", "gripper sign-change arm0", "gripper sign-change arm1"), diagnostics)
+    progress_rows = []
+    progress_names = ("lid moved", "payload lifted", "payload delivered", "payload bin", "trash bin")
+    for stage in rollout_stages:
+        episodes = _read_episodes(stage)
+        for success in (True, False):
+            group = [episode for episode in episodes if bool(episode.get("success")) == success]
+            reached = [sum(len(ep.get("progress_first_frame", [])) > index and
+                            ep["progress_first_frame"][index] is not None for ep in group) / len(group)
+                       if group else None for index in range(5)]
+            progress_rows.append((stage, "success" if success else "failure", len(group),
+                                  *[_fmt(value) for value in reached]))
+    _table(lines, ("stage", "outcome", "episodes", *progress_names), progress_rows)
+
+    lines.extend(("", "## 6. Stage time and resources", ""))
+    stage_rows = []
+    for stage in PP_STAGES:
+        record = _get_record(stage)
+        is_rollout = "_E_" in stage or "_collect_" in stage
+        eps = 50.0 / float(record["wall_time_seconds"]) if is_rollout and record.get("wall_time_seconds") else None
+        stage_rows.append((stage, record.get("status", "not_run"), record.get("exit_code", "—"),
+            _fmt(record.get("wall_time_seconds")), record.get("MemoryMax", "—"), record.get("W", "—"),
+            record.get("max_process_tree_PSS_bytes", "—"), record.get("max_process_tree_RSS_bytes", "—"),
+            _fmt(eps), record.get("GPU", "—")))
+    _table(lines, ("stage", "status", "exit", "wall s", "MemoryMax", "W", "max PSS", "max RSS",
+        "episodes/s", "GPU"), stage_rows)
+    lines.extend(("", "## 7. Artifacts", "", f"- output: `{PM_POST}`",
+        f"- progress: `{PM_POST_PROGRESS}`", "", "## Commits", ""))
+    commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline",
+        "origin/v2.1oc..HEAD"], text=True).splitlines()
+    lines.extend(f"- {item}" for item in commits)
+    lines.extend(("", "## push 명령", "",
+        "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc"))
+    PM_POST_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    PM_POST_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"report": str(PM_POST_REPORT), "sha256": sha(PM_POST_REPORT)}
+
+
 def generate_pm_aug_report():
     def load(path):
         return read_json(path) if path.is_file() else {}
@@ -5514,6 +5972,114 @@ def _stage_dispatch(stage: str, workers: int):
             return result
         if kind == "collect":
             return collect_aug_round2(variant, workers)
+    if stage == "PP_avg_r1":
+        inputs = validate_post_inputs()
+        theta0 = PM_LONG300_FLOW / "ema_300000.msgpack"
+        theta1 = PM_LONG300_FT_B1 / "ema_320000.msgpack"
+        records = [
+            average_flow([(theta0, 0.5), (theta1, 0.5)],
+                         PM_POST / "weights/r1_w050/ema_320000.msgpack"),
+            average_flow([(theta0, 0.25), (theta1, 0.75)],
+                         PM_POST / "weights/r1_w075/ema_320000.msgpack"),
+        ]
+        return {"input_check": inputs, "averages": records}
+    if stage.startswith("PP_E_r1_"):
+        policy, seed_name = stage.removeprefix("PP_E_r1_").rsplit("_", 1)
+        seeds = tuple(range(1000, 1050) if seed_name == "s1" else range(1050, 1100))
+        if policy in ("w050", "w075"):
+            flow_dir, samples = PM_POST / "weights" / f"r1_{policy}", 1
+        elif policy == "med":
+            flow_dir, samples = PM_LONG300_FT_B1, 8
+        else:
+            raise ValueError(f"unsupported PP round-1 evaluation policy: {policy}")
+        eval_name = stage.removeprefix("PP_E_")
+        result = run_ps(320000, workers, flow_dir=flow_dir, stage_prefix="PP",
+            eval_name=eval_name, seed_ids=seeds, eval_output_directory=output_path(stage),
+            flow_samples=samples)
+        _append_post_progress(stage, "1000–1049" if seed_name == "s1" else "1050–1099", result)
+        return result
+    if stage == "PP_alpha":
+        counts = {}
+        for alpha, weight_name in ((0.5, "w050"), (0.75, "w075")):
+            s1 = read_json(output_path(f"PP_E_r1_{weight_name}_s1") / "summary.json")
+            s2 = read_json(output_path(f"PP_E_r1_{weight_name}_s2") / "summary.json")
+            counts[str(alpha)] = {"s1_successes": int(s1["successes"]),
+                                  "s2_successes": int(s2["successes"])}
+        alpha_star = (0.5 if counts["0.5"]["s2_successes"] >= counts["0.75"]["s2_successes"]
+                      else 0.75)
+        record = {"alpha_star": alpha_star, "scores": counts}
+        write_json(output_path(stage), record)
+        return record
+    if stage == "PP_avg_ex2":
+        alpha = float(read_json(PM_POST / "alpha.json")["alpha_star"])
+        theta0 = PM_LONG300_FLOW / "ema_300000.msgpack"
+        theta1 = PM_LONG300_FT_B1 / "ema_320000.msgpack"
+        theta2 = PM_LONG300_ONLINE / "round_2/flow/ema_340000.msgpack"
+        return {"alpha_star": alpha, "averages": [
+            average_flow([(theta0, 1.0 - alpha), (theta2, alpha)],
+                         PM_POST / "weights/ex2_wsel/ema_340000.msgpack"),
+            average_flow([(theta1, 0.5), (theta2, 0.5)],
+                         PM_POST / "weights/ex2_soup/ema_340000.msgpack"),
+        ]}
+    if stage.startswith("PP_E_ex2_"):
+        body = stage.removeprefix("PP_E_")
+        if body == "ex2_base_s2":
+            flow_dir, step, samples, seed_name = PM_LONG300_ONLINE / "round_2/flow", 340000, 1, "s2"
+        else:
+            name, seed_name = body.removeprefix("ex2_").rsplit("_", 1)
+            samples = 8 if name == "med" else 1
+            if name == "wsel":
+                flow_dir = PM_POST / "weights/ex2_wsel"
+            elif name == "soup":
+                flow_dir = PM_POST / "weights/ex2_soup"
+            elif name == "med":
+                flow_dir = PM_LONG300_ONLINE / "round_2/flow"
+            else:
+                raise ValueError(f"unsupported PP existing-round-2 policy: {name}")
+            step = 340000
+        seeds = tuple(range(1000, 1050) if seed_name == "s1" else range(1050, 1100))
+        result = run_ps(step, workers, flow_dir=flow_dir, stage_prefix="PP",
+            eval_name=body, seed_ids=seeds, eval_output_directory=output_path(stage),
+            flow_samples=samples)
+        _append_post_progress(stage, "1000–1049" if seed_name == "s1" else "1050–1099", result)
+        return result
+    if stage == "PP_W_collect_2":
+        return collect_post_round2("W", workers)
+    if stage == "PP_M_collect_2":
+        return collect_post_round2("M", workers)
+    if stage in ("PP_W_CX_L_2", "PP_M_CX_L_2"):
+        chain = "W" if stage.startswith("PP_W") else "M"
+        pf._enable_pd_x64()
+        import jax
+        labels = make_cx_labels(collection_directory=PM_POST / chain / "round_2/collection",
+            output_directory=PM_POST / chain / "round_2/cx_labels", perturb_seed_base=2)
+        return {"labels": labels, "devices": [str(device) for device in jax.devices()]}
+    if stage in ("PP_W_F_2", "PP_M_F_2"):
+        chain = "W" if stage.startswith("PP_W") else "M"
+        return train_annealed_round(2,
+            online_label_dirs=[PM_LONG300_CX_ROOT, PM_POST / chain / "round_2/cx_labels"],
+            output_dir=PM_POST / chain / "round_2/flow")
+    if stage == "PP_W_avg_2":
+        alpha = float(read_json(PM_POST / "alpha.json")["alpha_star"])
+        theta0 = PM_LONG300_FLOW / "ema_300000.msgpack"
+        theta2w = PM_POST / "W/round_2/flow/ema_340000.msgpack"
+        return average_flow([(theta0, 1.0 - alpha), (theta2w, alpha)],
+                            PM_POST / "weights/W_r2_wsel/ema_340000.msgpack")
+    if stage.startswith("PP_W_E_2_") or stage.startswith("PP_M_E_2_"):
+        chain = "W" if stage.startswith("PP_W") else "M"
+        seed_name = stage.rsplit("_", 1)[1]
+        seeds = tuple(range(1000, 1050) if seed_name == "s1" else range(1050, 1100))
+        if chain == "W":
+            flow_dir, samples = PM_POST / "weights/W_r2_wsel", 1
+        else:
+            flow_dir, samples = PM_POST / "M/round_2/flow", 8
+        result = run_ps(340000, workers, flow_dir=flow_dir, stage_prefix="PP",
+            eval_name=f"{chain}_r2_{seed_name}", seed_ids=seeds,
+            eval_output_directory=output_path(stage), flow_samples=samples)
+        _append_post_progress(stage, "1000–1049" if seed_name == "s1" else "1050–1099", result)
+        return result
+    if stage == "PP_report":
+        return {"report": str(PM_POST_REPORT), "generated": generate_pm_post_report()}
     raise ValueError(stage)
 
 
@@ -5614,7 +6180,8 @@ def _get_record(stage):
 
 
 def _read_episodes(stage):
-    if stage.startswith(("ON_collect_", "ON2_collect_", "AG_fail_collect_", "AG_all_collect_")) or stage in (
+    if stage.startswith(("ON_collect_", "ON2_collect_", "AG_fail_collect_", "AG_all_collect_",
+                         "PP_W_collect_", "PP_M_collect_")) or stage in (
             "ON_E4", "ON2_E4", *ON2_FIXED_EVALS, "CX_E", "CX2_E") or stage.startswith("AB_E_"):
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
     if stage.startswith(("LG_E_", "LG_B")):
@@ -5622,6 +6189,8 @@ def _read_episodes(stage):
     if stage.startswith(("LR_collect_", "LR_E_", "LS_E_")):
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
     if stage.startswith(("AG_fail_E_", "AG_all_E_")):
+        return _read_jsonl(output_path(stage) / "episodes.jsonl")
+    if stage.startswith(("PP_E_", "PP_W_E_", "PP_M_E_")):
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
     if stage.startswith("LU_") and "_E_" in stage:
         return _read_jsonl(output_path(stage) / "episodes.jsonl")

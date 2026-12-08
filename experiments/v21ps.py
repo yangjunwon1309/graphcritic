@@ -34,6 +34,8 @@ PM_FLOW = PS / "flow_mix"
 PM_EVAL = PS / "eval_mix"
 PM_ONLINE = PS / "online"
 PM_ON_REPORT = ROOT / "docs/reports/v2.1pm_online.md"
+PM_ONLINE2 = PS / "online2"
+PM_ON2_REPORT = ROOT / "docs/reports/v2.1pm_online2.md"
 SEEDS = tuple(range(1000, 1050))
 E_STEPS = (25000, 50000, 75000, 100000)
 LABEL_BLOCK = 4096
@@ -49,7 +51,12 @@ ON_STAGES = tuple(
     stage for round_id in ON_ROUNDS for stage in (
         f"ON_collect_{round_id}", f"ON_graph_{round_id}", f"ON_table_{round_id}",
         f"ON_L_{round_id}", f"ON_F_{round_id}")) + ("ON_E4", "ON_report")
-STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES)
+ON2_STAGES = tuple(
+    stage for round_id in range(1, 5) for stage in (
+        *((f"ON2_collect_{round_id}", f"ON2_graph_{round_id}", f"ON2_table_{round_id}")
+          if round_id >= 2 else ()),
+        f"ON2_L_{round_id}", f"ON2_F_{round_id}")) + ("ON2_E4", "ON2_report")
+STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES)
 
 sys.path[:0] = [str(ROOT), str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"),
                 str(ROOT / "third_party/fql"), str(ROOT / "experiments")]
@@ -114,6 +121,23 @@ def output_path(stage: str) -> Path:
         return PM_ONLINE / "eval" / "E4"
     if stage == "ON_report":
         return PM_ON_REPORT
+    if stage.startswith("ON2_collect_"):
+        import v21gf_transport_online as online
+        return online.collection_dir(int(stage.removeprefix("ON2_collect_")))
+    if stage.startswith("ON2_graph_"):
+        import v21gf_transport_data as data
+        return data.graph_dir(int(stage.removeprefix("ON2_graph_")))
+    if stage.startswith("ON2_table_"):
+        import v21gf_transport_data as data
+        return data.graph_dir(int(stage.removeprefix("ON2_table_"))) / "candidates"
+    if stage.startswith("ON2_L_"):
+        return PM_ONLINE2 / f"round_{int(stage.removeprefix('ON2_L_'))}" / "labels"
+    if stage.startswith("ON2_F_"):
+        return PM_ONLINE2 / f"round_{int(stage.removeprefix('ON2_F_'))}" / "flow"
+    if stage == "ON2_E4":
+        return PM_ONLINE2 / "eval" / "E4"
+    if stage == "ON2_report":
+        return PM_ON2_REPORT
     raise ValueError(stage)
 
 
@@ -173,6 +197,37 @@ def artifacts_exist(stage: str) -> bool:
         return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
     if stage == "ON_report":
         return PM_ON_REPORT.is_file()
+    if stage.startswith("ON2_collect_"):
+        directory = output_path(stage)
+        round_id = int(stage.rsplit("_", 1)[1])
+        start = 2000 + 50 * (round_id - 1)
+        return all((directory / f"{seed}.npz").is_file() for seed in range(start, start + 50)) and all(
+            (directory / name).is_file() for name in
+            ("episodes.jsonl", "meta_pre.json", "meta_post.json", "summary.json"))
+    if stage.startswith("ON2_graph_"):
+        directory = output_path(stage)
+        return (directory / "summary.json").is_file() and all(
+            (directory / f"{name}.npy").is_file() for name in
+            ("node_rows", "node_cost", "cost_steps", "component_edges_upper", "local_radii"))
+    if stage.startswith("ON2_table_"):
+        directory = output_path(stage)
+        return all((directory / f"{name}.npy").is_file() for name in
+            ("cand_index", "cand_onew", "cand_C_self", "cand_C_succ", "cand_succ_index", "cand_is_online"))
+    if stage.startswith("ON2_L_"):
+        directory = output_path(stage)
+        return all((directory / f"{name}.npy").is_file() for name in
+            ("states", "zhat", "mprev", "valid", "goals", "weights", "energy", "source", "delta")) and \
+            (directory / "summary.json").is_file()
+    if stage.startswith("ON2_F_"):
+        directory = output_path(stage)
+        step = 100000 + 20000 * int(stage.rsplit("_", 1)[1])
+        return (directory / f"ema_{step}.msgpack").is_file() and \
+            (directory / "training_state.msgpack").is_file() and (directory / "summary.json").is_file()
+    if stage == "ON2_E4":
+        directory = output_path(stage)
+        return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
+    if stage == "ON2_report":
+        return PM_ON2_REPORT.is_file()
     return False
 
 
@@ -929,11 +984,12 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
     if collecting:
         directory = online.collection_dir(int(collect_round))
         seed_start = 2000 + 50 * (int(collect_round) - 1)
-        stage_name = f"ON_collect_{collect_round}"
+        collect_prefix = "ON" if stage_prefix == "PS" else stage_prefix
+        stage_name = f"{collect_prefix}_collect_{collect_round}"
     else:
         directory = eval_dir / (eval_name or f"E_{step}")
         seed_start = SEEDS[0]
-        stage_name = f"{stage_prefix}_E_{step}"
+        stage_name = f"{stage_prefix}_{eval_name}" if eval_name else f"{stage_prefix}_E_{step}"
     seeds = tuple(range(seed_start, seed_start + 50))
     directory.mkdir(parents=True, exist_ok=True)
     episode_path = directory / "episodes.jsonl"
@@ -1033,6 +1089,10 @@ def _online_round_dir(round_id: int, kind: str) -> Path:
     return PM_ONLINE / f"round_{int(round_id)}" / kind
 
 
+def _online2_round_dir(round_id: int, kind: str) -> Path:
+    return PM_ONLINE2 / f"round_{int(round_id)}" / kind
+
+
 def collect_pm_round(round_id: int, workers: int):
     """Collect one DAgger round, restarting the entire collection on failure."""
     import v21gf_transport_online as online
@@ -1075,6 +1135,53 @@ def collect_pm_round(round_id: int, workers: int):
     raise RuntimeError("unreachable collection retry state")
 
 
+def collect_pm_online2_round(round_id: int, workers: int):
+    """Collect a v2.1pm online2 DAgger round using the preceding online2 flow."""
+    import v21gf_transport_online as online
+
+    round_id = int(round_id)
+    if round_id < 2 or round_id > 4:
+        raise ValueError(f"online2 collection round must be 2..4, got {round_id}")
+    flow_step = 100000 + 20000 * (round_id - 1)
+    flow_dir = _online2_round_dir(round_id - 1, "flow")
+    flow_path = flow_dir / f"ema_{flow_step}.msgpack"
+    directory = online.collection_dir(round_id)
+    seed_start = 2000 + 50 * (round_id - 1)
+    seed_list = list(range(seed_start, seed_start + 50))
+    attempts = []
+    for attempt in range(1, 4):
+        if directory.exists():
+            shutil.rmtree(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        write_json(directory / "meta_pre.json", {
+            "seed_list": seed_list, "flow_sha256": sha(flow_path), "flow_step": flow_step,
+            "online_revision": 2})
+        try:
+            result = run_ps(flow_step, workers, flow_dir=flow_dir,
+                            collect_round=round_id, stage_prefix="ON2")
+            post = {"episodes": int(result.get("episodes", 0)),
+                    "success_count": int(result.get("successes", 0)),
+                    "env_step_sum": int(result.get("env_steps", 0)),
+                    "retries": attempt}
+            write_json(directory / "meta_post.json", post)
+            result["retries"] = attempt
+            result["attempt_errors"] = attempts
+            result["flow_sha256"] = sha(flow_path)
+            result["flow_step"] = flow_step
+            result["online_revision"] = 2
+            write_json(directory / "summary.json", result)
+            return result
+        except MemoryLimitExceeded:
+            raise
+        except BaseException as exc:
+            attempts.append({"attempt": attempt, "type": type(exc).__name__, "message": str(exc),
+                             "traceback": traceback.format_exc()})
+            write_json(LOGS / f"ON2_collect_{round_id}.retry_{attempt}.json", attempts[-1])
+            if attempt == 3:
+                raise
+    raise RuntimeError("unreachable online2 collection retry state")
+
+
 def augment_pm_graph(round_id: int):
     from v21gf_o_run import augment_graph
     import v21gf_transport_data as data
@@ -1090,7 +1197,8 @@ def build_pm_round_table(round_id: int):
     return transport.build_table(int(round_id))
 
 
-def _pm_teacher_batch(records, *, stats, pf_constants, table, graph_observations):
+def _pm_teacher_batch(records, *, stats, pf_constants, table, graph_observations,
+                      allow_nearest_replacement=True):
     """Apply the v2.1pm node/MAP label formula to current collection states."""
     import v21gf_transport_data as data
     from v21gf_candidates import query_candidates
@@ -1109,6 +1217,10 @@ def _pm_teacher_batch(records, *, stats, pf_constants, table, graph_observations
         "candidate_online_fraction": np.zeros(count, dtype=np.float64),
         "nearest_replacement": np.zeros(count, dtype=bool),
         "solver_fallback": np.zeros(count, dtype=bool),
+        "E_size": np.zeros(count, dtype=np.int16),
+        "short_size": np.zeros(count, dtype=np.int16),
+        "argmax_goal_norm": np.zeros(count, dtype=np.float64),
+        "argmax_kappa_distance": np.zeros(count, dtype=np.float64),
     }
     if count == 0:
         return out
@@ -1139,15 +1251,22 @@ def _pm_teacher_batch(records, *, stats, pf_constants, table, graph_observations
     k_use = int(pf_constants["K"])
     sigma = float(pf_constants.get("centering_sigma", pf.PD_SIGMA))
     queried = query_candidates(q, table, tau, kappa_t)
-    local_valid = np.flatnonzero(queried.E_size > 0)
+    short_mask = queried.in_E & (kappa_t * queried.dist16 <= 5.0)
+    out["E_size"][:] = queried.E_size
+    out["short_size"][:] = short_mask.sum(axis=1, dtype=np.int16)
+    eligible_count = queried.E_size if allow_nearest_replacement else out["short_size"]
+    local_valid = np.flatnonzero(eligible_count > 0)
     if not len(local_valid):
         return out
 
-    candidate_mask = queried.in_E[local_valid] & (kappa_t * queried.dist16[local_valid] <= 5.0)
+    candidate_mask = short_mask[local_valid].copy()
     nearest_only = ~np.any(candidate_mask, axis=1)
-    candidate_mask[nearest_only, 0] = True
-    if np.any(nearest_only & ~queried.in_E[local_valid, 0]):
-        raise AssertionError("nearest replacement candidate is outside E")
+    if allow_nearest_replacement:
+        candidate_mask[nearest_only, 0] = True
+        if np.any(nearest_only & ~queried.in_E[local_valid, 0]):
+            raise AssertionError("nearest replacement candidate is outside E")
+    elif np.any(nearest_only):
+        raise AssertionError("short-neighbor-only labels admitted an empty E_s")
     positions = queried.idx16[local_valid]
     successor_rows = table.cand_succ_index[positions]
     active_row, active_slot = np.nonzero(candidate_mask)
@@ -1209,6 +1328,16 @@ def _pm_teacher_batch(records, *, stats, pf_constants, table, graph_observations
     out["candidate_online_fraction"][local_valid] = online_fraction
     out["nearest_replacement"][local_valid] = nearest_only
     out["solver_fallback"][local_valid] = fallback
+    best_slot = np.argmax(weights, axis=1)
+    best_goal = goals[np.arange(len(local_valid)), best_slot]
+    out["argmax_goal_norm"][local_valid] = np.linalg.norm(best_goal, axis=1)
+    distances = queried.dist16[local_valid]
+    best_distance = distances[np.arange(len(local_valid)), np.minimum(best_slot, 15)].copy()
+    map_best = best_slot == 16
+    if np.any(map_best):
+        best_distance[map_best] = np.einsum(
+            "bi,bi->b", lam64[map_best], distances[map_best], optimize=True)
+    out["argmax_kappa_distance"][local_valid] = kappa_t * best_distance
     return out
 
 
@@ -1389,6 +1518,234 @@ def make_pm_dagger_labels(round_id: int):
     return summary
 
 
+def make_pm_dagger2_labels(round_id: int):
+    """Build online2 labels without the long-distance nearest-candidate replacement."""
+    import v21gf_transport_data as data
+    from v21gf_task import TRANSPORT, velocity
+    from v21gf_transport_online import collection_dir
+    import v21gf_transport as transport
+
+    started = time.perf_counter()
+    round_id = int(round_id)
+    stats = read_json(W_OUT / "constants.json")
+    pf_constants = read_json(W_OUT / "pf_constants.json")
+    table = transport.table_for(round_id)
+    graph_observations = data.array(data.graph_dir(round_id), "observations")
+    directory = collection_dir(round_id)
+    episode_records = _read_jsonl(directory / "episodes.jsonl")
+    records = []
+    for episode in sorted(episode_records, key=lambda value: int(value["seed"])):
+        seed = int(episode["seed"])
+        with np.load(directory / f"{seed}.npz", allow_pickle=False) as values:
+            observations = np.asarray(values["observations"], dtype=np.float64)
+        decisions = episode.get("decisions", [])
+        for index, decision in enumerate(decisions):
+            frame = int(decision["frame"])
+            current = observations[frame].copy()
+            previous_env = observations[frame - 1] if frame > 0 else None
+            velocity_value = velocity(TRANSPORT, current, previous_env)
+            previous_decision = decisions[index - 1] if index > 0 else None
+            previous_observation = (observations[int(previous_decision["frame"])].copy()
+                                    if previous_decision is not None else None)
+            records.append({"seed": seed, "frame": frame, "decision": int(decision["decision"]),
+                "success": bool(episode["success"]), "observation": current,
+                "velocity": velocity_value, "phase": np.asarray(decision["phase"], dtype=bool),
+                "previous_observation": previous_observation,
+                "previous_phase": (np.asarray(previous_decision["phase"], dtype=bool)
+                                   if previous_decision is not None else None),
+                "zbar_recorded": np.asarray(decision["zbar"], dtype=np.float32)})
+    if not records:
+        raise RuntimeError(f"collection round {round_id} has no decision records")
+
+    label_dir = _online2_round_dir(round_id, "labels")
+    label_dir.mkdir(parents=True, exist_ok=True)
+    base_outputs = []
+    base_valid_record_indices = []
+    base_delta = []
+    saved_map = []
+    saved_online_fraction = []
+    distribution = {outcome: {key: 0 for key in ("total", "E_empty", "E_nonempty_Es_empty", "Es_nonempty")}
+                    for outcome in ("success", "failure")}
+    old_rule = {key: {"count": 0, "goal_norm": [], "kappa_distance": []}
+                for key in ("nearest_replacement", "short_neighbor")}
+    block_size = LABEL_BLOCK
+    for lo in range(0, len(records), block_size):
+        block = records[lo:lo + block_size]
+        short = _pm_teacher_batch(block, stats=stats, pf_constants=pf_constants,
+                                  table=table, graph_observations=graph_observations,
+                                  allow_nearest_replacement=False)
+        # Recompute the online1 teacher rule only for the requested round-1 and
+        # short-neighbor diagnostic distributions; its labels are not saved.
+        prior_rule = _pm_teacher_batch(block, stats=stats, pf_constants=pf_constants,
+                                       table=table, graph_observations=graph_observations,
+                                       allow_nearest_replacement=True)
+        for local, record in enumerate(block):
+            outcome = "success" if record["success"] else "failure"
+            counts = distribution[outcome]
+            counts["total"] += 1
+            e_size = int(short["E_size"][local])
+            short_size = int(short["short_size"][local])
+            if e_size == 0:
+                counts["E_empty"] += 1
+            elif short_size == 0:
+                counts["E_nonempty_Es_empty"] += 1
+            else:
+                counts["Es_nonempty"] += 1
+        for local in np.flatnonzero(prior_rule["valid"]):
+            key = "nearest_replacement" if prior_rule["nearest_replacement"][local] else "short_neighbor"
+            old_rule[key]["count"] += 1
+            old_rule[key]["goal_norm"].append(float(prior_rule["argmax_goal_norm"][local]))
+            old_rule[key]["kappa_distance"].append(float(prior_rule["argmax_kappa_distance"][local]))
+        for local in np.flatnonzero(short["valid"]):
+            record_index = lo + int(local)
+            record = records[record_index]
+            slot = int(np.argmax(short["weights"][local]))
+            delta = float(np.linalg.norm(record["zbar_recorded"] - short["goals"][local, slot]))
+            base_outputs.append({name: short[name][local].copy() for name in
+                ("states", "zhat", "mprev", "goals", "weights", "energy")})
+            base_outputs[-1]["map_slot"] = bool(short["map_slot"][local])
+            base_outputs[-1]["candidate_online_fraction"] = float(
+                short["candidate_online_fraction"][local])
+            base_valid_record_indices.append(record_index)
+            base_delta.append(delta)
+    if not base_outputs:
+        raise RuntimeError("no valid short-neighbor DAgger teacher labels in this round")
+
+    deltas = np.asarray(base_delta, dtype=np.float64)
+    theta = float(np.median(deltas))
+    selected_positions = np.flatnonzero(deltas >= theta)
+    selected_record_indices = np.asarray(base_valid_record_indices, dtype=np.int64)[selected_positions]
+    selected_records = [records[int(index)] for index in selected_record_indices]
+    selected_base = [base_outputs[int(index)] for index in selected_positions]
+    selected_delta = deltas[selected_positions].astype(np.float32)
+    saved_map.extend(bool(label["map_slot"]) for label in selected_base)
+    saved_online_fraction.extend(float(label["candidate_online_fraction"]) for label in selected_base)
+
+    all_rows = {name: [] for name in ("states", "zhat", "mprev", "valid", "goals", "weights", "energy",
+                                      "source", "delta")}
+    for record, label, delta in zip(selected_records, selected_base, selected_delta):
+        for name in ("states", "zhat", "mprev", "goals", "weights", "energy"):
+            all_rows[name].append(label[name])
+        all_rows["valid"].append(True)
+        all_rows["source"].append((record["seed"], record["frame"], record["decision"], 0))
+        all_rows["delta"].append(delta)
+
+    constants = read_json(TRK_PATH / "constants.json")
+    mu_p = np.asarray(stats["mu_p"], dtype=np.float64)
+    sigma_p = np.asarray(stats["sigma_p_dim"], dtype=np.float64)
+    perturb_scale = float(constants["perturb_scale"])
+    variant_counts = {"1": 0, "2": 0}
+    for variant in (1, 2):
+        rng = np.random.default_rng([round_id, variant])
+        noise = rng.normal(0.0, perturb_scale, size=(len(selected_records), 39))
+        perturbed = []
+        for index, record in enumerate(selected_records):
+            observation = np.asarray(record["observation"], dtype=np.float64).copy()
+            standardized = (observation[:39] - mu_p) / sigma_p
+            standardized += noise[index]
+            observation[:39] = standardized * sigma_p + mu_p
+            perturbed.append({**record, "observation": observation})
+        for lo in range(0, len(perturbed), block_size):
+            block = perturbed[lo:lo + block_size]
+            labeled = _pm_teacher_batch(block, stats=stats, pf_constants=pf_constants,
+                                        table=table, graph_observations=graph_observations,
+                                        allow_nearest_replacement=False)
+            for local in np.flatnonzero(labeled["valid"]):
+                record = block[int(local)]
+                for name in ("states", "zhat", "mprev", "goals", "weights", "energy"):
+                    all_rows[name].append(labeled[name][local].copy())
+                all_rows["valid"].append(True)
+                all_rows["source"].append((record["seed"], record["frame"], record["decision"], variant))
+                all_rows["delta"].append(selected_delta[lo + int(local)])
+                saved_map.append(bool(labeled["map_slot"][local]))
+                saved_online_fraction.append(float(labeled["candidate_online_fraction"][local]))
+                variant_counts[str(variant)] += 1
+        print(f"ON2_L_{round_id} variant={variant} rows={variant_counts[str(variant)]}/{len(selected_records)}",
+              flush=True)
+
+    arrays = {
+        "states": np.asarray(all_rows["states"], dtype=np.float32).reshape(-1, 119),
+        "zhat": np.asarray(all_rows["zhat"], dtype=np.float32).reshape(-1, 16),
+        "mprev": np.asarray(all_rows["mprev"], dtype=np.uint8),
+        "valid": np.asarray(all_rows["valid"], dtype=bool),
+        "goals": np.asarray(all_rows["goals"], dtype=np.float32).reshape(-1, 17, 16),
+        "weights": np.asarray(all_rows["weights"], dtype=np.float32).reshape(-1, 17),
+        "energy": np.asarray(all_rows["energy"], dtype=np.float32).reshape(-1, 17),
+        "source": np.asarray(all_rows["source"], dtype=np.int32).reshape(-1, 4),
+        "delta": np.asarray(all_rows["delta"], dtype=np.float32),
+    }
+    hashes = {}
+    for name, values in arrays.items():
+        path = label_dir / f"{name}.npy"
+        temporary = path.with_suffix(".npy.tmp")
+        with temporary.open("wb") as stream:
+            np.save(stream, values, allow_pickle=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+        hashes[name] = sha(path)
+
+    def percentile_pair(values):
+        return np.percentile(np.asarray(values, dtype=np.float64), [50, 90]).tolist() if values else None
+
+    distribution_out = {}
+    for outcome, values in distribution.items():
+        total = values["total"]
+        distribution_out[outcome] = {
+            **values,
+            "fractions": {key: (values[key] / total if total else None)
+                          for key in ("E_empty", "E_nonempty_Es_empty", "Es_nonempty")}}
+    old_rule_summary = {}
+    for name, values in old_rule.items():
+        old_rule_summary[name] = {
+            "count": values["count"],
+            "goal_norm_p50_p90": percentile_pair(values["goal_norm"]),
+            "kappa_T_d_argmax_p50_p90": percentile_pair(values["kappa_distance"]),
+        }
+    prior_summary_path = _online_round_dir(round_id, "labels") / "summary.json"
+    prior_summary = read_json(prior_summary_path) if prior_summary_path.is_file() else {}
+    prior_count_check = {
+        "online1_valid_count": prior_summary.get("valid_count"),
+        "recomputed_online1_valid_count": int(sum(v["count"] for v in old_rule.values())),
+        "online1_nearest_replacement_count": prior_summary.get("nearest_replacement_count"),
+        "recomputed_online1_nearest_replacement_count": int(old_rule["nearest_replacement"]["count"]),
+    }
+    valid_by_outcome = {
+        outcome: sum(records[index]["success"] == (outcome == "success")
+                    for index in base_valid_record_indices)
+        for outcome in ("success", "failure")}
+    summary = {
+        "round": round_id, "decision_count": len(records), "short_valid_count": len(base_outputs),
+        "valid_count": len(base_outputs),
+        "valid_ratio_by_outcome": {
+            outcome: (valid_by_outcome[outcome] / distribution[outcome]["total"]
+                      if distribution[outcome]["total"] else None)
+            for outcome in ("success", "failure")},
+        "valid_by_outcome": valid_by_outcome,
+        "eligibility_distribution": distribution_out,
+        "online1_rule_metrics": old_rule_summary,
+        "online1_round1_count_confirmation": prior_count_check,
+        "theta": theta, "delta_p50_p90": percentile_pair(deltas),
+        "selected_count": len(selected_records), "selected_delta_count": len(selected_delta),
+        "variant_saved_rows": variant_counts, "saved_rows": len(arrays["valid"]),
+        "map_slot_fraction": float(np.mean(saved_map)) if saved_map else None,
+        "candidate_online_row_fraction": float(np.mean(saved_online_fraction)) if saved_online_fraction else None,
+        "candidate_online_row_fraction_v0": float(np.mean(saved_online_fraction[:len(selected_records)])
+            if selected_records else None),
+        "failed_episode_selected_fraction": (
+            sum(not records[int(index)]["success"] for index in selected_record_indices) /
+            max(1, sum(not record["success"] for record in records))),
+        "failed_episode_selected_count": sum(not records[int(index)]["success"] for index in selected_record_indices),
+        "failed_episode_decision_count": sum(not record["success"] for record in records),
+        "nearest_replacement_count": 0,
+        "solver_fallback_count": 0,
+        "array_sha256": hashes, "seconds": time.perf_counter() - started,
+        "arrays": {name: str(label_dir / f"{name}.npy") for name in arrays},
+    }
+    write_json(label_dir / "summary.json", summary)
+    return summary
+
+
 def train_pm_online(round_id: int):
     import flax.serialization as serial
     import jax
@@ -1522,6 +1879,140 @@ def train_pm_online(round_id: int):
     return result
 
 
+def train_pm_online2(round_id: int):
+    import flax.serialization as serial
+    import jax
+    import jax.numpy as jnp
+    import optax
+    from agents.dqc import DQCAgent
+
+    started = time.perf_counter()
+    round_id = int(round_id)
+    output = _online2_round_dir(round_id, "flow")
+    output.mkdir(parents=True, exist_ok=True)
+    global_start = 100000 + 20000 * (round_id - 1)
+    global_end = 100000 + 20000 * round_id
+    prior_state = PM_FLOW / "training_state.msgpack" if round_id == 1 else \
+        _online2_round_dir(round_id - 1, "flow") / "training_state.msgpack"
+    offline_states = np.load(PM_LABELS / "states.npy", mmap_mode="r", allow_pickle=False)
+    offline_zhat = np.load(PM_LABELS / "zhat.npy", mmap_mode="r", allow_pickle=False)
+    offline_mprev = np.load(PM_LABELS / "mprev.npy", mmap_mode="r", allow_pickle=False)
+    offline_goals = np.load(PM_LABELS / "goals.npy", mmap_mode="r", allow_pickle=False)
+    offline_weights = np.load(PM_LABELS / "weights.npy", mmap_mode="r", allow_pickle=False)
+    offline_valid = np.load(PM_LABELS / "valid.npy", mmap_mode="r", allow_pickle=False)
+    offline_rows = np.flatnonzero(offline_valid)
+    online_groups = []
+    online_row_count = 0
+    for prior_round in range(1, round_id + 1):
+        directory = _online2_round_dir(prior_round, "labels")
+        group = {
+            "states": np.load(directory / "states.npy", mmap_mode="r", allow_pickle=False),
+            "zhat": np.load(directory / "zhat.npy", mmap_mode="r", allow_pickle=False),
+            "mprev": np.load(directory / "mprev.npy", mmap_mode="r", allow_pickle=False),
+            "goals": np.load(directory / "goals.npy", mmap_mode="r", allow_pickle=False),
+            "weights": np.load(directory / "weights.npy", mmap_mode="r", allow_pickle=False),
+            "valid": np.load(directory / "valid.npy", mmap_mode="r", allow_pickle=False),
+        }
+        group["rows"] = np.flatnonzero(group["valid"])
+        group["lo"] = online_row_count
+        online_row_count += len(group["rows"])
+        group["hi"] = online_row_count
+        online_groups.append(group)
+    if len(offline_rows) == 0 or online_row_count == 0:
+        raise RuntimeError(f"0.25 online sampler lacks rows: offline={len(offline_rows)}, online={online_row_count}")
+
+    model, params_template = _flow_model()
+    optimizer = optax.scale_by_adam()
+    state_template = (params_template, params_template, optimizer.init(params_template), jax.random.PRNGKey(0))
+    params, ema, opt_state, key = serial.from_bytes(state_template, prior_state.read_bytes())
+
+    @jax.jit
+    def update(params, ema, opt_state, key, global_step, condition, goal_target):
+        key, kt, ke = jax.random.split(key, 3)
+        times = DQCAgent.sample_adaln_flow_times(kt, FLOW_BATCH)
+        noise = jax.random.normal(ke, goal_target.shape)
+        mixed = (1.0 - times) * noise + times * goal_target
+
+        def objective(current):
+            prediction = model.apply({"params": current}, condition, actions=mixed, times=times)
+            return jnp.mean((prediction - (goal_target - noise)) ** 2)
+
+        loss, grad = jax.value_and_grad(objective)(params)
+        updates, opt_state = optimizer.update(grad, opt_state, params)
+        params = optax.apply_updates(params, jax.tree.map(lambda value: -pf.PEAK_LR * 0.1 * value, updates))
+        decay = DQCAgent.ema_decay(global_step)
+        ema = jax.tree.map(lambda old, new: decay * old + (1.0 - decay) * new, ema, params)
+        return params, ema, opt_state, key, loss
+
+    rng = np.random.default_rng(round_id)
+    sampled_map = {"offline": 0, "online": 0}
+    sampled_count = {"offline": 0, "online": 0}
+    mse_history = []
+    for local_step in range(20000):
+        offline_selected = rng.choice(offline_rows, size=192, replace=True)
+        online_global = rng.integers(0, online_row_count, size=64, endpoint=False)
+        online_arrays = {name: [] for name in ("states", "zhat", "mprev", "goals", "weights")}
+        for group in online_groups:
+            positions = np.flatnonzero((online_global >= group["lo"]) & (online_global < group["hi"]))
+            if not len(positions):
+                continue
+            selected_local = online_global[positions] - group["lo"]
+            rows = group["rows"][selected_local]
+            for name in online_arrays:
+                online_arrays[name].append(np.asarray(group[name][rows]))
+        online_sampled = {name: np.concatenate(values, axis=0) for name, values in online_arrays.items()}
+
+        offline_cdf = np.cumsum(np.asarray(offline_weights[offline_selected], dtype=np.float64), axis=1)
+        offline_u = rng.random(192)[:, None] * offline_cdf[:, -1:]
+        offline_slot = np.count_nonzero(offline_cdf <= offline_u, axis=1)
+        online_cdf = np.cumsum(np.asarray(online_sampled["weights"], dtype=np.float64), axis=1)
+        online_u = rng.random(64)[:, None] * online_cdf[:, -1:]
+        online_slot = np.count_nonzero(online_cdf <= online_u, axis=1)
+        if np.any(offline_slot >= 17) or np.any(online_slot >= 17):
+            raise RuntimeError("categorical target slot out of range")
+        sampled_map["offline"] += int(np.count_nonzero(offline_slot == 16))
+        sampled_map["online"] += int(np.count_nonzero(online_slot == 16))
+        sampled_count["offline"] += 192
+        sampled_count["online"] += 64
+        offline_goal = np.asarray(offline_goals[offline_selected, offline_slot], dtype=np.float32)
+        online_goal = np.asarray(online_sampled["goals"][np.arange(64), online_slot], dtype=np.float32)
+        goal_target = np.concatenate((offline_goal, online_goal), axis=0)
+        offline_condition = np.concatenate((np.asarray(offline_states[offline_selected], np.float32),
+            np.asarray(offline_mprev[offline_selected, None] * offline_zhat[offline_selected], np.float32),
+            np.asarray(offline_mprev[offline_selected, None], np.float32)), axis=1)
+        online_condition = np.concatenate((np.asarray(online_sampled["states"], np.float32),
+            np.asarray(online_sampled["mprev"][:, None] * online_sampled["zhat"], np.float32),
+            np.asarray(online_sampled["mprev"][:, None], np.float32)), axis=1)
+        condition = np.concatenate((offline_condition, online_condition), axis=0)
+        if condition.shape[0] != FLOW_BATCH:
+            raise RuntimeError(f"bad mixed batch size: {condition.shape}")
+        params, ema, opt_state, key, loss = update(
+            params, ema, opt_state, key, np.int32(global_start + local_step), condition, goal_target)
+        completed_steps = local_step + 1
+        if completed_steps % 5000 == 0:
+            mse = float(loss)
+            mse_history.append({"step": global_start + completed_steps, "mse": mse})
+            print(f"ON2_F_{round_id} step={completed_steps}/20000 global={global_start + completed_steps} mse={mse:.8g}",
+                  flush=True)
+
+    ema_path = output / f"ema_{global_end}.msgpack"
+    checkpoint_sha = _save_tree(ema_path, ema)
+    _save_tree(output / "training_state.msgpack", (params, ema, opt_state, key))
+    result = {"round": round_id, "steps": 20000, "global_step_start": global_start,
+        "global_step_end": global_end, "learning_rate": pf.PEAK_LR * 0.1,
+        "seconds": time.perf_counter() - started, "mse_every_5000": mse_history,
+        "ema_sha256": checkpoint_sha, "training_state_sha256": sha(output / "training_state.msgpack"),
+        "online_rows_cumulative": online_row_count, "offline_valid_rows": int(len(offline_rows)),
+        "online_row_average_reuse": 64 * 20000 / online_row_count,
+        "online_batch_fraction": 0.25, "offline_batch_size": 192, "online_batch_size": 64,
+        "sampled_map_slot_fraction_offline": sampled_map["offline"] / sampled_count["offline"],
+        "sampled_map_slot_fraction_online": sampled_map["online"] / sampled_count["online"],
+        "sampled_map_slots": sampled_map, "sampled_target_slots": sampled_count,
+        "devices": [str(device) for device in jax.devices()]}
+    write_json(output / "summary.json", result)
+    return result
+
+
 def _stage_dispatch(stage: str, workers: int):
     if stage == "PS_L":
         pf._enable_pd_x64()
@@ -1559,6 +2050,23 @@ def _stage_dispatch(stage: str, workers: int):
                       eval_dir=PM_ONLINE / "eval", stage_prefix="ON", eval_name="E4")
     if stage == "ON_report":
         return {"report": str(PM_ON_REPORT), "generated": generate_pm_online_report()}
+    if stage.startswith("ON2_collect_"):
+        return collect_pm_online2_round(int(stage.rsplit("_", 1)[1]), workers)
+    if stage.startswith("ON2_graph_"):
+        return augment_pm_graph(int(stage.rsplit("_", 1)[1]))
+    if stage.startswith("ON2_table_"):
+        return build_pm_round_table(int(stage.rsplit("_", 1)[1]))
+    if stage.startswith("ON2_L_"):
+        pf._enable_pd_x64()
+        return make_pm_dagger2_labels(int(stage.rsplit("_", 1)[1]))
+    if stage.startswith("ON2_F_"):
+        return train_pm_online2(int(stage.rsplit("_", 1)[1]))
+    if stage == "ON2_E4":
+        flow_dir = _online2_round_dir(4, "flow")
+        return run_ps(180000, workers, flow_dir=flow_dir,
+                      eval_dir=PM_ONLINE2 / "eval", stage_prefix="ON2", eval_name="E4")
+    if stage == "ON2_report":
+        return {"report": str(PM_ON2_REPORT), "generated": generate_pm_online2_report()}
     raise ValueError(stage)
 
 
@@ -1589,6 +2097,8 @@ def _run_cli_stage(stage: str):
         result = _stage_dispatch(stage, workers)
         record = _result_record(stage, result, "completed", 0, memory_max, workers,
                                 watcher, started)
+        if stage == "ON2_report":
+            generate_pm_online2_report()
         print(json.dumps({k: record[k] for k in ("stage", "status", "exit_code", "MemoryMax",
             "W", "wall_time_seconds", "max_process_tree_PSS_bytes", "max_process_tree_RSS_bytes", "GPU")},
             ensure_ascii=False), flush=True)
@@ -1635,7 +2145,7 @@ def _get_record(stage):
 
 
 def _read_episodes(stage):
-    if stage.startswith("ON_collect_") or stage == "ON_E4":
+    if stage.startswith(("ON_collect_", "ON2_collect_")) or stage in ("ON_E4", "ON2_E4"):
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
     if not (stage.startswith("PS_E_") or stage.startswith("PM_E_")):
         return []
@@ -1822,6 +2332,191 @@ def generate_pm_online_report():
     PM_ON_REPORT.parent.mkdir(parents=True, exist_ok=True)
     PM_ON_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {"report": str(PM_ON_REPORT), "sha256": sha(PM_ON_REPORT)}
+
+
+def generate_pm_online2_report():
+    import v21gf_transport_data as data
+    import v21gf_transport_online as online
+
+    head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    lines = ["# Graph Critic v2.1pm 온라인 2 — short-neighbor DAgger, top-50% discrepancy, online ratio 0.25", "",
+             f"HEAD: `{head}`", "", "## 1. 라운드", ""]
+    round_rows = []
+    cumulative_steps = 0
+    cumulative_decisions = 0
+    cumulative_rows = 0
+    graph_by_round = {}
+    for round_id in range(1, 5):
+        collection = online.collection_dir(round_id)
+        meta_path = collection / "meta_post.json"
+        collection_summary_path = collection / "summary.json"
+        label_summary_path = _online2_round_dir(round_id, "labels") / "summary.json"
+        graph_summary_path = data.graph_dir(round_id) / "summary.json"
+        collection_summary = read_json(collection_summary_path) if collection_summary_path.is_file() else {}
+        meta = read_json(meta_path) if meta_path.is_file() else {}
+        label_summary = read_json(label_summary_path) if label_summary_path.is_file() else {}
+        graph_summary = read_json(graph_summary_path) if graph_summary_path.is_file() else {}
+        graph_by_round[round_id] = graph_summary
+        cumulative_steps += int(meta.get("env_step_sum", 0))
+        episodes = _read_jsonl(collection / "episodes.jsonl")
+        decision_count = sum(len(ep.get("decisions", [])) for ep in episodes)
+        cumulative_decisions += decision_count
+        cumulative_rows += int(label_summary.get("saved_rows", 0))
+        bridges = graph_summary.get("bridges", {})
+        policy = f"π_{round_id - 1}"
+        measurement = f"수집 {round_id}" if round_id > 1 else "수집 1 (온라인 1 재사용)"
+        round_rows.append((policy, measurement,
+            f"{collection_summary.get('successes', '—')}/50 ({_fmt(collection_summary.get('success_length_p50'))})",
+            cumulative_steps, decision_count, cumulative_decisions,
+            f"{label_summary.get('selected_count', '—')} ({_fmt(label_summary.get('theta'))})",
+            cumulative_rows, graph_summary.get("nodes", "—"),
+            f"{bridges.get('online_offline', '—')} / {bridges.get('online_same_episode', '—')} / {bridges.get('online_cross_episode', '—')}",
+            _fmt(graph_summary.get("reachable_node_fraction"))))
+    eval_path = output_path("ON2_E4") / "summary.json"
+    eval_summary = read_json(eval_path) if eval_path.is_file() else {}
+    final_graph = graph_by_round.get(4, {})
+    bridges = final_graph.get("bridges", {})
+    round_rows.append(("π₄", "ON2_E4 고정 seed 평가",
+        f"{eval_summary.get('successes', '—')}/50 ({_fmt(eval_summary.get('success_length_p50'))})",
+        cumulative_steps, eval_summary.get("decisions", "—"), cumulative_decisions,
+        "—", cumulative_rows, final_graph.get("nodes", "—"),
+        f"{bridges.get('online_offline', '—')} / {bridges.get('online_same_episode', '—')} / {bridges.get('online_cross_episode', '—')}",
+        _fmt(final_graph.get("reachable_node_fraction"))))
+    round_rows.insert(0, ("π₀ (PM 100k)", "고정 seed 평가(상수)", "26/50 (486.5)",
+        "—", "—", "—", "—", "0", "195800", "—", "1.0"))
+    _table(lines, ("정책", "측정", "성공 (/50, 성공 길이 p50)", "누적 수집 env step",
+        "결정 수", "누적 결정 수", "선택 수 (θ_r)", "온라인 집합 누적 행 수", "노드 수",
+        "bridge 온-오프 / 온-같은 / 온-다른", "reachable 비율"), round_rows)
+    lines.extend(("", "## 1a. 참조값(상수)", ""))
+    _table(lines, ("policy", "r0", "r1", "r2", "r3", "r4"), [
+        ("온라인 1 수집 성공률", "—", "19/50", "5/50", "10/50", "7/50"),
+        ("온라인 1 E4", "—", "—", "—", "—", "7/50 (503)"),
+        ("v2.1gf-tro 평가 성공률", "40%", "32%", "18%", "16%", "20%"),
+        ("BC", "43.6% (594.9)", "—", "—", "—", "—")])
+
+    lines.extend(("", "## 2. 라벨", "", "### 2a. E와 E_s 분포", ""))
+    eligibility_rows = []
+    for round_id in range(1, 5):
+        path = _online2_round_dir(round_id, "labels") / "summary.json"
+        summary = read_json(path) if path.is_file() else {}
+        distribution = summary.get("eligibility_distribution", {})
+        for outcome in ("success", "failure"):
+            item = distribution.get(outcome, {})
+            fractions = item.get("fractions", {})
+            eligibility_rows.append((round_id, outcome, item.get("total", "—"),
+                item.get("E_empty", "—"), _fmt(fractions.get("E_empty")),
+                item.get("E_nonempty_Es_empty", "—"), _fmt(fractions.get("E_nonempty_Es_empty")),
+                item.get("Es_nonempty", "—"), _fmt(fractions.get("Es_nonempty"))))
+    _table(lines, ("round", "episode outcome", "decisions", "E empty", "fraction",
+        "E nonempty, E_s empty", "fraction", "E_s nonempty", "fraction"), eligibility_rows)
+
+    lines.extend(("", "### 2b. 온라인 1 규칙 확인값", ""))
+    old_rule_rows = []
+    confirmation_rows = []
+    for round_id in range(1, 5):
+        path = _online2_round_dir(round_id, "labels") / "summary.json"
+        summary = read_json(path) if path.is_file() else {}
+        for partition, item in summary.get("online1_rule_metrics", {}).items():
+            old_rule_rows.append((round_id, partition, item.get("count", "—"),
+                item.get("goal_norm_p50_p90", "—"), item.get("kappa_T_d_argmax_p50_p90", "—")))
+        check = summary.get("online1_round1_count_confirmation", {})
+        if round_id == 1 and check:
+            confirmation_rows.append(("valid count", check.get("online1_valid_count"),
+                check.get("recomputed_online1_valid_count"),
+                int(check.get("online1_valid_count") == check.get("recomputed_online1_valid_count"))))
+            confirmation_rows.append(("nearest replacement count", check.get("online1_nearest_replacement_count"),
+                check.get("recomputed_online1_nearest_replacement_count"),
+                int(check.get("online1_nearest_replacement_count") ==
+                    check.get("recomputed_online1_nearest_replacement_count"))))
+    _table(lines, ("round", "partition", "decisions", "||G-bar|| p50/p90", "κ_T d(argmax) p50/p90"),
+           old_rule_rows)
+    _table(lines, ("round 1 check", "online1 saved value", "recomputed", "equal"), confirmation_rows)
+
+    lines.extend(("", "### 2c. short-neighbor 라벨", ""))
+    label_rows = []
+    for round_id in range(1, 5):
+        path = _online2_round_dir(round_id, "labels") / "summary.json"
+        summary = read_json(path) if path.is_file() else {}
+        label_rows.append((round_id, summary.get("short_valid_count", "—"),
+            summary.get("theta", "—"), summary.get("delta_p50_p90", "—"),
+            summary.get("selected_count", "—"), summary.get("saved_rows", "—"),
+            _fmt(summary.get("map_slot_fraction")),
+            _fmt(summary.get("candidate_online_row_fraction")), summary.get("seconds", "—")))
+    _table(lines, ("round", "valid", "θ_r", "δ p50/p90", "selected", "saved rows",
+        "MAP slot ratio", "online candidate row ratio", "seconds"), label_rows)
+
+    lines.extend(("", "### 2d. Flow 미세조정", ""))
+    flow_rows = []
+    for round_id in range(1, 5):
+        path = _online2_round_dir(round_id, "flow") / "summary.json"
+        summary = read_json(path) if path.is_file() else {}
+        mse = ", ".join(f"{item['step']}:{_fmt(item['mse'], 5)}"
+                         for item in summary.get("mse_every_5000", []))
+        flow_rows.append((round_id, summary.get("global_step_start", "—"), summary.get("global_step_end", "—"),
+            _fmt(summary.get("learning_rate")), mse, summary.get("online_rows_cumulative", "—"),
+            _fmt(summary.get("online_row_average_reuse")),
+            _fmt(summary.get("sampled_map_slot_fraction_offline")),
+            _fmt(summary.get("sampled_map_slot_fraction_online")), summary.get("ema_sha256", "—"),
+            _fmt(summary.get("seconds"))))
+    _table(lines, ("round", "global start", "global end", "LR", "MSE step:value", "online rows",
+        "online row avg reuse", "sampled MAP offline", "sampled MAP online", "EMA SHA256", "seconds"), flow_rows)
+
+    lines.extend(("", "## 3. 결정 진단", ""))
+    diag_rows = []
+    for stage in ("ON2_collect_2", "ON2_collect_3", "ON2_collect_4", "ON2_E4"):
+        diag_rows.extend(_decision_summary(stage))
+    _table(lines, ("stage", "frame", "decisions", "zbar outside old arm0", "zbar outside old arm1",
+        "coherence p50", "gripper sign-change arm0", "gripper sign-change arm1"), diag_rows)
+
+    lines.extend(("", "### 3a. 진행 단계 도달 비율", ""))
+    progress_names = ("lid", "lift", "deliver", "payload_bin", "trash_bin")
+    progress_rows = []
+    for stage in ("ON2_collect_2", "ON2_collect_3", "ON2_collect_4", "ON2_E4"):
+        episodes = _read_episodes(stage)
+        for success in (True, False):
+            selected = [episode for episode in episodes if bool(episode.get("success")) == success]
+            reached = []
+            for index in range(5):
+                count = sum(len(ep.get("progress_first_frame", [])) > index and
+                            ep["progress_first_frame"][index] is not None for ep in selected)
+                reached.append(_fmt(count / len(selected) if selected else None))
+            progress_rows.append((stage, "success" if success else "failure", len(selected), *reached))
+    _table(lines, ("stage", "outcome", "episodes", *progress_names), progress_rows)
+
+    lines.extend(("", "## 4. 단계 시간 및 자원", ""))
+    stage_list = ["ON2_L_1", "ON2_F_1"]
+    for round_id in (2, 3, 4):
+        stage_list.extend((f"ON2_collect_{round_id}", f"ON2_graph_{round_id}", f"ON2_table_{round_id}",
+                           f"ON2_L_{round_id}", f"ON2_F_{round_id}"))
+    stage_list.append("ON2_E4")
+    stage_rows = []
+    for stage in stage_list:
+        record = _get_record(stage)
+        result = record.get("result", {})
+        eps = (50.0 / float(record["wall_time_seconds"])
+               if stage.startswith("ON2_collect_") and record.get("wall_time_seconds") else None)
+        stage_rows.append((stage, record.get("status", "not_run"), record.get("exit_code", "—"),
+            _fmt(record.get("wall_time_seconds")), record.get("MemoryMax", "—"), record.get("W", "—"),
+            record.get("max_process_tree_PSS_bytes", "—"), record.get("max_process_tree_RSS_bytes", "—"),
+            _fmt(eps), record.get("GPU", "—"), result.get("retries", "—")))
+    report_record = _get_record("ON2_report")
+    report_result = report_record.get("result", {})
+    stage_rows.append(("ON2_report", report_record.get("status", "not_run"), report_record.get("exit_code", "—"),
+        _fmt(report_record.get("wall_time_seconds")), report_record.get("MemoryMax", "—"),
+        report_record.get("W", "—"), report_record.get("max_process_tree_PSS_bytes", "—"),
+        report_record.get("max_process_tree_RSS_bytes", "—"), "—", report_record.get("GPU", "—"), "—"))
+    _table(lines, ("stage", "status", "exit", "wall s", "MemoryMax", "W", "max PSS", "max RSS",
+        "episodes/s", "GPU", "collection attempts"), stage_rows)
+
+    lines.extend(("", "## 5. 커밋 목록, push 명령", ""))
+    commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline",
+        "origin/v2.1oc..HEAD"], text=True).splitlines()
+    lines.extend(f"- {commit}" for commit in commits)
+    lines.extend(("", "### push 명령", "",
+        "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc"))
+    PM_ON2_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    PM_ON2_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"report": str(PM_ON2_REPORT), "sha256": sha(PM_ON2_REPORT)}
 
 
 def generate_report():

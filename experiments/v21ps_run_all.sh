@@ -11,7 +11,11 @@ STAGES=(PS_L PS_F PS_E_25000 PS_E_50000 PS_E_75000 PS_E_100000 PS_report \
         ON_collect_1 ON_graph_1 ON_table_1 ON_L_1 ON_F_1 \
         ON_collect_2 ON_graph_2 ON_table_2 ON_L_2 ON_F_2 \
         ON_collect_3 ON_graph_3 ON_table_3 ON_L_3 ON_F_3 \
-        ON_collect_4 ON_graph_4 ON_table_4 ON_L_4 ON_F_4 ON_E4 ON_report)
+        ON_collect_4 ON_graph_4 ON_table_4 ON_L_4 ON_F_4 ON_E4 ON_report \
+        ON2_L_1 ON2_F_1 \
+        ON2_collect_2 ON2_graph_2 ON2_table_2 ON2_L_2 ON2_F_2 \
+        ON2_collect_3 ON2_graph_3 ON2_table_3 ON2_L_3 ON2_F_3 \
+        ON2_collect_4 ON2_graph_4 ON2_table_4 ON2_L_4 ON2_F_4 ON2_E4 ON2_report)
 
 cd "$ROOT"
 
@@ -43,6 +47,19 @@ if [[ -n "$ONLY_STAGE" ]]; then
 fi
 
 result_path() { echo "$LOGS/$1.result.json"; }
+legacy_round_path() {
+    local round_id="$1" current="$ROOT/outputs/robomimic/v21pf/transport_mh300/round_$1"
+    if [[ -d "$current" ]]; then
+        echo "$current"
+        return 0
+    fi
+    local candidate found=""
+    for candidate in "$ROOT/outputs/robomimic/v21pf/transport_mh300/round_${round_id}.online1."*; do
+        [[ -d "$candidate" ]] && found="$candidate"
+    done
+    [[ -n "$found" ]] || return 1
+    echo "$found"
+}
 artifact_present() {
     local stage="$1"
     case "$stage" in
@@ -83,21 +100,27 @@ artifact_present() {
             local round_id start
             round_id="${stage#ON_collect_}"
             start=$((2000+50*(round_id-1)))
-            local directory="$ROOT/outputs/robomimic/v21pf/transport_mh300/round_$round_id/collection"
+            local round_path
+            round_path="$(legacy_round_path "$round_id")" || return 1
+            local directory="$round_path/collection"
             [[ -f "$directory/episodes.jsonl" && -f "$directory/meta_pre.json" && \
                -f "$directory/meta_post.json" && -f "$directory/summary.json" ]] || return 1
             for ((seed=start; seed<start+50; seed++)); do [[ -f "$directory/$seed.npz" ]] || return 1; done
             ;;
         ON_graph_*)
             local round_id="${stage#ON_graph_}"
-            local directory="$ROOT/outputs/robomimic/v21pf/transport_mh300/round_$round_id/graph"
+            local round_path
+            round_path="$(legacy_round_path "$round_id")" || return 1
+            local directory="$round_path/graph"
             [[ -f "$directory/summary.json" && -f "$directory/node_rows.npy" && \
                -f "$directory/node_cost.npy" && -f "$directory/cost_steps.npy" && \
                -f "$directory/component_edges_upper.npy" && -f "$directory/local_radii.npy" ]]
             ;;
         ON_table_*)
             local round_id="${stage#ON_table_}"
-            local directory="$ROOT/outputs/robomimic/v21pf/transport_mh300/round_$round_id/graph/candidates"
+            local round_path
+            round_path="$(legacy_round_path "$round_id")" || return 1
+            local directory="$round_path/graph/candidates"
             [[ -f "$directory/cand_index.npy" && -f "$directory/cand_onew.npy" && \
                -f "$directory/cand_C_self.npy" && -f "$directory/cand_C_succ.npy" && \
                -f "$directory/cand_succ_index.npy" && -f "$directory/cand_is_online.npy" ]]
@@ -121,6 +144,48 @@ artifact_present() {
             [[ -f "$PS_DIR/online/eval/E4/episodes.jsonl" && -f "$PS_DIR/online/eval/E4/summary.json" ]]
             ;;
         ON_report) [[ -f "$ROOT/docs/reports/v2.1pm_online.md" ]] ;;
+        ON2_collect_*)
+            local round_id start
+            round_id="${stage#ON2_collect_}"
+            start=$((2000+50*(round_id-1)))
+            local directory="$ROOT/outputs/robomimic/v21pf/transport_mh300/round_$round_id/collection"
+            [[ -f "$directory/episodes.jsonl" && -f "$directory/meta_pre.json" && \
+               -f "$directory/meta_post.json" && -f "$directory/summary.json" ]] || return 1
+            for ((seed=start; seed<start+50; seed++)); do [[ -f "$directory/$seed.npz" ]] || return 1; done
+            ;;
+        ON2_graph_*)
+            local round_id="${stage#ON2_graph_}"
+            local directory="$ROOT/outputs/robomimic/v21pf/transport_mh300/round_$round_id/graph"
+            [[ -f "$directory/summary.json" && -f "$directory/node_rows.npy" && \
+               -f "$directory/node_cost.npy" && -f "$directory/cost_steps.npy" && \
+               -f "$directory/component_edges_upper.npy" && -f "$directory/local_radii.npy" ]]
+            ;;
+        ON2_table_*)
+            local round_id="${stage#ON2_table_}"
+            local directory="$ROOT/outputs/robomimic/v21pf/transport_mh300/round_$round_id/graph/candidates"
+            [[ -f "$directory/cand_index.npy" && -f "$directory/cand_onew.npy" && \
+               -f "$directory/cand_C_self.npy" && -f "$directory/cand_C_succ.npy" && \
+               -f "$directory/cand_succ_index.npy" && -f "$directory/cand_is_online.npy" ]]
+            ;;
+        ON2_L_*)
+            local round_id="${stage#ON2_L_}"
+            local directory="$PS_DIR/online2/round_$round_id/labels"
+            [[ -f "$directory/summary.json" && -f "$directory/states.npy" && \
+               -f "$directory/zhat.npy" && -f "$directory/mprev.npy" && \
+               -f "$directory/valid.npy" && -f "$directory/goals.npy" && \
+               -f "$directory/weights.npy" && -f "$directory/energy.npy" && \
+               -f "$directory/source.npy" && -f "$directory/delta.npy" ]]
+            ;;
+        ON2_F_*)
+            local round_id="${stage#ON2_F_}" step=$((100000+20000*${stage#ON2_F_}))
+            local directory="$PS_DIR/online2/round_$round_id/flow"
+            [[ -f "$directory/summary.json" && -f "$directory/ema_$step.msgpack" && \
+               -f "$directory/training_state.msgpack" ]]
+            ;;
+        ON2_E4)
+            [[ -f "$PS_DIR/online2/eval/E4/episodes.jsonl" && -f "$PS_DIR/online2/eval/E4/summary.json" ]]
+            ;;
+        ON2_report) [[ -f "$ROOT/docs/reports/v2.1pm_online2.md" ]] ;;
         *) return 1 ;;
     esac
 }
@@ -146,6 +211,15 @@ prerequisites() {
         ON_F_1) echo ON_L_1; echo PM_F ;;
         ON_F_*) local round_id="${1#ON_F_}"; echo "ON_L_$round_id"; echo "ON_F_$((round_id-1))" ;;
         ON_E4) echo ON_F_4 ;;
+        ON2_L_1) echo ON_table_1 ;;
+        ON2_F_1) echo ON2_L_1; echo PM_F ;;
+        ON2_collect_*) local round_id="${1#ON2_collect_}"; echo "ON2_F_$((round_id-1))" ;;
+        ON2_graph_2) echo ON2_collect_2; echo ON_graph_1 ;;
+        ON2_graph_*) local round_id="${1#ON2_graph_}"; echo "ON2_collect_$round_id"; echo "ON2_graph_$((round_id-1))" ;;
+        ON2_table_*) local round_id="${1#ON2_table_}"; echo "ON2_graph_$round_id" ;;
+        ON2_L_*) local round_id="${1#ON2_L_}"; echo "ON2_table_$round_id" ;;
+        ON2_F_*) local round_id="${1#ON2_F_}"; echo "ON2_L_$round_id"; echo "ON2_F_$((round_id-1))" ;;
+        ON2_E4) echo ON2_F_4 ;;
         *) : ;;
     esac
 }
@@ -159,7 +233,8 @@ memory_max_bytes() {
 
 workers_for() {
     local stage="$1" memory="$2"
-    if [[ "$stage" == PS_E_* || "$stage" == PM_E_* || "$stage" == ON_collect_* || "$stage" == ON_E4 ]]; then
+    if [[ "$stage" == PS_E_* || "$stage" == PM_E_* || "$stage" == ON_collect_* || \
+          "$stage" == ON_E4 || "$stage" == ON2_collect_* || "$stage" == ON2_E4 ]]; then
         awk -v m="$memory" 'BEGIN {w=int(0.8*m/1200000000); if(w<1) w=1; if(w>13) w=13; print w}'
     else
         echo 1
@@ -201,7 +276,8 @@ run_attempt() {
     fi
     echo "$stage: MemoryMax=$memory W=$workers log=$log"
     if [[ "$stage" == PM_L || "$stage" == PM_F || "$stage" == PM_E_* || \
-          "$stage" == ON_collect_* || "$stage" == ON_L_* || "$stage" == ON_F_* || "$stage" == ON_E4 ]]; then
+          "$stage" == ON_collect_* || "$stage" == ON_L_* || "$stage" == ON_F_* || "$stage" == ON_E4 || \
+          "$stage" == ON2_collect_* || "$stage" == ON2_L_* || "$stage" == ON2_F_* || "$stage" == ON2_E4 ]]; then
         {
             echo "[$stage] GPU preflight: nvidia-smi"
             nvidia-smi

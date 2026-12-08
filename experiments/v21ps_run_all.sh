@@ -17,7 +17,8 @@ STAGES=(PS_L PS_F PS_E_25000 PS_E_50000 PS_E_75000 PS_E_100000 PS_report \
         ON2_collect_3 ON2_graph_3 ON2_table_3 ON2_L_3 ON2_F_3 \
         ON2_collect_4 ON2_graph_4 ON2_table_4 ON2_L_4 ON2_F_4 ON2_E4 ON2_report \
         ON2_E1 ON2_E2 ON2_E3 ON2_evalcmp_report \
-        AB_L_off AB_F_V1 AB_F_V2 AB_F_V3 AB_E_V1 AB_E_V2 AB_E_V3 AB_report)
+        AB_L_off AB_F_V1 AB_F_V2 AB_F_V3 AB_E_V1 AB_E_V2 AB_E_V3 AB_report \
+        CX_L CX_F CX_E CX_report)
 
 cd "$ROOT"
 
@@ -211,7 +212,27 @@ artifact_present() {
             local variant="${stage#AB_E_}" directory="$PS_DIR/ablation_r1/eval/${stage#AB_E_}"
             [[ -f "$directory/episodes.jsonl" && -f "$directory/summary.json" ]]
             ;;
-        AB_report) return 1 ;;
+        AB_report) [[ -f "$ROOT/docs/reports/v2.1pm_online_ablation_r1.md" ]] ;;
+        CX_L)
+            local directory="$PS_DIR/crossing_r1/labels"
+            [[ -f "$PS_DIR/crossing_r1/thresholds.json" && -f "$directory/summary.json" && \
+               -f "$directory/states.npy" && -f "$directory/zhat.npy" && \
+               -f "$directory/mprev.npy" && -f "$directory/valid.npy" && \
+               -f "$directory/goals.npy" && -f "$directory/weights.npy" && \
+               -f "$directory/energy.npy" && -f "$directory/source.npy" && \
+               -f "$directory/rho.npy" ]]
+            ;;
+        CX_F)
+            local directory="$PS_DIR/crossing_r1/flow"
+            [[ -f "$directory/summary.json" ]] || return 1
+            [[ "$(jq -r '.N_on // -1' "$directory/summary.json")" == 0 ]] && return 0
+            [[ -f "$directory/ema_120000.msgpack" && -f "$directory/training_state.msgpack" ]]
+            ;;
+        CX_E)
+            local directory="$PS_DIR/crossing_r1/eval/E"
+            [[ -f "$directory/episodes.jsonl" && -f "$directory/summary.json" ]]
+            ;;
+        CX_report) [[ -f "$ROOT/docs/reports/v2.1pm_crossing_r1.md" ]] ;;
         *) return 1 ;;
     esac
 }
@@ -251,6 +272,8 @@ prerequisites() {
         AB_F_V1|AB_F_V3) echo AB_L_off ;;
         AB_F_V2) echo ON2_L_1 ;;
         AB_E_*) local variant="${1#AB_E_}"; echo "AB_F_$variant" ;;
+        CX_F) echo CX_L; echo PM_F ;;
+        CX_E) echo CX_F ;;
         *) : ;;
     esac
 }
@@ -267,7 +290,7 @@ workers_for() {
     if [[ "$stage" == PS_E_* || "$stage" == PM_E_* || "$stage" == ON_collect_* || \
           "$stage" == ON_E4 || "$stage" == ON2_collect_* || "$stage" == ON2_E4 || \
           "$stage" == ON2_E1 || "$stage" == ON2_E2 || "$stage" == ON2_E3 || \
-          "$stage" == AB_E_* ]]; then
+          "$stage" == AB_E_* || "$stage" == CX_E ]]; then
         awk -v m="$memory" 'BEGIN {w=int(0.8*m/1200000000); if(w<1) w=1; if(w>13) w=13; print w}'
     else
         echo 1
@@ -321,7 +344,8 @@ run_attempt() {
           "$stage" == ON_collect_* || "$stage" == ON_L_* || "$stage" == ON_F_* || "$stage" == ON_E4 || \
           "$stage" == ON2_collect_* || "$stage" == ON2_L_* || "$stage" == ON2_F_* || \
           "$stage" == ON2_E4 || "$stage" == ON2_E1 || "$stage" == ON2_E2 || "$stage" == ON2_E3 || \
-          "$stage" == AB_L_off || "$stage" == AB_F_* || "$stage" == AB_E_* ]]; then
+          "$stage" == AB_L_off || "$stage" == AB_F_* || "$stage" == AB_E_* || \
+          "$stage" == CX_L || "$stage" == CX_F || "$stage" == CX_E ]]; then
         {
             echo "[$stage] GPU preflight: nvidia-smi"
             nvidia-smi
@@ -378,6 +402,12 @@ for stage in "${STAGES[@]}"; do
     if ((${#missing[@]})); then
         echo "$stage: skipped_prerequisite (${missing[*]})"
         "$PY" "$DRIVER" --record-skipped "$stage" "$(IFS=,; echo "${missing[*]}")"
+        continue
+    fi
+
+    if [[ "$stage" == CX_E && "$(jq -r '.N_on // -1' "$PS_DIR/crossing_r1/flow/summary.json" 2>/dev/null)" == 0 ]]; then
+        echo "$stage: skipped_prerequisite (CX_F_N_on_zero)"
+        "$PY" "$DRIVER" --record-skipped "$stage" "CX_F_N_on_zero"
         continue
     fi
 

@@ -40,6 +40,8 @@ PM_ON2_FIXED_REPORT = ROOT / "docs/reports/v2.1pm_online2_fixed_seed.md"
 PM_ABLATION_R1 = PS / "ablation_r1"
 PM_AB_LABELS_OFF = PM_ABLATION_R1 / "labels_offcand"
 PM_AB_REPORT = ROOT / "docs/reports/v2.1pm_online_ablation_r1.md"
+PM_CROSSING_R1 = PS / "crossing_r1"
+PM_CX_REPORT = ROOT / "docs/reports/v2.1pm_crossing_r1.md"
 SEEDS = tuple(range(1000, 1050))
 E_STEPS = (25000, 50000, 75000, 100000)
 LABEL_BLOCK = 4096
@@ -65,7 +67,8 @@ ON2_FIXED_EVALS = ("ON2_E1", "ON2_E2", "ON2_E3")
 AB_VARIANTS = ("V1", "V2", "V3")
 AB_STAGES = ("AB_L_off", *(f"AB_F_{variant}" for variant in AB_VARIANTS),
              *(f"AB_E_{variant}" for variant in AB_VARIANTS), "AB_report")
-STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES, *AB_STAGES)
+CX_STAGES = ("CX_L", "CX_F", "CX_E", "CX_report")
+STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES, *AB_STAGES, *CX_STAGES)
 
 sys.path[:0] = [str(ROOT), str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"),
                 str(ROOT / "third_party/fql"), str(ROOT / "experiments")]
@@ -157,6 +160,14 @@ def output_path(stage: str) -> Path:
         return PM_ABLATION_R1 / "eval" / stage.removeprefix("AB_E_")
     if stage == "AB_report":
         return PM_AB_REPORT
+    if stage == "CX_L":
+        return PM_CROSSING_R1 / "labels"
+    if stage == "CX_F":
+        return PM_CROSSING_R1 / "flow"
+    if stage == "CX_E":
+        return PM_CROSSING_R1 / "eval" / "E"
+    if stage == "CX_report":
+        return PM_CX_REPORT
     raise ValueError(stage)
 
 
@@ -263,6 +274,23 @@ def artifacts_exist(stage: str) -> bool:
         return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
     if stage == "AB_report":
         return False
+    if stage == "CX_L":
+        directory = PM_CROSSING_R1 / "labels"
+        return (PM_CROSSING_R1 / "thresholds.json").is_file() and \
+            all((directory / f"{name}.npy").is_file() for name in
+                ("states", "zhat", "mprev", "valid", "goals", "weights", "energy", "source", "rho")) and \
+            (directory / "summary.json").is_file()
+    if stage == "CX_F":
+        directory = PM_CROSSING_R1 / "flow"
+        summary = directory / "summary.json"
+        return summary.is_file() and (read_json(summary).get("N_on") == 0 or
+            ((directory / "ema_120000.msgpack").is_file() and
+             (directory / "training_state.msgpack").is_file()))
+    if stage == "CX_E":
+        directory = PM_CROSSING_R1 / "eval" / "E"
+        return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
+    if stage == "CX_report":
+        return PM_CX_REPORT.is_file()
     return False
 
 
@@ -1233,7 +1261,7 @@ def build_pm_round_table(round_id: int):
 
 
 def _pm_teacher_batch(records, *, stats, pf_constants, table, graph_observations,
-                      allow_nearest_replacement=True):
+                      allow_nearest_replacement=True, use_full_E=False):
     """Apply the v2.1pm node/MAP label formula to current collection states."""
     import v21gf_transport_data as data
     from v21gf_candidates import query_candidates
@@ -1256,6 +1284,7 @@ def _pm_teacher_batch(records, *, stats, pf_constants, table, graph_observations
         "short_size": np.zeros(count, dtype=np.int16),
         "argmax_goal_norm": np.zeros(count, dtype=np.float64),
         "argmax_kappa_distance": np.zeros(count, dtype=np.float64),
+        "nearest_dist": np.zeros(count, dtype=np.float64),
     }
     if count == 0:
         return out
@@ -1289,12 +1318,15 @@ def _pm_teacher_batch(records, *, stats, pf_constants, table, graph_observations
     short_mask = queried.in_E & (kappa_t * queried.dist16 <= 5.0)
     out["E_size"][:] = queried.E_size
     out["short_size"][:] = short_mask.sum(axis=1, dtype=np.int16)
-    eligible_count = queried.E_size if allow_nearest_replacement else out["short_size"]
+    out["nearest_dist"][:] = queried.nearest_dist
+    source_mask = queried.in_E if use_full_E else short_mask
+    eligible_count = (queried.E_size if allow_nearest_replacement and not use_full_E
+                      else source_mask.sum(axis=1, dtype=np.int16))
     local_valid = np.flatnonzero(eligible_count > 0)
     if not len(local_valid):
         return out
 
-    candidate_mask = short_mask[local_valid].copy()
+    candidate_mask = source_mask[local_valid].copy()
     nearest_only = ~np.any(candidate_mask, axis=1)
     if allow_nearest_replacement:
         candidate_mask[nearest_only, 0] = True
@@ -2172,6 +2204,559 @@ def train_pm_ablation(variant: str):
     return result
 
 
+def make_cx_thresholds():
+    """Compute the fixed clipping and neighborhood thresholds for crossing labels."""
+    import v21gf_transport as transport
+    import v21gf_transport_data as data
+    from v21gf_candidates import query_candidates
+    from v21gf_task import TRANSPORT, raw_state
+
+    stats = read_json(W_OUT / "constants.json")
+    source_dir = LABELS
+    targets = np.load(source_dir / "targets.npy", mmap_mode="r", allow_pickle=False)
+    valid = np.load(source_dir / "valid.npy", mmap_mode="r", allow_pickle=False)
+    source_ids = np.load(source_dir / "source_ids.npy", mmap_mode="r", allow_pickle=False)
+    map_parts = []
+    for start in range(0, len(valid), 65536):
+        end = min(start + 65536, len(valid))
+        local = np.flatnonzero(valid[start:end] & (source_ids[start:end, 1] == 0))
+        if len(local):
+            map_parts.append(local + start)
+    map_rows = np.concatenate(map_parts) if map_parts else np.empty(0, dtype=np.int64)
+    z = np.asarray(targets[map_rows], dtype=np.float64) * np.asarray(stats["sigma_z"], dtype=np.float64)
+    z += np.asarray(stats["mu_z"], dtype=np.float64)
+    p_max, r_max = [], []
+    for arm in range(2):
+        p_max.append(float(np.percentile(np.linalg.norm(z[:, 8 * arm:8 * arm + 3], axis=1), 90)))
+        r_max.append(float(np.percentile(np.linalg.norm(z[:, 8 * arm + 3:8 * arm + 6], axis=1), 90)))
+
+    constants = read_json(TRK_PATH / "constants.json")
+    perturb_scale = float(constants["perturb_scale"])
+    mu_p = np.asarray(stats["mu_p"], dtype=np.float64)
+    sigma_p = np.asarray(stats["sigma_p_dim"], dtype=np.float64)
+    graph_observations = data.array(data.graph_dir(0), "observations")
+    sample_indices = np.random.default_rng(123).choice(len(graph_observations), size=20000, replace=False)
+    sampled = np.asarray(graph_observations[sample_indices], dtype=np.float64).copy()
+    noise = np.random.default_rng(7).normal(0.0, perturb_scale, size=(len(sampled), 39))
+    standardized = (sampled[:, :39] - mu_p) / sigma_p
+    sampled[:, :39] = (standardized + noise) * sigma_p + mu_p
+
+    pf_constants = read_json(W_OUT / "pf_constants.json")
+    kappa_t = float(pf_constants["kappa_T"])
+    query = data.normalize(raw_state(TRANSPORT, sampled), stats, "T")
+    queried = query_candidates(query, transport.table_for(0), float(pf_constants["tau_T"]), kappa_t)
+    kappa_distance = kappa_t * np.asarray(queried.nearest_dist, dtype=np.float64)
+    thresholds = {
+        "P_max": p_max, "R_max": r_max,
+        "D_max": float(np.percentile(kappa_distance, 95)),
+        "sample_counts": {"offline_map_valid_rows": int(len(map_rows)),
+                           "offline_perturbed_graph_rows": int(len(sample_indices))},
+        "perturbation": {"scale": perturb_scale, "seed_rows": 123, "seed_noise": 7},
+        "tau_T": float(pf_constants["tau_T"]), "kappa_T": kappa_t,
+    }
+    write_json(PM_CROSSING_R1 / "thresholds.json", thresholds)
+    return thresholds
+
+
+def _cx_collection_episodes():
+    import v21gf_transport_online as online
+    from v21gf_task import TRANSPORT, velocity
+
+    directory = online.collection_dir(1)
+    episodes = _read_jsonl(directory / "episodes.jsonl")
+    result = []
+    for episode in sorted(episodes, key=lambda item: int(item["seed"])):
+        seed = int(episode["seed"])
+        with np.load(directory / f"{seed}.npz", allow_pickle=False) as values:
+            observations = np.asarray(values["observations"], dtype=np.float64)
+        decisions = episode.get("decisions", [])
+        records = []
+        for index, decision in enumerate(decisions):
+            frame = int(decision["frame"])
+            current = observations[frame].copy()
+            previous_env = observations[frame - 1] if frame > 0 else None
+            previous_decision = decisions[index - 1] if index else None
+            previous_observation = (observations[int(previous_decision["frame"])].copy()
+                                    if previous_decision is not None else None)
+            records.append({
+                "seed": seed, "frame": frame, "decision": int(decision["decision"]),
+                "success": bool(episode["success"]), "observation": current,
+                "velocity": velocity(TRANSPORT, current, previous_env),
+                "phase": np.asarray(decision["phase"], dtype=bool),
+                "previous_observation": previous_observation,
+                "previous_phase": (np.asarray(previous_decision["phase"], dtype=bool)
+                                   if previous_decision is not None else None),
+            })
+        result.append({"seed": seed, "success": bool(episode["success"]), "records": records})
+    return directory, result
+
+
+def _cx_perturb_records(records, variant, *, stats, perturb_scale):
+    if not records:
+        return []
+    mu_p = np.asarray(stats["mu_p"], dtype=np.float64)
+    sigma_p = np.asarray(stats["sigma_p_dim"], dtype=np.float64)
+    observations = np.stack([record["observation"] for record in records]).astype(np.float64)
+    noise = np.random.default_rng([1, int(variant)]).normal(
+        0.0, perturb_scale, size=(len(records), 39))
+    standardized = (observations[:, :39] - mu_p) / sigma_p
+    observations[:, :39] = (standardized + noise) * sigma_p + mu_p
+    return [{**record, "observation": observations[index]} for index, record in enumerate(records)]
+
+
+def _cx_clip_labeled(labeled, stats, thresholds):
+    mu_z = np.asarray(stats["mu_z"], dtype=np.float64)
+    sigma_z = np.asarray(stats["sigma_z"], dtype=np.float64)
+    raw_goals = np.asarray(labeled["goals"], dtype=np.float64) * sigma_z + mu_z
+    clipped = raw_goals.copy()
+    p_max = np.asarray(thresholds["P_max"], dtype=np.float64)
+    r_max = np.asarray(thresholds["R_max"], dtype=np.float64)
+    ratios = np.zeros((len(raw_goals), 17, 4), dtype=np.float64)
+    for arm in range(2):
+        pos_slice = slice(8 * arm, 8 * arm + 3)
+        rot_slice = slice(8 * arm + 3, 8 * arm + 6)
+        pos_norm = np.linalg.norm(raw_goals[..., pos_slice], axis=-1)
+        rot_norm = np.linalg.norm(raw_goals[..., rot_slice], axis=-1)
+        ratios[..., 2 * arm] = pos_norm / p_max[arm]
+        ratios[..., 2 * arm + 1] = rot_norm / r_max[arm]
+        pos_scale = np.minimum(1.0, p_max[arm] / np.maximum(pos_norm, 1e-300))
+        rot_scale = np.minimum(1.0, r_max[arm] / np.maximum(rot_norm, 1e-300))
+        clipped[..., pos_slice] *= pos_scale[..., None]
+        clipped[..., rot_slice] *= rot_scale[..., None]
+
+    slots = np.argmax(np.asarray(labeled["weights"], dtype=np.float64), axis=1)
+    rows = np.arange(len(slots))
+    rho = ratios[rows, slots].max(axis=1) if len(slots) else np.empty(0, dtype=np.float64)
+    weights = np.asarray(labeled["weights"], dtype=np.float64)
+    gbar_pre = np.einsum("bi,bid->bd", weights, raw_goals, optimize=True)
+    gbar_post = np.einsum("bi,bid->bd", weights, clipped, optimize=True)
+    best_raw = clipped[rows, slots] if len(slots) else np.empty((0, 16), dtype=np.float64)
+    best_motion = np.concatenate((best_raw[:, :6], best_raw[:, 8:14]), axis=1)
+    out = dict(labeled)
+    out["goals"] = ((clipped - mu_z) / sigma_z).astype(np.float32)
+    out["rho"] = rho
+    out["gbar_norm_preclip"] = np.linalg.norm(gbar_pre, axis=1)
+    out["gbar_norm_postclip"] = np.linalg.norm(gbar_post, axis=1)
+    out["best_motion"] = best_motion
+    return out
+
+
+def _cx_label_many(records, *, stats, pf_constants, table, graph_observations, thresholds):
+    keys = ("states", "zhat", "mprev", "valid", "goals", "weights", "energy", "map_slot",
+            "nearest_dist", "rho", "gbar_norm_preclip", "gbar_norm_postclip", "best_motion")
+    pieces = {key: [] for key in keys}
+    for start in range(0, len(records), LABEL_BLOCK):
+        block = records[start:start + LABEL_BLOCK]
+        labeled = _pm_teacher_batch(block, stats=stats, pf_constants=pf_constants, table=table,
+                                    graph_observations=graph_observations,
+                                    allow_nearest_replacement=False, use_full_E=True)
+        clipped = _cx_clip_labeled(labeled, stats, thresholds)
+        for key in keys:
+            pieces[key].append(np.asarray(clipped[key]))
+    shapes = {
+        "states": (0, 119), "zhat": (0, 16), "mprev": (0,), "valid": (0,),
+        "goals": (0, 17, 16), "weights": (0, 17), "energy": (0, 17),
+        "map_slot": (0,), "nearest_dist": (0,), "rho": (0,),
+        "gbar_norm_preclip": (0,), "gbar_norm_postclip": (0,), "best_motion": (0, 12),
+    }
+    return {key: (np.concatenate(value, axis=0) if value else np.empty(shapes[key]))
+            for key, value in pieces.items()}
+
+
+def _cx_cosine(left, right):
+    left = np.asarray(left, dtype=np.float64)
+    right = np.asarray(right, dtype=np.float64)
+    denom = np.linalg.norm(left, axis=1) * np.linalg.norm(right, axis=1)
+    result = np.zeros(len(left), dtype=np.float64)
+    good = denom > 0
+    result[good] = np.sum(left[good] * right[good], axis=1) / denom[good]
+    return np.clip(result, -1.0, 1.0)
+
+
+def make_cx_labels(thresholds=None):
+    import v21gf_transport as transport
+    import v21gf_transport_data as data
+    from v21gf_candidates import query_candidates
+    from v21gf_task import TRANSPORT, raw_state
+
+    started = time.perf_counter()
+    thresholds = (read_json(PM_CROSSING_R1 / "thresholds.json")
+                  if thresholds is None else thresholds)
+    stats = read_json(W_OUT / "constants.json")
+    pf_constants = read_json(W_OUT / "pf_constants.json")
+    kappa_t = float(pf_constants["kappa_T"])
+    tau = float(pf_constants["tau_T"])
+    table = transport.table_for(0)
+    graph_observations = data.array(data.graph_dir(0), "observations")
+    _directory, episodes = _cx_collection_episodes()
+    perturb_scale = float(read_json(TRK_PATH / "constants.json")["perturb_scale"])
+
+    failed_episode_count = sum(not episode["success"] for episode in episodes)
+    departure_points = []
+    crossing_by_key = {}
+    for episode in episodes:
+        records = episode["records"]
+        if not records:
+            continue
+        observations = np.stack([record["observation"] for record in records])
+        query = data.normalize(raw_state(TRANSPORT, observations), stats, "T")
+        queried = query_candidates(query, table, tau, kappa_t)
+        graph_inside = np.asarray(queried.E_size > 0, dtype=bool)
+        for index, record in enumerate(records):
+            record["graph_inside"] = bool(graph_inside[index])
+            record["nearest_dist"] = float(queried.nearest_dist[index])
+        if episode["success"]:
+            continue
+        departures = []
+        for index, inside in enumerate(graph_inside):
+            if not inside:
+                continue
+            future = graph_inside[index + 1:min(index + 4, len(graph_inside))]
+            if not np.any(future):
+                departures.append(index)
+        departure_points.extend((episode["seed"], index) for index in departures)
+        selected = set()
+        for departure in departures:
+            for index in range(max(0, departure - 3), departure + 1):
+                if graph_inside[index]:
+                    selected.add(index)
+        for index in sorted(selected):
+            record = records[index]
+            crossing_by_key[(record["seed"], record["frame"], record["decision"])] = record
+
+    crossing = list(crossing_by_key.values())
+    original = _cx_label_many(crossing, stats=stats, pf_constants=pf_constants, table=table,
+                              graph_observations=graph_observations, thresholds=thresholds)
+    crossing_count = len(crossing)
+    base_valid = np.asarray(original["valid"], dtype=bool)
+    dist_score = kappa_t * np.asarray([record["nearest_dist"] for record in crossing], dtype=np.float64)
+    pass_distance = dist_score <= float(thresholds["D_max"])
+    pass_rho = np.asarray(original["rho"], dtype=np.float64) <= 3.0
+
+    perturb_for_test = {}
+    cosine_by_variant = []
+    for variant in range(1, 5):
+        perturbed = _cx_perturb_records(crossing, variant, stats=stats, perturb_scale=perturb_scale)
+        labeled = _cx_label_many(perturbed, stats=stats, pf_constants=pf_constants, table=table,
+                                 graph_observations=graph_observations, thresholds=thresholds)
+        perturb_for_test[variant] = labeled
+        cosine = _cx_cosine(original["best_motion"], labeled["best_motion"])
+        cosine[~np.asarray(labeled["valid"], dtype=bool)] = 0.0
+        cosine_by_variant.append(cosine)
+    cosine_mean = np.mean(np.stack(cosine_by_variant), axis=0) if crossing_count else np.empty(0)
+    pass_perturb = cosine_mean >= 0.8
+    pass_all = base_valid & pass_distance & pass_rho & pass_perturb
+    passed_indices = np.flatnonzero(pass_all)
+    passed_records = [crossing[int(index)] for index in passed_indices]
+
+    row_values = {name: [] for name in
+                  ("states", "zhat", "mprev", "goals", "weights", "energy", "source", "rho")}
+    map_slot_rows = []
+
+    def append_rows(records_for_rows, labeled_rows, variant):
+        valid_rows = np.flatnonzero(np.asarray(labeled_rows["valid"], dtype=bool))
+        for local in valid_rows:
+            record = records_for_rows[int(local)]
+            row_values["states"].append(labeled_rows["states"][local])
+            row_values["zhat"].append(labeled_rows["zhat"][local])
+            row_values["mprev"].append(labeled_rows["mprev"][local])
+            row_values["goals"].append(labeled_rows["goals"][local])
+            row_values["weights"].append(labeled_rows["weights"][local])
+            row_values["energy"].append(labeled_rows["energy"][local])
+            row_values["source"].append((record["seed"], record["frame"], record["decision"], variant))
+            row_values["rho"].append(labeled_rows["rho"][local])
+            map_slot_rows.append(bool(labeled_rows["map_slot"][local]))
+
+    if len(passed_indices):
+        base_passed = {key: np.asarray(value)[passed_indices] for key, value in original.items()}
+        append_rows(passed_records, base_passed, 0)
+        for variant in range(1, 5):
+            variant_rows = {key: np.asarray(value)[passed_indices]
+                            for key, value in perturb_for_test[variant].items()}
+            variant_records = _cx_perturb_records(
+                crossing, variant, stats=stats, perturb_scale=perturb_scale)
+            append_rows([variant_records[int(index)] for index in passed_indices], variant_rows, variant)
+        for variant in range(5, 9):
+            perturbed = _cx_perturb_records(passed_records, variant, stats=stats,
+                perturb_scale=perturb_scale)
+            labeled = _cx_label_many(perturbed, stats=stats, pf_constants=pf_constants, table=table,
+                                     graph_observations=graph_observations, thresholds=thresholds)
+            append_rows(perturbed, labeled, variant)
+
+    def array(name, dtype, shape):
+        values = row_values[name]
+        return np.asarray(values, dtype=dtype).reshape(shape)
+
+    arrays = {
+        "states": array("states", np.float32, (-1, 119)),
+        "zhat": array("zhat", np.float32, (-1, 16)),
+        "mprev": array("mprev", np.uint8, (-1,)),
+        "valid": np.ones(len(row_values["source"]), dtype=bool),
+        "goals": array("goals", np.float32, (-1, 17, 16)),
+        "weights": array("weights", np.float32, (-1, 17)),
+        "energy": array("energy", np.float32, (-1, 17)),
+        "source": array("source", np.int32, (-1, 4)),
+        "rho": array("rho", np.float32, (-1,)),
+    }
+    directory = PM_CROSSING_R1 / "labels"
+    directory.mkdir(parents=True, exist_ok=True)
+    array_hashes = {}
+    for name, values in arrays.items():
+        path = directory / f"{name}.npy"
+        temporary = path.with_suffix(".npy.tmp")
+        with temporary.open("wb") as stream:
+            np.save(stream, values, allow_pickle=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+        array_hashes[name] = sha(path)
+
+    passed = np.flatnonzero(pass_all)
+    summary = {
+        "failed_episode_count": int(failed_episode_count),
+        "departure_point_count": int(len(departure_points)),
+        "crossing_state_count": int(crossing_count),
+        "stability_pass_counts": {
+            "distance": int(np.count_nonzero(pass_distance)), "rho": int(np.count_nonzero(pass_rho)),
+            "perturbation": int(np.count_nonzero(pass_perturb)), "all": int(np.count_nonzero(pass_all)),
+        },
+        "training_row_count": int(len(arrays["valid"])),
+        "passed_states": {
+            "kappa_d_min_p50": float(np.percentile(dist_score[passed], 50)) if len(passed) else None,
+            "rho_p50_p90": np.percentile(original["rho"][passed], [50, 90]).tolist() if len(passed) else None,
+            "gbar_norm_preclip_p50": float(np.percentile(original["gbar_norm_preclip"][passed], 50))
+                if len(passed) else None,
+            "gbar_norm_postclip_p50": float(np.percentile(original["gbar_norm_postclip"][passed], 50))
+                if len(passed) else None,
+            "perturbation_cosine_mean_p50": float(np.percentile(cosine_mean[passed], 50)) if len(passed) else None,
+        },
+        "map_slot_fraction": float(np.mean(map_slot_rows)) if map_slot_rows else None,
+        "thresholds": thresholds,
+        "array_sha256": array_hashes,
+        "arrays": {name: str(directory / f"{name}.npy") for name in arrays},
+        "seconds": time.perf_counter() - started,
+    }
+    write_json(directory / "summary.json", summary)
+    return summary
+
+
+def train_cx():
+    import flax.serialization as serial
+    import jax
+    import jax.numpy as jnp
+    import optax
+    from agents.dqc import DQCAgent
+
+    started = time.perf_counter()
+    output = PM_CROSSING_R1 / "flow"
+    output.mkdir(parents=True, exist_ok=True)
+    global_start, global_end = 100000, 120000
+    fields = ("states", "zhat", "mprev", "goals", "weights")
+    offline = {name: np.load(PM_LABELS / f"{name}.npy", mmap_mode="r", allow_pickle=False)
+               for name in (*fields, "valid")}
+    online_dir = PM_CROSSING_R1 / "labels"
+    online_data = {name: np.load(online_dir / f"{name}.npy", mmap_mode="r", allow_pickle=False)
+                   for name in (*fields, "valid")}
+    offline_rows = np.flatnonzero(offline["valid"])
+    online_rows = np.flatnonzero(online_data["valid"])
+    n_off, n_on = len(offline_rows), len(online_rows)
+    fraction = min(0.25, 50.0 * n_on / (FLOW_BATCH * 20000)) if n_on else 0.0
+    n_online_batch = max(1, int(round(FLOW_BATCH * fraction))) if n_on else 0
+    if n_on == 0:
+        result = {"status": "not_trained_no_online_rows", "steps": 0, "N_on": 0,
+            "N_off": int(n_off), "f": fraction, "n_on": 0,
+            "actual_online_fraction": 0.0, "online_row_average_reuse": 0.0,
+            "seconds": time.perf_counter() - started, "devices": [str(d) for d in jax.devices()]}
+        write_json(output / "summary.json", result)
+        return result
+    if n_off == 0:
+        raise RuntimeError("crossing flow has no valid offline rows")
+
+    model, params_template = _flow_model()
+    optimizer = optax.scale_by_adam()
+    state_template = (params_template, params_template, optimizer.init(params_template), jax.random.PRNGKey(0))
+    params, ema, opt_state, key = serial.from_bytes(
+        state_template, (PM_FLOW / "training_state.msgpack").read_bytes())
+
+    @jax.jit
+    def update(params, ema, opt_state, key, global_step, condition, goal_target):
+        key, kt, ke = jax.random.split(key, 3)
+        times = DQCAgent.sample_adaln_flow_times(kt, FLOW_BATCH)
+        noise = jax.random.normal(ke, goal_target.shape)
+        mixed = (1.0 - times) * noise + times * goal_target
+
+        def objective(current):
+            prediction = model.apply({"params": current}, condition, actions=mixed, times=times)
+            return jnp.mean((prediction - (goal_target - noise)) ** 2)
+
+        loss, grad = jax.value_and_grad(objective)(params)
+        updates, opt_state = optimizer.update(grad, opt_state, params)
+        params = optax.apply_updates(params, jax.tree.map(lambda value: -pf.PEAK_LR * 0.1 * value, updates))
+        decay = DQCAgent.ema_decay(global_step)
+        ema = jax.tree.map(lambda old, new: decay * old + (1.0 - decay) * new, ema, params)
+        return params, ema, opt_state, key, loss
+
+    rng = np.random.default_rng(1)
+    sampled_online = 0
+    sampled_map = 0
+    mse_history = []
+    row_ids = np.arange(FLOW_BATCH)
+    for local_step in range(20000):
+        offline_count = FLOW_BATCH - n_online_batch
+        offline_selected = rng.choice(offline_rows, size=offline_count, replace=True)
+        online_selected = rng.choice(online_rows, size=n_online_batch, replace=True)
+        batch = {}
+        for name in fields:
+            values = np.empty((FLOW_BATCH, *offline[name].shape[1:]), dtype=offline[name].dtype)
+            values[:offline_count] = offline[name][offline_selected]
+            values[offline_count:] = online_data[name][online_selected]
+            batch[name] = values
+        sampled_online += n_online_batch
+        cdf = np.cumsum(np.asarray(batch["weights"], dtype=np.float64), axis=1)
+        draw = rng.random(FLOW_BATCH)[:, None] * cdf[:, -1:]
+        slots = np.count_nonzero(cdf <= draw, axis=1)
+        if np.any(slots >= 17):
+            raise RuntimeError("categorical target slot out of range")
+        sampled_map += int(np.count_nonzero(slots == 16))
+        goal_target = np.asarray(batch["goals"][row_ids, slots], dtype=np.float32)
+        condition = np.concatenate((np.asarray(batch["states"], dtype=np.float32),
+            np.asarray(batch["mprev"][:, None] * batch["zhat"], dtype=np.float32),
+            np.asarray(batch["mprev"][:, None], dtype=np.float32)), axis=1)
+        params, ema, opt_state, key, loss = update(
+            params, ema, opt_state, key, np.int32(global_start + local_step), condition, goal_target)
+        completed_steps = local_step + 1
+        if completed_steps % 5000 == 0:
+            mse = float(loss)
+            mse_history.append({"step": global_start + completed_steps, "mse": mse})
+            print(f"CX_F step={completed_steps}/20000 global={global_start + completed_steps} "
+                  f"mse={mse:.8g}", flush=True)
+
+    ema_path = output / f"ema_{global_end}.msgpack"
+    checkpoint_sha = _save_tree(ema_path, ema)
+    _save_tree(output / "training_state.msgpack", (params, ema, opt_state, key))
+    result = {"steps": 20000, "global_step_start": global_start, "global_step_end": global_end,
+        "learning_rate": pf.PEAK_LR * 0.1, "seconds": time.perf_counter() - started,
+        "mse_every_5000": mse_history, "ema_sha256": checkpoint_sha,
+        "training_state_sha256": sha(output / "training_state.msgpack"),
+        "N_on": n_on, "N_off": n_off, "f": fraction, "n_on": n_online_batch,
+        "actual_online_fraction": sampled_online / (20000 * FLOW_BATCH),
+        "online_rows_sampled": sampled_online, "online_row_average_reuse": sampled_online / n_on,
+        "sampled_map_slot_fraction": sampled_map / (20000 * FLOW_BATCH),
+        "devices": [str(device) for device in jax.devices()]}
+    write_json(output / "summary.json", result)
+    return result
+
+
+def generate_pm_crossing_report():
+    lines = ["# Graph Critic v2.1pm crossing-state fine-tuning (round 1)", "",
+        f"HEAD: `{subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()}`",
+        "", "## 1. Fixed-seed results (1000–1049)", ""]
+    flow_summary_path = PM_CROSSING_R1 / "flow" / "summary.json"
+    label_summary_path = PM_CROSSING_R1 / "labels" / "summary.json"
+    eval_summary_path = PM_CROSSING_R1 / "eval" / "E" / "summary.json"
+    flow_summary = read_json(flow_summary_path) if flow_summary_path.is_file() else {}
+    label_summary = read_json(label_summary_path) if label_summary_path.is_file() else {}
+    eval_summary = read_json(eval_summary_path) if eval_summary_path.is_file() else {}
+
+    def score(summary):
+        if not summary:
+            return "건너뜀"
+        return f"{summary.get('successes', '—')}/50 ({_fmt(summary.get('success_length_p50'))})"
+
+    reference_rows = []
+    for variant, teacher, fallback_score in (
+            ("V1", "오프라인 행만·0.25", "14/50 (499.5)"),
+            ("V2", "온라인 포함·자연 비율", "16/50 (478)"),
+            ("V3", "오프라인 후보·자연 비율", "20/50 (495.5)")):
+        flow_path = PM_ABLATION_R1 / f"flow_{variant}" / "summary.json"
+        eval_path = PM_ABLATION_R1 / "eval" / variant / "summary.json"
+        ref_flow = read_json(flow_path) if flow_path.is_file() else {}
+        ref_eval = read_json(eval_path) if eval_path.is_file() else {}
+        target_fraction = ref_flow.get("online_batch_fraction_target", ref_flow.get("online_batch_fraction"))
+        actual_fraction = ref_flow.get("actual_online_fraction")
+        fraction_text = f"{_fmt(target_fraction)} / {_fmt(actual_fraction)}"
+        reference_rows.append((variant, teacher, fraction_text, ref_flow.get("N_on", "—"),
+                               _fmt(ref_flow.get("online_row_average_reuse")),
+                               score(ref_eval) if ref_eval else fallback_score))
+    online1_flow_path = _online2_round_dir(1, "flow") / "summary.json"
+    online1_eval_path = PM_ONLINE2 / "eval" / "E1" / "summary.json"
+    online1_flow = read_json(online1_flow_path) if online1_flow_path.is_file() else {}
+    online1_eval = read_json(online1_eval_path) if online1_eval_path.is_file() else {}
+    online1_target = online1_flow.get("online_batch_fraction", 0.25)
+    online1_actual = online1_flow.get("online_batch_fraction", 0.25)
+    rows = [("π₀", "오프라인 100k", "0 / 0", "0", "0", "26/50 (486.5)"),
+        *reference_rows,
+        ("기존 π₁", "온라인 포함·0.25", f"{_fmt(online1_target)} / {_fmt(online1_actual)}",
+         online1_flow.get("online_rows_cumulative", 2129),
+         _fmt(online1_flow.get("online_row_average_reuse")),
+         score(online1_eval) if online1_eval else "10/50 (526)"),
+        ("CX", "교차 상태", f"{_fmt(flow_summary.get('f'))} / {_fmt(flow_summary.get('actual_online_fraction'))}",
+         flow_summary.get("N_on", label_summary.get("training_row_count", "—")),
+         _fmt(flow_summary.get("online_row_average_reuse")), score(eval_summary))]
+    _table(lines, ("정책", "온라인 라벨", "f target / actual", "온라인 행 수", "평균 반복", "성공 (/50, 성공 길이 p50)"), rows)
+
+    lines.extend(("", "## 2. Label summary", ""))
+    stability = label_summary.get("stability_pass_counts", {})
+    passed = label_summary.get("passed_states", {})
+    thresholds = label_summary.get("thresholds", {})
+    _table(lines, ("항목", "값"), [
+        ("failed episodes", label_summary.get("failed_episode_count", "—")),
+        ("departure points", label_summary.get("departure_point_count", "—")),
+        ("crossing states", label_summary.get("crossing_state_count", "—")),
+        ("distance pass", stability.get("distance", "—")), ("rho pass", stability.get("rho", "—")),
+        ("perturbation pass", stability.get("perturbation", "—")), ("all pass", stability.get("all", "—")),
+        ("training rows", label_summary.get("training_row_count", "—")),
+        ("κd_min p50", _fmt(passed.get("kappa_d_min_p50"))),
+        ("rho p50/p90", passed.get("rho_p50_p90", "—")),
+        ("||Ḡ|| preclip p50", _fmt(passed.get("gbar_norm_preclip_p50"))),
+        ("||Ḡ|| postclip p50", _fmt(passed.get("gbar_norm_postclip_p50"))),
+        ("cosine mean p50", _fmt(passed.get("perturbation_cosine_mean_p50"))),
+        ("MAP slot fraction", _fmt(label_summary.get("map_slot_fraction"))),
+        ("P_max arm 0/1", thresholds.get("P_max", "—")),
+        ("R_max arm 0/1", thresholds.get("R_max", "—")),
+        ("D_max", _fmt(thresholds.get("D_max"))),
+        ("threshold sample counts", thresholds.get("sample_counts", "—")),
+    ])
+
+    lines.extend(("", "## 3. Decision diagnostics", ""))
+    _table(lines, ("stage", "frame", "decisions", "zbar outside old arm0", "zbar outside old arm1",
+        "coherence p50", "gripper sign-change arm0", "gripper sign-change arm1"), _decision_summary("CX_E"))
+    lines.extend(("", "### Progress reached ratio", ""))
+    episodes = _read_episodes("CX_E")
+    progress_rows = []
+    for success in (True, False):
+        selected = [episode for episode in episodes if bool(episode.get("success")) == success]
+        reached = []
+        for index in range(5):
+            count = sum(len(ep.get("progress_first_frame", [])) > index and
+                        ep["progress_first_frame"][index] is not None for ep in selected)
+            reached.append(_fmt(count / len(selected) if selected else None))
+        progress_rows.append(("success" if success else "failure", len(selected), *reached))
+    _table(lines, ("outcome", "episodes", "lid", "lift", "deliver", "payload_bin", "trash_bin"), progress_rows)
+
+    lines.extend(("", "## 4. Stage time and resources", ""))
+    stage_rows = []
+    for stage in CX_STAGES:
+        record = _get_record(stage)
+        eps = 50.0 / float(record["wall_time_seconds"]) if stage == "CX_E" and record.get("wall_time_seconds") else None
+        stage_rows.append((stage, record.get("status", "not_run"), record.get("exit_code", "—"),
+            _fmt(record.get("wall_time_seconds")), record.get("MemoryMax", "—"), record.get("W", "—"),
+            record.get("max_process_tree_PSS_bytes", "—"), record.get("max_process_tree_RSS_bytes", "—"),
+            _fmt(eps), record.get("GPU", "—")))
+    _table(lines, ("stage", "status", "exit", "wall s", "MemoryMax", "W", "max PSS", "max RSS",
+        "episodes/s", "GPU"), stage_rows)
+
+    lines.extend(("", "## Commits", ""))
+    commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline",
+        "origin/v2.1oc..HEAD"], text=True).splitlines()
+    lines.extend(f"- {commit}" for commit in commits)
+    lines.extend(("", "## push 명령", "",
+        "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc"))
+    PM_CX_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    PM_CX_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"report": str(PM_CX_REPORT), "sha256": sha(PM_CX_REPORT)}
+
+
 def _stage_dispatch(stage: str, workers: int):
     if stage == "PS_L":
         pf._enable_pd_x64()
@@ -2246,6 +2831,20 @@ def _stage_dispatch(stage: str, workers: int):
                       eval_dir=PM_ABLATION_R1 / "eval", stage_prefix="AB_E", eval_name=variant)
     if stage == "AB_report":
         return {"report": str(PM_AB_REPORT), "generated": generate_pm_ablation_report()}
+    if stage == "CX_L":
+        pf._enable_pd_x64()
+        thresholds = make_cx_thresholds()
+        return {"thresholds": thresholds, "labels": make_cx_labels(thresholds)}
+    if stage == "CX_F":
+        return train_cx()
+    if stage == "CX_E":
+        flow_summary = read_json(PM_CROSSING_R1 / "flow" / "summary.json")
+        if int(flow_summary.get("N_on", -1)) == 0:
+            return {"skipped": "N_on=0", "N_on": 0}
+        return run_ps(120000, workers, flow_dir=PM_CROSSING_R1 / "flow",
+                      eval_dir=PM_CROSSING_R1 / "eval", stage_prefix="CX", eval_name="E")
+    if stage == "CX_report":
+        return {"report": str(PM_CX_REPORT), "generated": generate_pm_crossing_report()}
     raise ValueError(stage)
 
 
@@ -2282,6 +2881,8 @@ def _run_cli_stage(stage: str):
             generate_pm_online2_fixed_seed_report()
         elif stage == "AB_report":
             generate_pm_ablation_report()
+        elif stage == "CX_report":
+            generate_pm_crossing_report()
         print(json.dumps({k: record[k] for k in ("stage", "status", "exit_code", "MemoryMax",
             "W", "wall_time_seconds", "max_process_tree_PSS_bytes", "max_process_tree_RSS_bytes", "GPU")},
             ensure_ascii=False), flush=True)
@@ -2329,7 +2930,7 @@ def _get_record(stage):
 
 def _read_episodes(stage):
     if stage.startswith(("ON_collect_", "ON2_collect_")) or stage in (
-            "ON_E4", "ON2_E4", *ON2_FIXED_EVALS) or stage.startswith("AB_E_"):
+            "ON_E4", "ON2_E4", *ON2_FIXED_EVALS, "CX_E") or stage.startswith("AB_E_"):
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
     if not (stage.startswith("PS_E_") or stage.startswith("PM_E_")):
         return []

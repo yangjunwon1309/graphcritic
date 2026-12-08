@@ -6247,10 +6247,10 @@ def _feas_diag_records(stats, pf_constants, table):
                 key = (collection_name, seed, int(index))
                 record["_g"] = True
                 record["_inside"] = bool(inside[index])
-                record["_crossing"] = key in crossing_local
+                record["_crossing"] = index in crossing_local
                 if episode["success"]:
                     grouped["A"].append(record)
-                elif key in crossing_local:
+                elif index in crossing_local:
                     grouped["C"].append(record)
                 else:
                     grouped["B"].append(record)
@@ -6647,9 +6647,10 @@ def generate_pm_feas_diag_report():
             lines.append("| " + " | ".join(str(record.get(key)) for key in (
                 "stage", "status", "exit_code", "MemoryMax", "wall_time_seconds",
                 "max_process_tree_PSS_bytes", "max_process_tree_RSS_bytes", "GPU")) + " |")
-    head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], text=True).strip()
-    title = subprocess.check_output(["git", "-C", str(ROOT), "log", "-1", "--format=%s"], text=True).strip()
-    lines.extend(("", "## Commits", "", f"- {head} {title}", "", "## push 명령", "",
+    commits = subprocess.check_output(
+        ["git", "-C", str(ROOT), "log", "--format=%h %s", "--grep=v2.1pm feasibility diagnostic"],
+        text=True).splitlines()
+    lines.extend(("", "## Commits", "", *[f"- {commit}" for commit in commits], "", "## push 명령", "",
         "QC/FQL/DQC: 변경 없음", "",
         "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc"))
     PM_FEAS_DIAG_REPORT.parent.mkdir(parents=True, exist_ok=True)

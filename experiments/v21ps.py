@@ -1686,7 +1686,7 @@ def make_pm_dagger2_labels(round_id: int):
         hashes[name] = sha(path)
 
     def percentile_pair(values):
-        return np.percentile(np.asarray(values, dtype=np.float64), [50, 90]).tolist() if values else None
+        return np.percentile(np.asarray(values, dtype=np.float64), [50, 90]).tolist() if len(values) else None
 
     distribution_out = {}
     for outcome, values in distribution.items():

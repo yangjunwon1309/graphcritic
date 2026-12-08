@@ -3562,7 +3562,11 @@ def _update_loss_group_arrays(label_directory: Path, label_round: int):
     return arrays, rows
 
 
-def _ensure_update_loss_sets(offline, offline_rows, online_groups):
+def _update_loss_prefix(chain: str, label_round: int) -> str:
+    return "r1" if int(label_round) == 1 else f"{chain}_r{int(label_round)}"
+
+
+def _ensure_update_loss_sets(chain, offline, offline_rows, online_groups):
     """Save the held-fixed row choices and FM noise/time draws used for loss curves."""
     path = PM_LONG300_UPDATE / "loss_sets.npz"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -3584,8 +3588,13 @@ def _ensure_update_loss_sets(offline, offline_rows, online_groups):
         raise RuntimeError("stored offline loss set does not match the valid labels")
 
     for label_round, arrays, valid_rows in online_groups:
-        prefix = f"r{label_round}"
+        prefix = _update_loss_prefix(chain, label_round)
+        legacy_prefix = f"r{label_round}"
         row_key = f"{prefix}_rows"
+        if row_key not in saved and chain == "lo" and label_round > 1 and \
+                f"{legacy_prefix}_rows" in saved:
+            row_key = f"{legacy_prefix}_rows"
+            prefix = legacy_prefix
         if row_key in saved:
             if not np.array_equal(saved[row_key], valid_rows):
                 raise RuntimeError(f"stored {prefix} loss rows do not match current valid labels")
@@ -3677,7 +3686,8 @@ def train_update(chain: str, round_id: int):
     n_online = sum(counts_by_round.values())
     if n_online < 128:
         raise RuntimeError(f"update training lacks cumulative online rows: {n_online}")
-    loss_sets_path, fixed_sets = _ensure_update_loss_sets(offline, offline_rows, online_groups)
+    loss_sets_path, fixed_sets = _ensure_update_loss_sets(
+        chain, offline, offline_rows, online_groups)
 
     model, params_template = _flow_model()
     optimizer = optax.scale_by_adam()
@@ -3712,11 +3722,17 @@ def train_update(chain: str, round_id: int):
             if prefix == "offline":
                 arrays, rows = offline, fixed_sets["offline_rows"]
             else:
-                label_round = int(prefix[1:])
+                label_round = int(prefix.rsplit("r", 1)[1])
                 arrays = next(item[1] for item in online_groups if item[0] == label_round)
-                rows = fixed_sets[f"{prefix}_rows"]
-            refs.append((arrays, rows, fixed_sets[f"{prefix}_u"],
-                         fixed_sets[f"{prefix}_x0"], fixed_sets[f"{prefix}_t"]))
+            stored_prefix = prefix
+            if prefix != "offline" and f"{stored_prefix}_rows" not in fixed_sets and chain == "lo":
+                stored_prefix = f"r{label_round}"
+            if prefix == "offline":
+                rows = fixed_sets["offline_rows"]
+            else:
+                rows = fixed_sets[f"{stored_prefix}_rows"]
+            refs.append((arrays, rows, fixed_sets[f"{stored_prefix}_u"],
+                         fixed_sets[f"{stored_prefix}_x0"], fixed_sets[f"{stored_prefix}_t"]))
         return refs
 
     loss_history = []
@@ -3725,11 +3741,13 @@ def train_update(chain: str, round_id: int):
                 "L_off": _evaluate_update_fixed_loss(model, ema, fixed_refs(("offline",)), fixed_sets)}
         if round_id > 1:
             item["L_on_prev"] = _evaluate_update_fixed_loss(
-                model, ema, fixed_refs(tuple(f"r{i}" for i in range(1, round_id))), fixed_sets)
+                model, ema,
+                fixed_refs(tuple(_update_loss_prefix(chain, i) for i in range(1, round_id))),
+                fixed_sets)
         else:
             item["L_on_prev"] = None
         item["L_on_new"] = _evaluate_update_fixed_loss(
-            model, ema, fixed_refs((f"r{round_id}",)), fixed_sets)
+            model, ema, fixed_refs((_update_loss_prefix(chain, round_id),)), fixed_sets)
         loss_history.append(item)
         print(f"LU_{chain}_F_{round_id} loss step={completed_steps}/20000 "
               f"L_off={item['L_off']:.8g} L_on_prev={item['L_on_prev'] if item['L_on_prev'] is not None else '—'} "

@@ -36,6 +36,7 @@ PM_ONLINE = PS / "online"
 PM_ON_REPORT = ROOT / "docs/reports/v2.1pm_online.md"
 PM_ONLINE2 = PS / "online2"
 PM_ON2_REPORT = ROOT / "docs/reports/v2.1pm_online2.md"
+PM_ON2_FIXED_REPORT = ROOT / "docs/reports/v2.1pm_online2_fixed_seed.md"
 SEEDS = tuple(range(1000, 1050))
 E_STEPS = (25000, 50000, 75000, 100000)
 LABEL_BLOCK = 4096
@@ -55,7 +56,9 @@ ON2_STAGES = tuple(
     stage for round_id in range(1, 5) for stage in (
         *((f"ON2_collect_{round_id}", f"ON2_graph_{round_id}", f"ON2_table_{round_id}")
           if round_id >= 2 else ()),
-        f"ON2_L_{round_id}", f"ON2_F_{round_id}")) + ("ON2_E4", "ON2_report")
+        f"ON2_L_{round_id}", f"ON2_F_{round_id}")) + (
+            "ON2_E4", "ON2_report", "ON2_E1", "ON2_E2", "ON2_E3", "ON2_evalcmp_report")
+ON2_FIXED_EVALS = ("ON2_E1", "ON2_E2", "ON2_E3")
 STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES)
 
 sys.path[:0] = [str(ROOT), str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"),
@@ -134,10 +137,12 @@ def output_path(stage: str) -> Path:
         return PM_ONLINE2 / f"round_{int(stage.removeprefix('ON2_L_'))}" / "labels"
     if stage.startswith("ON2_F_"):
         return PM_ONLINE2 / f"round_{int(stage.removeprefix('ON2_F_'))}" / "flow"
-    if stage == "ON2_E4":
-        return PM_ONLINE2 / "eval" / "E4"
+    if stage == "ON2_E4" or stage in ON2_FIXED_EVALS:
+        return PM_ONLINE2 / "eval" / stage.removeprefix("ON2_")
     if stage == "ON2_report":
         return PM_ON2_REPORT
+    if stage == "ON2_evalcmp_report":
+        return PM_ON2_FIXED_REPORT
     raise ValueError(stage)
 
 
@@ -223,11 +228,13 @@ def artifacts_exist(stage: str) -> bool:
         step = 100000 + 20000 * int(stage.rsplit("_", 1)[1])
         return (directory / f"ema_{step}.msgpack").is_file() and \
             (directory / "training_state.msgpack").is_file() and (directory / "summary.json").is_file()
-    if stage == "ON2_E4":
+    if stage == "ON2_E4" or stage in ON2_FIXED_EVALS:
         directory = output_path(stage)
         return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
     if stage == "ON2_report":
         return PM_ON2_REPORT.is_file()
+    if stage == "ON2_evalcmp_report":
+        return False
     return False
 
 
@@ -2063,8 +2070,17 @@ def _stage_dispatch(stage: str, workers: int):
         flow_dir = _online2_round_dir(4, "flow")
         return run_ps(180000, workers, flow_dir=flow_dir,
                       eval_dir=PM_ONLINE2 / "eval", stage_prefix="ON2", eval_name="E4")
+    if stage in ON2_FIXED_EVALS:
+        round_id = int(stage[-1])
+        flow_dir = _online2_round_dir(round_id, "flow")
+        return run_ps(100000 + 20000 * round_id, workers, flow_dir=flow_dir,
+                      eval_dir=PM_ONLINE2 / "eval", stage_prefix="ON2",
+                      eval_name=f"E{round_id}")
     if stage == "ON2_report":
         return {"report": str(PM_ON2_REPORT), "generated": generate_pm_online2_report()}
+    if stage == "ON2_evalcmp_report":
+        return {"report": str(PM_ON2_FIXED_REPORT),
+                "generated": generate_pm_online2_fixed_seed_report()}
     raise ValueError(stage)
 
 
@@ -2097,6 +2113,8 @@ def _run_cli_stage(stage: str):
                                 watcher, started)
         if stage == "ON2_report":
             generate_pm_online2_report()
+        elif stage == "ON2_evalcmp_report":
+            generate_pm_online2_fixed_seed_report()
         print(json.dumps({k: record[k] for k in ("stage", "status", "exit_code", "MemoryMax",
             "W", "wall_time_seconds", "max_process_tree_PSS_bytes", "max_process_tree_RSS_bytes", "GPU")},
             ensure_ascii=False), flush=True)
@@ -2143,7 +2161,8 @@ def _get_record(stage):
 
 
 def _read_episodes(stage):
-    if stage.startswith(("ON_collect_", "ON2_collect_")) or stage in ("ON_E4", "ON2_E4"):
+    if stage.startswith(("ON_collect_", "ON2_collect_")) or stage in (
+            "ON_E4", "ON2_E4", *ON2_FIXED_EVALS):
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
     if not (stage.startswith("PS_E_") or stage.startswith("PM_E_")):
         return []
@@ -2511,6 +2530,95 @@ def generate_pm_online2_report():
     PM_ON2_REPORT.parent.mkdir(parents=True, exist_ok=True)
     PM_ON2_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {"report": str(PM_ON2_REPORT), "sha256": sha(PM_ON2_REPORT)}
+
+
+def generate_pm_online2_fixed_seed_report():
+    import v21gf_transport_online as online
+
+    lines = ["# Graph Critic v2.1pm 온라인 2 — π₁–π₃ 고정 seed 평가", "",
+        f"HEAD: `{subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()}`",
+        "", "## 1. 고정 seed 비교", ""]
+
+    def summary_for(stage):
+        path = output_path(stage) / "summary.json"
+        return read_json(path) if path.is_file() else {}
+
+    def score(summary):
+        if not summary:
+            return "—"
+        return f"{summary.get('successes', '—')}/50 ({_fmt(summary.get('success_length_p50'))})"
+
+    collection1 = online.collection_dir(1) / "summary.json"
+    collection1_summary = read_json(collection1) if collection1.is_file() else {}
+    rows = [("π₀", str((PM_FLOW / "ema_100000.msgpack").relative_to(ROOT)),
+             score(summary_for("PM_E_100000")),
+             f"{collection1_summary.get('successes', 19)}/50")]
+    for round_id in (1, 2, 3):
+        eval_stage = f"ON2_E{round_id}"
+        collection_summary_path = online.collection_dir(round_id + 1) / "summary.json"
+        collection_summary = (read_json(collection_summary_path)
+                              if collection_summary_path.is_file() else {})
+        flow_path = _online2_round_dir(round_id, "flow") / f"ema_{100000 + 20000 * round_id}.msgpack"
+        policy = {1: "π₁", 2: "π₂", 3: "π₃"}[round_id]
+        rows.append((policy, str(flow_path.relative_to(ROOT)),
+            score(summary_for(eval_stage)),
+            f"{collection_summary.get('successes', '—')}/50"))
+    rows.append(("π₄", str((_online2_round_dir(4, "flow") / "ema_180000.msgpack").relative_to(ROOT)),
+                 score(summary_for("ON2_E4")), "—"))
+    _table(lines, ("정책", "flow 파일", "고정 seed 성공 (/50, 성공 길이 p50)", "수집 seed 성공 (/50)"), rows)
+
+    lines.extend(("", "### 참조값", ""))
+    _table(lines, ("기준", "성공 (/50)"), [
+        ("오프라인 PM 25k", "10/50"),
+        ("오프라인 PM 50k", "20/50"),
+        ("오프라인 PM 75k", "16/50"),
+        ("온라인 1 E4", "7/50"),
+    ])
+
+    lines.extend(("", "## 2. 결정 진단", ""))
+    diagnostics = []
+    for stage in ON2_FIXED_EVALS:
+        diagnostics.extend(_decision_summary(stage))
+    _table(lines, ("stage", "frame", "decisions", "zbar outside old arm0", "zbar outside old arm1",
+        "coherence p50", "gripper sign-change arm0", "gripper sign-change arm1"), diagnostics)
+
+    lines.extend(("", "### 진행 단계 도달 비율", ""))
+    progress_names = ("lid", "lift", "deliver", "payload_bin", "trash_bin")
+    progress_rows = []
+    for stage in ON2_FIXED_EVALS:
+        episodes = _read_episodes(stage)
+        for success in (True, False):
+            selected = [episode for episode in episodes if bool(episode.get("success")) == success]
+            reached = []
+            for index in range(5):
+                count = sum(len(ep.get("progress_first_frame", [])) > index and
+                            ep["progress_first_frame"][index] is not None for ep in selected)
+                reached.append(_fmt(count / len(selected) if selected else None))
+            progress_rows.append((stage, "success" if success else "failure", len(selected), *reached))
+    _table(lines, ("stage", "outcome", "episodes", *progress_names), progress_rows)
+
+    lines.extend(("", "## 3. 단계별 시간 및 자원", ""))
+    stage_rows = []
+    for stage in (*ON2_FIXED_EVALS, "ON2_evalcmp_report"):
+        record = _get_record(stage)
+        eps = (50.0 / float(record["wall_time_seconds"])
+               if stage in ON2_FIXED_EVALS and record.get("wall_time_seconds") else None)
+        stage_rows.append((stage, record.get("status", "not_run"), record.get("exit_code", "—"),
+            _fmt(record.get("wall_time_seconds")), record.get("MemoryMax", "—"), record.get("W", "—"),
+            record.get("max_process_tree_PSS_bytes", "—"), record.get("max_process_tree_RSS_bytes", "—"),
+            _fmt(eps), record.get("GPU", "—")))
+    _table(lines, ("stage", "status", "exit", "wall s", "MemoryMax", "W", "max PSS", "max RSS",
+        "episodes/s", "GPU"), stage_rows)
+
+    lines.extend(("", "## 4. 커밋 목록", ""))
+    commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline",
+        "origin/v2.1oc..HEAD"], text=True).splitlines()
+    lines.extend(f"- {commit}" for commit in commits)
+    lines.extend(("", "## push 명령", "",
+        "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc"))
+    PM_ON2_FIXED_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    PM_ON2_FIXED_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"report": str(PM_ON2_FIXED_REPORT), "sha256": sha(PM_ON2_FIXED_REPORT)}
 
 
 def generate_report():

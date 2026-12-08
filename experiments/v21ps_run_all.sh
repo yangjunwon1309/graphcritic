@@ -15,7 +15,8 @@ STAGES=(PS_L PS_F PS_E_25000 PS_E_50000 PS_E_75000 PS_E_100000 PS_report \
         ON2_L_1 ON2_F_1 \
         ON2_collect_2 ON2_graph_2 ON2_table_2 ON2_L_2 ON2_F_2 \
         ON2_collect_3 ON2_graph_3 ON2_table_3 ON2_L_3 ON2_F_3 \
-        ON2_collect_4 ON2_graph_4 ON2_table_4 ON2_L_4 ON2_F_4 ON2_E4 ON2_report)
+        ON2_collect_4 ON2_graph_4 ON2_table_4 ON2_L_4 ON2_F_4 ON2_E4 ON2_report \
+        ON2_E1 ON2_E2 ON2_E3 ON2_evalcmp_report)
 
 cd "$ROOT"
 
@@ -185,7 +186,13 @@ artifact_present() {
         ON2_E4)
             [[ -f "$PS_DIR/online2/eval/E4/episodes.jsonl" && -f "$PS_DIR/online2/eval/E4/summary.json" ]]
             ;;
+        ON2_E1|ON2_E2|ON2_E3)
+            local eval_name="${stage#ON2_}"
+            [[ -f "$PS_DIR/online2/eval/$eval_name/episodes.jsonl" && \
+               -f "$PS_DIR/online2/eval/$eval_name/summary.json" ]]
+            ;;
         ON2_report) [[ -f "$ROOT/docs/reports/v2.1pm_online2.md" ]] ;;
+        ON2_evalcmp_report) return 1 ;;
         *) return 1 ;;
     esac
 }
@@ -220,6 +227,7 @@ prerequisites() {
         ON2_L_*) local round_id="${1#ON2_L_}"; echo "ON2_table_$round_id" ;;
         ON2_F_*) local round_id="${1#ON2_F_}"; echo "ON2_L_$round_id"; echo "ON2_F_$((round_id-1))" ;;
         ON2_E4) echo ON2_F_4 ;;
+        ON2_E1|ON2_E2|ON2_E3) local round_id="${1#ON2_E}"; echo "ON2_F_$round_id" ;;
         *) : ;;
     esac
 }
@@ -234,7 +242,8 @@ memory_max_bytes() {
 workers_for() {
     local stage="$1" memory="$2"
     if [[ "$stage" == PS_E_* || "$stage" == PM_E_* || "$stage" == ON_collect_* || \
-          "$stage" == ON_E4 || "$stage" == ON2_collect_* || "$stage" == ON2_E4 ]]; then
+          "$stage" == ON_E4 || "$stage" == ON2_collect_* || "$stage" == ON2_E4 || \
+          "$stage" == ON2_E1 || "$stage" == ON2_E2 || "$stage" == ON2_E3 ]]; then
         awk -v m="$memory" 'BEGIN {w=int(0.8*m/1200000000); if(w<1) w=1; if(w>13) w=13; print w}'
     else
         echo 1
@@ -277,7 +286,8 @@ run_attempt() {
     echo "$stage: MemoryMax=$memory W=$workers log=$log"
     if [[ "$stage" == PM_L || "$stage" == PM_F || "$stage" == PM_E_* || \
           "$stage" == ON_collect_* || "$stage" == ON_L_* || "$stage" == ON_F_* || "$stage" == ON_E4 || \
-          "$stage" == ON2_collect_* || "$stage" == ON2_L_* || "$stage" == ON2_F_* || "$stage" == ON2_E4 ]]; then
+          "$stage" == ON2_collect_* || "$stage" == ON2_L_* || "$stage" == ON2_F_* || \
+          "$stage" == ON2_E4 || "$stage" == ON2_E1 || "$stage" == ON2_E2 || "$stage" == ON2_E3 ]]; then
         {
             echo "[$stage] GPU preflight: nvidia-smi"
             nvidia-smi

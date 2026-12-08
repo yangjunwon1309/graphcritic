@@ -66,6 +66,9 @@ PM_AUG_PROGRESS = ROOT / "docs/reports/v2.1pm_aug2_progress.md"
 PM_POST = PS / "post"
 PM_POST_REPORT = ROOT / "docs/reports/v2.1pm_post.md"
 PM_POST_PROGRESS = ROOT / "docs/reports/v2.1pm_post_progress.md"
+PM_POST_VALUE = PM_POST / "V"
+PM_POST_VALUE_REPORT = ROOT / "docs/reports/v2.1pm_post_value.md"
+PM_POST_VALUE_PROGRESS = ROOT / "docs/reports/v2.1pm_post_value_progress.md"
 SEEDS = tuple(range(1000, 1050))
 E_STEPS = (25000, 50000, 75000, 100000)
 LABEL_BLOCK = 4096
@@ -121,9 +124,14 @@ PP_M_STAGES = ("PP_M_collect_2", "PP_M_CX_L_2", "PP_M_F_2",
                "PP_M_E_2_s1", "PP_M_E_2_s2")
 PP_STAGES = ("PP_avg_r1", *PP_R1_EVALS, "PP_alpha", "PP_avg_ex2", *PP_EX2_EVALS,
              *PP_W_STAGES, *PP_M_STAGES, "PP_report")
+PV_R1_EVALS = ("PV_E_r1_s1", "PV_E_r1_s2")
+PV_EX2_EVALS = ("PV_E_ex2_s1", "PV_E_ex2_s2")
+PV_E2_EVALS = ("PV_E_2_s1", "PV_E_2_s2")
+PV_STAGES = (*PV_R1_EVALS, *PV_EX2_EVALS, "PV_collect_2", "PV_CX_L_2", "PV_F_2",
+             *PV_E2_EVALS, "PV_report")
 STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES, *AB_STAGES,
           *CX_STAGES, *CX2_STAGES, *LG_STAGES, *LR_ALL_STAGES, *LU_STAGES,
-          *AUG_STAGES, *PP_STAGES)
+          *AUG_STAGES, *PP_STAGES, *PV_STAGES)
 
 sys.path[:0] = [str(ROOT), str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"),
                 str(ROOT / "third_party/fql"), str(ROOT / "experiments")]
@@ -323,6 +331,19 @@ def output_path(stage: str) -> Path:
         return PM_POST / "eval" / f"M_r2_{stage.rsplit('_', 1)[1]}"
     if stage == "PP_report":
         return PM_POST_REPORT
+    if stage.startswith("PV_E_"):
+        name = stage.removeprefix("PV_E_")
+        if name.startswith("2_"):
+            name = "r2_" + name.removeprefix("2_")
+        return PM_POST / "eval" / f"V_{name}"
+    if stage == "PV_collect_2":
+        return PM_POST_VALUE / "round_2" / "collection"
+    if stage == "PV_CX_L_2":
+        return PM_POST_VALUE / "round_2" / "cx_labels"
+    if stage == "PV_F_2":
+        return PM_POST_VALUE / "round_2" / "flow"
+    if stage == "PV_report":
+        return PM_POST_VALUE_REPORT
     raise ValueError(stage)
 
 
@@ -597,6 +618,25 @@ def artifacts_exist(stage: str) -> bool:
         directory = output_path(stage)
         return (directory / "ema_340000.msgpack").is_file() and (directory / "average.json").is_file()
     if stage == "PP_report":
+        return PM_POST_REPORT.is_file() and PM_POST_PROGRESS.is_file()
+    if stage.startswith("PV_E_"):
+        directory = output_path(stage)
+        return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
+    if stage == "PV_collect_2":
+        directory = output_path(stage)
+        return all((directory / f"{seed}.npz").is_file() for seed in range(2050, 2100)) and all(
+            (directory / name).is_file() for name in
+            ("episodes.jsonl", "meta_pre.json", "meta_post.json", "summary.json"))
+    if stage == "PV_CX_L_2":
+        directory = output_path(stage)
+        return all((directory / f"{name}.npy").is_file() for name in
+            ("states", "zhat", "mprev", "valid", "goals", "weights", "energy", "source", "rho")) and \
+            (directory / "summary.json").is_file()
+    if stage == "PV_F_2":
+        directory = output_path(stage)
+        return (directory / "ema_340000.msgpack").is_file() and \
+            (directory / "training_state.msgpack").is_file() and (directory / "summary.json").is_file()
+    if stage == "PV_report":
         return False
     return False
 
@@ -1477,7 +1517,8 @@ def train_pm_long():
     return result
 
 
-def _load_flow_predictor(step: int, flow_dir: Path = FLOW, samples: int = 1):
+def _load_flow_predictor(step: int, flow_dir: Path = FLOW, samples: int = 1,
+                         return_all: bool = False):
     import flax.serialization as serial
     import jax
     import jax.numpy as jnp
@@ -1526,6 +1567,8 @@ def _load_flow_predictor(step: int, flow_dir: Path = FLOW, samples: int = 1):
                              for sample_key in keys])
         predictions = np.asarray(sample_many(jnp.asarray(condition, dtype=jnp.float32), initial),
                                  dtype=np.float32)
+        if return_all:
+            return predictions
         distances = np.linalg.norm(predictions.astype(np.float64)[:, None, :] -
                                    predictions.astype(np.float64)[None, :, :], axis=2)
         medoid_index = int(np.argmin(np.sum(distances, axis=1)))
@@ -1534,6 +1577,87 @@ def _load_flow_predictor(step: int, flow_dir: Path = FLOW, samples: int = 1):
         return predictions[medoid_index], {"medoid_index": medoid_index, "sample_spread": spread}
 
     return predict
+
+
+def validate_pv_inputs():
+    required = (
+        PM_LONG300_FT_B1 / "ema_320000.msgpack",
+        PM_LONG300_ONLINE / "round_2/flow/ema_340000.msgpack",
+        PM_LONG300_FT_B1 / "training_state.msgpack",
+        PM_LONG300_CX_ROOT,
+        PM_LABELS,
+        W_OUT / "pf_constants.json",
+    )
+    missing = [str(path) for path in required if not path.exists()]
+    if missing:
+        raise FileNotFoundError("v2.1pm post-value missing inputs: " + ", ".join(missing))
+    return {"present": [str(path) for path in required], "missing": []}
+
+
+class ValueSelector:
+    """Choose one of K flow samples by the offline candidate energy."""
+
+    def __init__(self):
+        import v21gf_transport as transport
+        import v21gf_transport_data as data
+        from v21gf_candidates import query_candidates
+        from v21gf_task import TRANSPORT, goal, raw_state
+
+        self.data = data
+        self.query_candidates = query_candidates
+        self.spec = TRANSPORT
+        self.goal = goal
+        self.raw_state = raw_state
+        self.stats = read_json(W_OUT / "constants.json")
+        pf_constants = read_json(W_OUT / "pf_constants.json")
+        self.kappa_t = float(pf_constants["kappa_T"])
+        self.tau = float(pf_constants["tau_T"])
+        self.kappa_z = float(pf_constants["kappa_z"])
+        self.table = transport.table_for(0)
+        self.graph_observations = data.array(data.graph_dir(0), "observations")
+
+    def select(self, current, closed, zhat, m, Z, seed, decision):
+        from v21gf_task import goal, raw_state
+
+        current = np.asarray(current, dtype=np.float64)
+        closed = np.asarray(closed, dtype=bool)
+        zhat = np.asarray(zhat, dtype=np.float64).reshape(16)
+        samples = np.asarray(Z, dtype=np.float32)
+        if samples.ndim != 2 or samples.shape[1] != 16:
+            raise ValueError(f"value selector expects Z[K,16], got {samples.shape}")
+        q = self.data.normalize(raw_state(self.spec, current[None, :]), self.stats, "T")
+        result = self.query_candidates(q, self.table, self.tau, self.kappa_t)
+        mask = np.asarray(result.in_E[0], dtype=bool)
+        e_size = int(np.count_nonzero(mask))
+        if e_size == 0:
+            return 0, {"E_size": 0, "fallback": True, "value_index": 0}
+
+        positions = np.asarray(result.idx16[0, mask], dtype=np.int64)
+        successors = self.table.cand_succ_index[positions]
+        current_batch = np.repeat(current[None, :], e_size, axis=0)
+        closed_batch = np.repeat(closed[None, :], e_size, axis=0)
+        zc_raw = goal(self.spec, current_batch, self.graph_observations[successors],
+                      closed_batch, reference_distance=0.10)[0]
+        zc = self.data.normalize(zc_raw, self.stats, "z").astype(np.float64)
+        ebar = np.asarray(result.energy16[0, mask], dtype=np.float64) + \
+            float(m) * self.kappa_z * np.linalg.norm(zc - zhat[None, :], axis=1)
+        sample_goal_dist = np.linalg.norm(samples.astype(np.float64)[:, None, :] -
+                                          zc[None, :, :], axis=2)
+        scores = np.min(ebar[None, :] + self.kappa_z * sample_goal_dist, axis=1)
+        shifted = scores - np.min(scores)
+        probabilities = np.exp(-shifted / 1.0)
+        probabilities /= np.sum(probabilities)
+        u = np.random.default_rng([int(seed), int(decision)]).random()
+        selected = min(int(np.searchsorted(np.cumsum(probabilities), u, side="right")),
+                       len(probabilities) - 1)
+        return selected, {
+            "E_size": e_size,
+            "fallback": False,
+            "value_index": selected,
+            "S_range": float(np.max(scores) - np.min(scores)),
+            "p_max": float(np.max(probabilities)),
+            "argmin_S": int(np.argmin(scores)),
+        }
 
 
 def _read_jsonl(path: Path):
@@ -1554,7 +1678,8 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
            stage_prefix: str = "PS", collect_round: int | None = None,
            eval_name: str | None = None, collection_output_dir: Path | None = None,
            seed_ids: tuple[int, ...] | None = None,
-           eval_output_directory: Path | None = None, flow_samples: int = 1):
+           eval_output_directory: Path | None = None, flow_samples: int = 1,
+           flow_select: str = "medoid"):
     import v21gf_transport_data as data
     import v21gf_transport_online as online
     import v21gf_transport_learning as inverse_learning
@@ -1585,7 +1710,15 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
     remaining = sorted(set(seeds) - {int(episode["seed"]) for episode in episodes})
     stats = read_json(W_OUT / "constants.json")
     flow_samples = int(flow_samples)
-    flow = _load_flow_predictor(step, flow_dir, samples=flow_samples)
+    flow_select = str(flow_select)
+    if flow_select not in ("medoid", "value"):
+        raise ValueError(f"unknown flow sample selection: {flow_select}")
+    value_selection = flow_samples > 1 and flow_select == "value"
+    if flow_select == "value" and flow_samples <= 1:
+        raise ValueError("value selection requires flow_samples > 1")
+    input_check = validate_pv_inputs() if value_selection else None
+    flow = _load_flow_predictor(step, flow_dir, samples=flow_samples, return_all=value_selection)
+    selector = ValueSelector() if value_selection else None
     predict = inverse_learning.inverse_predictor(0, clip=True)
     ranges = read_json(W_OUT / "gates/z_ranges.json")["old"]
     z_low, z_high = np.asarray(ranges["low"], np.float64), np.asarray(ranges["high"], np.float64)
@@ -1626,6 +1759,19 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
                 sample_info = None
                 if flow_samples == 1:
                     zbar = sampled
+                elif value_selection:
+                    samples = np.asarray(sampled, dtype=np.float32)
+                    value_index, value_info = selector.select(
+                        current, closed, zhat, m, samples, seed, int(decision))
+                    zbar = samples[value_index]
+                    sample_info = {
+                        "value_index": int(value_index),
+                        "value_E_size": int(value_info["E_size"]),
+                        "value_fallback": bool(value_info["fallback"]),
+                        "value_S_range": value_info.get("S_range"),
+                        "value_p_max": value_info.get("p_max"),
+                        "value_argmin_S": value_info.get("argmin_S"),
+                    }
                 else:
                     zbar, sample_info = sampled
                 inverse_input = np.concatenate((np.asarray(condition_state, np.float32), zbar), axis=0)[None, :]
@@ -1677,7 +1823,29 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
         "flow_samples": flow_samples,
         "devices": [str(d) for d in __import__("jax").devices()],
         "failed_checks": []})
-    if flow_samples > 1:
+    if value_selection:
+        summary["flow_select"] = flow_select
+        decisions = [decision for episode in episodes for decision in episode.get("decisions", [])
+                     if decision.get("value_index") is not None]
+        fallback = [bool(decision.get("value_fallback")) for decision in decisions]
+        index_zero = [int(decision.get("value_index", -1)) == 0 for decision in decisions]
+        e_size = [int(decision["value_E_size"]) for decision in decisions
+                  if decision.get("value_E_size") is not None]
+        s_range = [float(decision["value_S_range"]) for decision in decisions
+                   if decision.get("value_S_range") is not None]
+        p_max = [float(decision["value_p_max"]) for decision in decisions
+                 if decision.get("value_p_max") is not None]
+        summary.update({
+            "value_fallback_fraction": float(np.mean(fallback)) if fallback else None,
+            "value_index_zero_fraction": float(np.mean(index_zero)) if index_zero else None,
+            "value_E_size_p50": float(np.percentile(e_size, 50)) if e_size else None,
+            "value_S_range_p50_p90": [float(value) for value in np.percentile(s_range, [50, 90])]
+                if s_range else [None, None],
+            "value_p_max_p50": float(np.percentile(p_max, 50)) if p_max else None,
+            "value_decision_count": len(decisions),
+            "input_check": input_check,
+        })
+    elif flow_samples > 1:
         decisions = [decision for episode in episodes for decision in episode.get("decisions", [])
                      if decision.get("medoid_index") is not None and
                      decision.get("sample_spread") is not None]
@@ -1879,33 +2047,45 @@ def collect_pm_long300_round(round_id: int, workers: int):
 
 
 def collect_post_round2(chain: str, workers: int):
-    """Collect post-processing round two with either weighted flow or medoid flow."""
+    """Collect post-processing round two with weighted, medoid, or value flow."""
     chain = str(chain)
-    if chain not in ("W", "M"):
+    if chain not in ("W", "M", "V"):
         raise ValueError(f"unknown post-processing chain: {chain}")
+    flow_select = "medoid"
     if chain == "W":
         alpha = float(read_json(PM_POST / "alpha.json")["alpha_star"])
         weight_name = "r1_w050" if alpha == 0.5 else "r1_w075"
         flow_dir, flow_samples = PM_POST / "weights" / weight_name, 1
+        directory = PM_POST / chain / "round_2" / "collection"
+    elif chain == "V":
+        flow_dir, flow_samples, flow_select = PM_LONG300_FT_B1, 8, "value"
+        directory = PM_POST_VALUE / "round_2" / "collection"
     else:
         flow_dir, flow_samples = PM_LONG300_FT_B1, 8
+        directory = PM_POST / chain / "round_2" / "collection"
     flow_step = 320000
     flow_path = flow_dir / f"ema_{flow_step}.msgpack"
-    directory = PM_POST / chain / "round_2" / "collection"
     seed_list = list(range(2050, 2100))
     attempts = []
     for attempt in range(1, 4):
         if directory.exists():
             shutil.rmtree(directory)
         directory.mkdir(parents=True, exist_ok=True)
-        write_json(directory / "meta_pre.json", {
+        meta_pre = {
             "chain": chain, "round": 2, "seed_list": seed_list,
             "flow_path": str(flow_path), "flow_sha256": sha(flow_path),
-            "flow_step": flow_step, "flow_samples": flow_samples})
+            "flow_step": flow_step, "flow_samples": flow_samples}
+        if chain == "V":
+            meta_pre["flow_select"] = flow_select
+        write_json(directory / "meta_pre.json", meta_pre)
         try:
+            run_kwargs = {}
+            if chain == "V":
+                run_kwargs["flow_select"] = flow_select
             result = run_ps(flow_step, workers, flow_dir=flow_dir, collect_round=2,
-                stage_prefix=f"PP_{chain}", collection_output_dir=directory,
-                flow_samples=flow_samples)
+                stage_prefix=("PV" if chain == "V" else f"PP_{chain}"),
+                collection_output_dir=directory,
+                flow_samples=flow_samples, **run_kwargs)
             write_json(directory / "meta_post.json", {
                 "episodes": int(result.get("episodes", 0)),
                 "success_count": int(result.get("successes", 0)),
@@ -1914,6 +2094,8 @@ def collect_post_round2(chain: str, workers: int):
                 "attempt_errors": attempts, "flow_sha256": sha(flow_path),
                 "flow_step": flow_step, "flow_samples": flow_samples,
                 "flow_path": str(flow_path), "seed_list": seed_list})
+            if chain == "V":
+                result["flow_select"] = flow_select
             write_json(directory / "summary.json", result)
             return result
         except MemoryLimitExceeded:
@@ -1921,7 +2103,8 @@ def collect_post_round2(chain: str, workers: int):
         except BaseException as exc:
             attempts.append({"attempt": attempt, "type": type(exc).__name__,
                 "message": str(exc), "traceback": traceback.format_exc()})
-            write_json(LOGS / f"PP_{chain}_collect_2.retry_{attempt}.json", attempts[-1])
+            write_json(LOGS / f"{('PV' if chain == 'V' else 'PP_' + chain)}_collect_2.retry_{attempt}.json",
+                       attempts[-1])
             if attempt == 3:
                 raise
     raise RuntimeError("unreachable post-processing collection retry state")
@@ -5189,6 +5372,31 @@ def _append_post_progress(name: str, seed_name: str, summary: dict):
     return line
 
 
+def _append_pv_progress(name: str, seed_name: str, summary: dict):
+    spread = summary.get("value_S_range_p50_p90", [None, None])
+    line = (f"[{name}, {seed_name}] 성공 {summary.get('successes', '—')}/50 "
+            f"(성공 길이 p50 {_fmt(summary.get('success_length_p50'))}), "
+            f"fallback {_fmt(summary.get('value_fallback_fraction'))}, "
+            f"value_index==0 {_fmt(summary.get('value_index_zero_fraction'))}, "
+            f"S_range p50 {_fmt(spread[0] if spread else None)}")
+    PM_POST_VALUE_PROGRESS.parent.mkdir(parents=True, exist_ok=True)
+    lines = (PM_POST_VALUE_PROGRESS.read_text(encoding="utf-8").splitlines()
+             if PM_POST_VALUE_PROGRESS.is_file() else
+             ["# Graph Critic v2.1pm post-value progress", ""])
+    prefix = f"[{name}, {seed_name}]"
+    for index, old in enumerate(lines):
+        if old.startswith(prefix):
+            lines[index] = line
+            break
+    else:
+        lines.append(line)
+    temporary = PM_POST_VALUE_PROGRESS.with_suffix(".md.tmp")
+    temporary.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    temporary.replace(PM_POST_VALUE_PROGRESS)
+    print(line, flush=True)
+    return line
+
+
 def generate_pm_post_report():
     def load(path):
         return read_json(path) if Path(path).is_file() else {}
@@ -5347,6 +5555,140 @@ def generate_pm_post_report():
     PM_POST_REPORT.parent.mkdir(parents=True, exist_ok=True)
     PM_POST_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {"report": str(PM_POST_REPORT), "sha256": sha(PM_POST_REPORT)}
+
+
+def generate_pm_post_value_report():
+    def load(path):
+        path = Path(path)
+        return read_json(path) if path.is_file() else {}
+
+    def summary_for(stage):
+        return load(output_path(stage) / "summary.json")
+
+    def successes(summary):
+        return int(summary.get("successes", 0)) if summary else 0
+
+    def success_text(summary, with_length=False):
+        if not summary:
+            return "—"
+        count = summary.get("successes", "—")
+        if with_length:
+            return f"{count}/50 ({_fmt(summary.get('success_length_p50'))})"
+        return f"{count}/50"
+
+    def total_diff(summary, baseline):
+        if not summary:
+            return "—"
+        return successes(summary) - int(baseline)
+
+    lines = ["# Graph Critic v2.1pm post-value softmax selection", "",
+        f"HEAD: `{subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()}`",
+        "", "## 1. Fixed-seed success", ""]
+    policy_rows = []
+    for label, base1, base2, value1, value2, medoid_total in (
+        ("π₁", "32/50 (543)", 32, "PV_E_r1_s1", "PV_E_r1_s2", 54),
+        ("existing π₂", "34/50 (550)", 31, "PV_E_ex2_s1", "PV_E_ex2_s2", 63),
+        ("round-2 π₂", "34/50 (550)", 31, "PV_E_2_s1", "PV_E_2_s2", 55),
+    ):
+        one, two = summary_for(value1), summary_for(value2)
+        total = successes(one) + successes(two) if one and two else None
+        baseline_total = int(base1.split("/", 1)[0]) + int(base2)
+        policy_rows.append((label, base1, f"{base2}/50", f"{baseline_total}/100",
+            success_text(one, True), success_text(two), f"{total}/100" if total is not None else "—",
+            total - baseline_total if total is not None else "—", medoid_total))
+    _table(lines, ("policy", "no post s1 (/50, p50)", "no post s2 (/50)", "no post total (/100)",
+        "V s1 (/50, p50)", "V s2 (/50)", "V total (/100)", "V−no post", "medoid total"), policy_rows)
+
+    lines.extend(("", "## 2. Value-selection diagnostics", ""))
+    diagnostic_stages = (*PV_R1_EVALS, *PV_EX2_EVALS, "PV_collect_2", *PV_E2_EVALS)
+    value_rows = []
+    for stage in diagnostic_stages:
+        summary = (load(output_path(stage) / "summary.json") if stage == "PV_collect_2"
+                   else summary_for(stage))
+        s_range = summary.get("value_S_range_p50_p90", [None, None])
+        value_rows.append((stage, summary.get("value_fallback_fraction", "—"),
+            summary.get("value_index_zero_fraction", "—"), summary.get("value_E_size_p50", "—"),
+            _fmt(s_range[0] if s_range else None),
+            _fmt(s_range[1] if len(s_range) > 1 else None),
+            summary.get("value_p_max_p50", "—")))
+    _table(lines, ("stage", "fallback fraction", "index 0 fraction", "E_size p50",
+        "S_range p50", "S_range p90", "p_max p50"), value_rows)
+
+    lines.extend(("", "## 3. Round-2 collection, crossing labels, and fine-tuning", ""))
+    collection = load(PM_POST_VALUE / "round_2/collection/summary.json")
+    labels = load(PM_POST_VALUE / "round_2/cx_labels/summary.json")
+    training = load(PM_POST_VALUE / "round_2/flow/summary.json")
+    _table(lines, ("chain", "episodes", "successes", "env steps", "existing collection success"), [
+        ("V", collection.get("episodes", "—"), collection.get("successes", "—"),
+         collection.get("env_steps", "—"), "M chain 28/50; long300 chain 27/50")])
+    metrics = labels.get("crossing_state_metrics", {})
+    passed = labels.get("passed_states", {})
+    criteria = labels.get("criterion_counts", {})
+    label_row = [(2, labels.get("failed_episode_count", "—"),
+        labels.get("departure_point_count", "—"), labels.get("crossing_state_count", "—"),
+        criteria.get("perturbation_consistency_pass", "—"), labels.get("training_row_count", "—"),
+        _fmt(passed.get("kappa_d_min_p50")), passed.get("rho_p50_p90", "—"),
+        _fmt(passed.get("perturbation_cosine_mean_p50")), _fmt(labels.get("map_slot_fraction")))]
+    _table(lines, ("round", "failed episodes", "departures", "crossing states", "consistency pass",
+        "training rows", "κd_min p50", "ρ p50/p90", "cosine p50", "MAP slot fraction"), label_row)
+    _table(lines, ("round", "κd_min p10/p50/p90", "ρ p10/p50/p90", "cosine p10/p50/p90",
+        "accepted states", "same-episode candidates removed"), [(2,
+        metrics.get("kappa_T_d_min_p10_p50_p90", "—"), metrics.get("rho_p10_p50_p90", "—"),
+        metrics.get("perturbation_cosine_mean_p10_p50_p90", "—"),
+        criteria.get("accepted_crossing_states", "—"),
+        labels.get("same_episode_excluded_candidate_count", "—"))])
+    training_curve = ", ".join(f"{item.get('step')}:{_fmt(item.get('mse'))}"
+                                for item in training.get("mse_every_5000", []))
+    _table(lines, ("N_on by round", "N_on", "f", "actual online fraction", "online row average reuse",
+        "EMA SHA256", "MSE global step:value"), [(training.get("N_on_by_round", "—"),
+        training.get("N_on", "—"), _fmt(training.get("f")),
+        _fmt(training.get("actual_online_fraction")), _fmt(training.get("online_row_average_reuse")),
+        training.get("ema_sha256", "—"), training_curve)])
+
+    lines.extend(("", "## 4. Decision diagnostics and progress reached ratio", ""))
+    rollout_stages = (*PV_R1_EVALS, *PV_EX2_EVALS, "PV_collect_2", *PV_E2_EVALS)
+    diagnostics = []
+    for stage in rollout_stages:
+        diagnostics.extend(_decision_summary(stage))
+    _table(lines, ("stage", "frame", "decisions", "zbar outside old arm0", "zbar outside old arm1",
+        "coherence p50", "gripper sign-change arm0", "gripper sign-change arm1"), diagnostics)
+    progress_names = ("lid moved", "payload lifted", "payload delivered", "payload bin", "trash bin")
+    progress_rows = []
+    for stage in rollout_stages:
+        episodes = _read_episodes(stage)
+        for success in (True, False):
+            group = [episode for episode in episodes if bool(episode.get("success")) == success]
+            reached = [sum(len(ep.get("progress_first_frame", [])) > index and
+                            ep["progress_first_frame"][index] is not None for ep in group) / len(group)
+                       if group else None for index in range(5)]
+            progress_rows.append((stage, "success" if success else "failure", len(group),
+                                  *[_fmt(value) for value in reached]))
+    _table(lines, ("stage", "outcome", "episodes", *progress_names), progress_rows)
+
+    lines.extend(("", "## 5. Stage time and resources", ""))
+    stage_rows = []
+    for stage in PV_STAGES:
+        record = _get_record(stage)
+        is_rollout = stage.startswith("PV_E_") or stage == "PV_collect_2"
+        eps = (50.0 / float(record["wall_time_seconds"])
+               if is_rollout and record.get("wall_time_seconds") else None)
+        stage_rows.append((stage, record.get("status", "not_run"), record.get("exit_code", "—"),
+            _fmt(record.get("wall_time_seconds")), record.get("MemoryMax", "—"), record.get("W", "—"),
+            record.get("max_process_tree_PSS_bytes", "—"), record.get("max_process_tree_RSS_bytes", "—"),
+            _fmt(eps), record.get("GPU", "—")))
+    _table(lines, ("stage", "status", "exit", "wall s", "MemoryMax", "W", "max PSS", "max RSS",
+        "episodes/s", "GPU"), stage_rows)
+    lines.extend(("", "## Artifacts", "", f"- output: `{PM_POST_VALUE}`",
+        f"- evaluation output: `{PM_POST}/eval/V_*`", f"- progress: `{PM_POST_VALUE_PROGRESS}`",
+        "", "## Commits", ""))
+    commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline",
+        "origin/v2.1oc..HEAD"], text=True).splitlines()
+    lines.extend(f"- {item}" for item in commits)
+    lines.extend(("", "## push 명령", "",
+        "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc"))
+    PM_POST_VALUE_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    PM_POST_VALUE_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"report": str(PM_POST_VALUE_REPORT), "sha256": sha(PM_POST_VALUE_REPORT)}
 
 
 def generate_pm_aug_report():
@@ -6080,6 +6422,36 @@ def _stage_dispatch(stage: str, workers: int):
         return result
     if stage == "PP_report":
         return {"report": str(PM_POST_REPORT), "generated": generate_pm_post_report()}
+    if stage in PV_R1_EVALS or stage in PV_EX2_EVALS or stage in PV_E2_EVALS:
+        seed_name = stage.rsplit("_", 1)[1]
+        seeds = tuple(range(1000, 1050) if seed_name == "s1" else range(1050, 1100))
+        if stage in PV_R1_EVALS:
+            step, flow_dir = 320000, PM_LONG300_FT_B1
+        elif stage in PV_EX2_EVALS:
+            step, flow_dir = 340000, PM_LONG300_ONLINE / "round_2/flow"
+        else:
+            step, flow_dir = 340000, PM_POST_VALUE / "round_2/flow"
+        eval_name = stage.removeprefix("PV_")
+        result = run_ps(step, workers, flow_dir=flow_dir, stage_prefix="PV",
+            eval_name=eval_name, seed_ids=seeds, eval_output_directory=output_path(stage),
+            flow_samples=8, flow_select="value")
+        _append_pv_progress(stage, "1000–1049" if seed_name == "s1" else "1050–1099", result)
+        return result
+    if stage == "PV_collect_2":
+        return collect_post_round2("V", workers)
+    if stage == "PV_CX_L_2":
+        pf._enable_pd_x64()
+        import jax
+        labels = make_cx_labels(collection_directory=PM_POST_VALUE / "round_2/collection",
+            output_directory=PM_POST_VALUE / "round_2/cx_labels", perturb_seed_base=2)
+        return {"labels": labels, "devices": [str(device) for device in jax.devices()]}
+    if stage == "PV_F_2":
+        return train_annealed_round(2,
+            online_label_dirs=[PM_LONG300_CX_ROOT, PM_POST_VALUE / "round_2/cx_labels"],
+            output_dir=PM_POST_VALUE / "round_2/flow")
+    if stage == "PV_report":
+        return {"report": str(PM_POST_VALUE_REPORT),
+                "generated": generate_pm_post_value_report()}
     raise ValueError(stage)
 
 
@@ -6134,6 +6506,11 @@ def _run_cli_stage(stage: str):
             record["wall_time_seconds"] = float(time.perf_counter() - started)
             record.setdefault("result", {})["generated"] = generated
             write_json(result_path(stage), record)
+        elif stage == "PV_report":
+            generated = generate_pm_post_value_report()
+            record["wall_time_seconds"] = float(time.perf_counter() - started)
+            record.setdefault("result", {})["generated"] = generated
+            write_json(result_path(stage), record)
         print(json.dumps({k: record[k] for k in ("stage", "status", "exit_code", "MemoryMax",
             "W", "wall_time_seconds", "max_process_tree_PSS_bytes", "max_process_tree_RSS_bytes", "GPU")},
             ensure_ascii=False), flush=True)
@@ -6181,7 +6558,7 @@ def _get_record(stage):
 
 def _read_episodes(stage):
     if stage.startswith(("ON_collect_", "ON2_collect_", "AG_fail_collect_", "AG_all_collect_",
-                         "PP_W_collect_", "PP_M_collect_")) or stage in (
+                         "PP_W_collect_", "PP_M_collect_", "PV_collect_")) or stage in (
             "ON_E4", "ON2_E4", *ON2_FIXED_EVALS, "CX_E", "CX2_E") or stage.startswith("AB_E_"):
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
     if stage.startswith(("LG_E_", "LG_B")):
@@ -6190,7 +6567,7 @@ def _read_episodes(stage):
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
     if stage.startswith(("AG_fail_E_", "AG_all_E_")):
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
-    if stage.startswith(("PP_E_", "PP_W_E_", "PP_M_E_")):
+    if stage.startswith(("PP_E_", "PP_W_E_", "PP_M_E_", "PV_E_")):
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
     if stage.startswith("LU_") and "_E_" in stage:
         return _read_jsonl(output_path(stage) / "episodes.jsonl")

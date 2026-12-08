@@ -40,7 +40,9 @@ STAGES=(PS_L PS_F PS_E_25000 PS_E_50000 PS_E_75000 PS_E_100000 PS_report \
         PP_E_ex2_wsel_s1 PP_E_ex2_wsel_s2 PP_E_ex2_soup_s1 PP_E_ex2_soup_s2 \
         PP_E_ex2_med_s1 PP_E_ex2_med_s2 PP_W_collect_2 PP_W_CX_L_2 PP_W_F_2 \
         PP_W_avg_2 PP_W_E_2_s1 PP_W_E_2_s2 PP_M_collect_2 PP_M_CX_L_2 PP_M_F_2 \
-        PP_M_E_2_s1 PP_M_E_2_s2 PP_report)
+        PP_M_E_2_s1 PP_M_E_2_s2 PP_report \
+        PV_E_r1_s1 PV_E_r1_s2 PV_E_ex2_s1 PV_E_ex2_s2 PV_collect_2 PV_CX_L_2 PV_F_2 \
+        PV_E_2_s1 PV_E_2_s2 PV_report)
 
 cd "$ROOT"
 
@@ -490,7 +492,34 @@ artifact_present() {
             [[ -f "$PS_DIR/post/weights/W_r2_wsel/ema_340000.msgpack" && \
                -f "$PS_DIR/post/weights/W_r2_wsel/average.json" ]]
             ;;
-        PP_report) return 1 ;;
+        PP_report) [[ -f "$ROOT/docs/reports/v2.1pm_post.md" && \
+                      -f "$ROOT/docs/reports/v2.1pm_post_progress.md" ]] ;;
+        PV_E_*)
+            local tail="${stage#PV_E_}" name
+            if [[ "$tail" == 2_* ]]; then name="V_r2_${tail#2_}"; else name="V_$tail"; fi
+            local directory="$PS_DIR/post/eval/$name"
+            [[ -f "$directory/episodes.jsonl" && -f "$directory/summary.json" ]]
+            ;;
+        PV_collect_2)
+            local directory="$PS_DIR/post/V/round_2/collection"
+            [[ -f "$directory/episodes.jsonl" && -f "$directory/meta_pre.json" && \
+               -f "$directory/meta_post.json" && -f "$directory/summary.json" ]] || return 1
+            for ((seed=2050; seed<2100; seed++)); do [[ -f "$directory/$seed.npz" ]] || return 1; done
+            ;;
+        PV_CX_L_2)
+            local directory="$PS_DIR/post/V/round_2/cx_labels"
+            [[ -f "$directory/summary.json" && -f "$directory/states.npy" && \
+               -f "$directory/zhat.npy" && -f "$directory/mprev.npy" && \
+               -f "$directory/valid.npy" && -f "$directory/goals.npy" && \
+               -f "$directory/weights.npy" && -f "$directory/energy.npy" && \
+               -f "$directory/source.npy" && -f "$directory/rho.npy" ]]
+            ;;
+        PV_F_2)
+            local directory="$PS_DIR/post/V/round_2/flow"
+            [[ -f "$directory/summary.json" && -f "$directory/ema_340000.msgpack" && \
+               -f "$directory/training_state.msgpack" ]]
+            ;;
+        PV_report) return 1 ;;
         *) return 1 ;;
     esac
 }
@@ -599,6 +628,16 @@ prerequisites() {
             echo PP_W_E_2_s1; echo PP_W_E_2_s2
             echo PP_M_E_2_s1; echo PP_M_E_2_s2
             ;;
+        PV_E_r1_s1) echo PP_report ;;
+        PV_E_r1_s2) echo PV_E_r1_s1 ;;
+        PV_E_ex2_s1) echo PV_E_r1_s2 ;;
+        PV_E_ex2_s2) echo PV_E_ex2_s1 ;;
+        PV_collect_2) echo PV_E_ex2_s2 ;;
+        PV_CX_L_2) echo PV_collect_2 ;;
+        PV_F_2) echo PV_CX_L_2 ;;
+        PV_E_2_s1) echo PV_F_2 ;;
+        PV_E_2_s2) echo PV_E_2_s1 ;;
+        PV_report) : ;;
         *) : ;;
     esac
 }
@@ -620,7 +659,8 @@ workers_for() {
           "$stage" == LR_collect_* || "$stage" == LR_E_* || "$stage" == LS_E_* || \
           "$stage" == LU_*_collect_* || "$stage" == LU_*_E_* || \
           "$stage" == AG_*_collect_* || "$stage" == AG_*_E_* || \
-          "$stage" == PP_*_collect_* || "$stage" == PP_E_* || "$stage" == PP_*_E_* ]]; then
+          "$stage" == PP_*_collect_* || "$stage" == PP_E_* || "$stage" == PP_*_E_* || \
+          "$stage" == PV_collect_2 || "$stage" == PV_E_* ]]; then
         awk -v m="$memory" 'BEGIN {w=int(0.8*m/1200000000); if(w<1) w=1; if(w>13) w=13; print w}'
     else
         echo 1
@@ -666,7 +706,7 @@ run_attempt() {
     timestamp="$(date +%Y%m%d%H%M%S)"
     log="$LOGS/${stage}.attempt.${timestamp}.log"
     result="$(result_path "$stage")"
-    if [[ -f "$result" && "$stage" != PP_report ]]; then
+    if [[ -f "$result" && "$stage" != PP_report && "$stage" != PV_report ]]; then
         mv "$result" "$LOGS/${stage}.result.previous.${timestamp}.json"
     fi
     echo "$stage: MemoryMax=$memory W=$workers log=$log"
@@ -689,7 +729,8 @@ run_attempt() {
           "$stage" == PP_W_collect_2 || "$stage" == PP_M_collect_2 || \
           "$stage" == PP_W_CX_L_2 || "$stage" == PP_M_CX_L_2 || \
           "$stage" == PP_W_F_2 || "$stage" == PP_M_F_2 || \
-          "$stage" == PP_E_* || "$stage" == PP_W_E_2_* || "$stage" == PP_M_E_2_* ]]; then
+          "$stage" == PP_E_* || "$stage" == PP_W_E_2_* || "$stage" == PP_M_E_2_* || \
+          "$stage" == PV_E_* || "$stage" == PV_collect_2 || "$stage" == PV_CX_L_2 || "$stage" == PV_F_2 ]]; then
         {
             echo "[$stage] GPU preflight: nvidia-smi"
             nvidia-smi

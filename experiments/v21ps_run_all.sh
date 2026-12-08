@@ -18,7 +18,9 @@ STAGES=(PS_L PS_F PS_E_25000 PS_E_50000 PS_E_75000 PS_E_100000 PS_report \
         ON2_collect_4 ON2_graph_4 ON2_table_4 ON2_L_4 ON2_F_4 ON2_E4 ON2_report \
         ON2_E1 ON2_E2 ON2_E3 ON2_evalcmp_report \
         AB_L_off AB_F_V1 AB_F_V2 AB_F_V3 AB_E_V1 AB_E_V2 AB_E_V3 AB_report \
-        CX_L CX_F CX_E CX_report CX2_L CX2_F CX2_E CX2_report)
+        CX_L CX_F CX_E CX_report CX2_L CX2_F CX2_E CX2_report \
+        LG_F LG_E_50000 LG_E_100000 LG_E_150000 LG_E_200000 LG_E_250000 LG_E_300000 \
+        LG_collect LG_CX_L LG_B0_F LG_B1_F LG_B0_E LG_B1_E LG_report)
 
 cd "$ROOT"
 
@@ -253,6 +255,46 @@ artifact_present() {
             [[ -f "$directory/episodes.jsonl" && -f "$directory/summary.json" ]]
             ;;
         CX2_report) [[ -f "$ROOT/docs/reports/v2.1pm_crossing2_r1.md" ]] ;;
+        LG_F)
+            local directory="$PS_DIR/long300/flow"
+            [[ -f "$directory/summary.json" && -f "$directory/training_state.msgpack" ]] || return 1
+            for step in 50000 100000 150000 200000 250000 300000; do
+                [[ -f "$directory/ema_$step.msgpack" ]] || return 1
+            done
+            ;;
+        LG_E_*)
+            local step="${stage#LG_E_}" directory="$PS_DIR/long300/eval/E_${stage#LG_E_}"
+            [[ -f "$directory/episodes.jsonl" && -f "$directory/summary.json" ]]
+            ;;
+        LG_collect)
+            local directory="$PS_DIR/long300/collection_r1"
+            [[ -f "$directory/episodes.jsonl" && -f "$directory/meta_pre.json" && \
+               -f "$directory/meta_post.json" && -f "$directory/summary.json" ]] || return 1
+            for seed in {2000..2049}; do [[ -f "$directory/$seed.npz" ]] || return 1; done
+            ;;
+        LG_CX_L)
+            local directory="$PS_DIR/long300/cx_labels"
+            [[ -f "$directory/summary.json" && -f "$directory/states.npy" && \
+               -f "$directory/zhat.npy" && -f "$directory/mprev.npy" && \
+               -f "$directory/valid.npy" && -f "$directory/goals.npy" && \
+               -f "$directory/weights.npy" && -f "$directory/energy.npy" && \
+               -f "$directory/source.npy" && -f "$directory/rho.npy" ]]
+            ;;
+        LG_B0_F|LG_B1_F)
+            local variant="${stage#LG_}" directory
+            variant="${variant%_F}"
+            directory="$PS_DIR/long300/ft_$variant"
+            [[ -f "$directory/summary.json" ]] || return 1
+            if [[ "$(jq -r '.N_on // -1' "$directory/summary.json")" == 0 ]]; then return 0; fi
+            [[ -f "$directory/ema_320000.msgpack" && -f "$directory/training_state.msgpack" ]]
+            ;;
+        LG_B0_E|LG_B1_E)
+            local variant="${stage#LG_}" directory
+            variant="${variant%_E}"
+            directory="$PS_DIR/long300/eval_$variant"
+            [[ -f "$directory/episodes.jsonl" && -f "$directory/summary.json" ]]
+            ;;
+        LG_report) [[ -f "$ROOT/docs/reports/v2.1pm_long300.md" ]] ;;
         *) return 1 ;;
     esac
 }
@@ -266,6 +308,7 @@ is_completed() {
 
 prerequisites() {
     case "$1" in
+        LG_F) echo PM_L ;;
         PS_F|PM_F) [[ "$1" == PS_F ]] && echo PS_L || echo PM_L ;;
         PS_E_*) echo PS_F ;;
         PM_E_*) echo PM_F ;;
@@ -297,6 +340,13 @@ prerequisites() {
         CX2_L) echo ON_collect_1; echo CX_L ;;
         CX2_F) echo CX2_L; echo PM_F ;;
         CX2_E) echo CX2_F ;;
+        LG_E_*) echo LG_F ;;
+        LG_collect) echo LG_F ;;
+        LG_CX_L) echo LG_collect; echo CX_L ;;
+        LG_B0_F) echo LG_F ;;
+        LG_B1_F) echo LG_F; echo LG_CX_L ;;
+        LG_B0_E) echo LG_B0_F ;;
+        LG_B1_E) echo LG_B1_F ;;
         *) : ;;
     esac
 }
@@ -313,7 +363,8 @@ workers_for() {
     if [[ "$stage" == PS_E_* || "$stage" == PM_E_* || "$stage" == ON_collect_* || \
           "$stage" == ON_E4 || "$stage" == ON2_collect_* || "$stage" == ON2_E4 || \
           "$stage" == ON2_E1 || "$stage" == ON2_E2 || "$stage" == ON2_E3 || \
-          "$stage" == AB_E_* || "$stage" == CX_E || "$stage" == CX2_E ]]; then
+          "$stage" == AB_E_* || "$stage" == CX_E || "$stage" == CX2_E || \
+          "$stage" == LG_E_* || "$stage" == LG_collect || "$stage" == LG_B0_E || "$stage" == LG_B1_E ]]; then
         awk -v m="$memory" 'BEGIN {w=int(0.8*m/1200000000); if(w<1) w=1; if(w>13) w=13; print w}'
     else
         echo 1
@@ -369,7 +420,10 @@ run_attempt() {
           "$stage" == ON2_E4 || "$stage" == ON2_E1 || "$stage" == ON2_E2 || "$stage" == ON2_E3 || \
           "$stage" == AB_L_off || "$stage" == AB_F_* || "$stage" == AB_E_* || \
           "$stage" == CX_L || "$stage" == CX_F || "$stage" == CX_E || \
-          "$stage" == CX2_L || "$stage" == CX2_F || "$stage" == CX2_E ]]; then
+          "$stage" == CX2_L || "$stage" == CX2_F || "$stage" == CX2_E || \
+          "$stage" == LG_F || "$stage" == LG_collect || "$stage" == LG_CX_L || \
+          "$stage" == LG_B0_F || "$stage" == LG_B1_F || "$stage" == LG_E_* || \
+          "$stage" == LG_B0_E || "$stage" == LG_B1_E ]]; then
         {
             echo "[$stage] GPU preflight: nvidia-smi"
             nvidia-smi
@@ -437,6 +491,11 @@ for stage in "${STAGES[@]}"; do
     if [[ "$stage" == CX2_E && "$(jq -r '.N_on // -1' "$PS_DIR/crossing2_r1/flow/summary.json" 2>/dev/null)" == 0 ]]; then
         echo "$stage: skipped_prerequisite (CX2_F_N_on_zero)"
         "$PY" "$DRIVER" --record-skipped "$stage" "CX2_F_N_on_zero"
+        continue
+    fi
+    if [[ "$stage" == LG_B1_E && "$(jq -r '.N_on // -1' "$PS_DIR/long300/ft_B1/summary.json" 2>/dev/null)" == 0 ]]; then
+        echo "$stage: skipped_prerequisite (LG_B1_F_N_on_zero)"
+        "$PY" "$DRIVER" --record-skipped "$stage" "LG_B1_F_N_on_zero"
         continue
     fi
 

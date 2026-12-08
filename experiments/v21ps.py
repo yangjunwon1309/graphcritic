@@ -44,6 +44,16 @@ PM_CROSSING_R1 = PS / "crossing_r1"
 PM_CX_REPORT = ROOT / "docs/reports/v2.1pm_crossing_r1.md"
 PM_CROSSING2_R1 = PS / "crossing2_r1"
 PM_CX2_REPORT = ROOT / "docs/reports/v2.1pm_crossing2_r1.md"
+PM_LONG300 = PS / "long300"
+PM_LONG300_FLOW = PM_LONG300 / "flow"
+PM_LONG300_EVAL = PM_LONG300 / "eval"
+PM_LONG300_COLLECTION = PM_LONG300 / "collection_r1"
+PM_LONG300_CX_ROOT = PM_LONG300 / "cx_labels"
+PM_LONG300_FT_B0 = PM_LONG300 / "ft_B0"
+PM_LONG300_FT_B1 = PM_LONG300 / "ft_B1"
+PM_LONG300_EVAL_B0 = PM_LONG300 / "eval_B0"
+PM_LONG300_EVAL_B1 = PM_LONG300 / "eval_B1"
+PM_LONG_REPORT = ROOT / "docs/reports/v2.1pm_long300.md"
 SEEDS = tuple(range(1000, 1050))
 E_STEPS = (25000, 50000, 75000, 100000)
 LABEL_BLOCK = 4096
@@ -71,7 +81,11 @@ AB_STAGES = ("AB_L_off", *(f"AB_F_{variant}" for variant in AB_VARIANTS),
              *(f"AB_E_{variant}" for variant in AB_VARIANTS), "AB_report")
 CX_STAGES = ("CX_L", "CX_F", "CX_E", "CX_report")
 CX2_STAGES = ("CX2_L", "CX2_F", "CX2_E", "CX2_report")
-STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES, *AB_STAGES, *CX_STAGES, *CX2_STAGES)
+LG_STEPS = (50000, 100000, 150000, 200000, 250000, 300000)
+LG_STAGES = ("LG_F", *(f"LG_E_{step}" for step in LG_STEPS), "LG_collect",
+             "LG_CX_L", "LG_B0_F", "LG_B1_F", "LG_B0_E", "LG_B1_E", "LG_report")
+STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES, *AB_STAGES,
+          *CX_STAGES, *CX2_STAGES, *LG_STAGES)
 
 sys.path[:0] = [str(ROOT), str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"),
                 str(ROOT / "third_party/fql"), str(ROOT / "experiments")]
@@ -179,6 +193,24 @@ def output_path(stage: str) -> Path:
         return PM_CROSSING2_R1 / "eval" / "E"
     if stage == "CX2_report":
         return PM_CX2_REPORT
+    if stage == "LG_F":
+        return PM_LONG300_FLOW
+    if stage.startswith("LG_E_"):
+        return PM_LONG300_EVAL / f"E_{stage.removeprefix('LG_E_')}"
+    if stage == "LG_collect":
+        return PM_LONG300_COLLECTION
+    if stage == "LG_CX_L":
+        return PM_LONG300_CX_ROOT
+    if stage == "LG_B0_F":
+        return PM_LONG300_FT_B0
+    if stage == "LG_B1_F":
+        return PM_LONG300_FT_B1
+    if stage == "LG_B0_E":
+        return PM_LONG300_EVAL_B0
+    if stage == "LG_B1_E":
+        return PM_LONG300_EVAL_B1
+    if stage == "LG_report":
+        return PM_LONG_REPORT
     raise ValueError(stage)
 
 
@@ -319,6 +351,33 @@ def artifacts_exist(stage: str) -> bool:
         return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
     if stage == "CX2_report":
         return PM_CX2_REPORT.is_file()
+    if stage == "LG_F":
+        return all((PM_LONG300_FLOW / f"ema_{step}.msgpack").is_file() for step in LG_STEPS) and \
+            (PM_LONG300_FLOW / "training_state.msgpack").is_file() and \
+            (PM_LONG300_FLOW / "summary.json").is_file()
+    if stage.startswith("LG_E_"):
+        directory = output_path(stage)
+        return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
+    if stage == "LG_collect":
+        return all((PM_LONG300_COLLECTION / f"{seed}.npz").is_file() for seed in range(2000, 2050)) and all(
+            (PM_LONG300_COLLECTION / name).is_file() for name in
+            ("episodes.jsonl", "meta_pre.json", "meta_post.json", "summary.json"))
+    if stage == "LG_CX_L":
+        directory = output_path(stage)
+        return all((directory / f"{name}.npy").is_file() for name in
+            ("states", "zhat", "mprev", "valid", "goals", "weights", "energy", "source", "rho")) and \
+            (directory / "summary.json").is_file()
+    if stage in ("LG_B0_F", "LG_B1_F"):
+        directory = output_path(stage)
+        summary = directory / "summary.json"
+        return summary.is_file() and (read_json(summary).get("N_on") == 0 or
+            ((directory / "ema_320000.msgpack").is_file() and
+             (directory / "training_state.msgpack").is_file()))
+    if stage in ("LG_B0_E", "LG_B1_E"):
+        directory = output_path(stage)
+        return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
+    if stage == "LG_report":
+        return PM_LONG_REPORT.is_file()
     return False
 
 
@@ -1019,6 +1078,90 @@ def train_pm():
     return result
 
 
+def train_pm_long():
+    """Train the unified-energy flow from scratch for 300k offline steps."""
+    import jax
+    import jax.numpy as jnp
+    import optax
+    from agents.dqc import DQCAgent, actor_warmup_cosine_lr
+
+    total_steps = 300000
+    checkpoint_steps = 50000
+    started = time.perf_counter()
+    states = np.load(PM_LABELS / "states.npy", mmap_mode="r", allow_pickle=False)
+    zhat = np.load(PM_LABELS / "zhat.npy", mmap_mode="r", allow_pickle=False)
+    mprev = np.load(PM_LABELS / "mprev.npy", mmap_mode="r", allow_pickle=False)
+    goals = np.load(PM_LABELS / "goals.npy", mmap_mode="r", allow_pickle=False)
+    weights = np.load(PM_LABELS / "weights.npy", mmap_mode="r", allow_pickle=False)
+    valid = np.load(PM_LABELS / "valid.npy", mmap_mode="r", allow_pickle=False)
+    rows = np.flatnonzero(valid)
+    model, params = _flow_model()
+    optimizer = optax.scale_by_adam()
+    ema = params
+    opt_state = optimizer.init(params)
+    key = jax.random.PRNGKey(0)
+
+    @jax.jit
+    def update(params, ema, opt_state, key, step, condition, goal_target):
+        key, kt, ke = jax.random.split(key, 3)
+        times = DQCAgent.sample_adaln_flow_times(kt, FLOW_BATCH)
+        noise = jax.random.normal(ke, goal_target.shape)
+        mixed = (1.0 - times) * noise + times * goal_target
+
+        def objective(current):
+            prediction = model.apply({"params": current}, condition, actions=mixed, times=times)
+            return jnp.mean((prediction - (goal_target - noise)) ** 2)
+
+        loss, grad = jax.value_and_grad(objective)(params)
+        updates, opt_state = optimizer.update(grad, opt_state, params)
+        lr = actor_warmup_cosine_lr(step, total_steps=total_steps)
+        params = optax.apply_updates(params, jax.tree.map(lambda value: -lr * value, updates))
+        decay = DQCAgent.ema_decay(step)
+        ema = jax.tree.map(lambda old, new: decay * old + (1.0 - decay) * new, ema, params)
+        return params, ema, opt_state, key, loss
+
+    rng = np.random.default_rng(0)
+    checkpoints = {}
+    mse_history = []
+    map_slots_sampled = 0
+    sampled_slots = 0
+    for step in range(total_steps):
+        selected = rng.choice(rows, size=FLOW_BATCH)
+        cdf = np.cumsum(np.asarray(weights[selected], dtype=np.float64), axis=1)
+        draw = rng.random(FLOW_BATCH)[:, None] * cdf[:, -1:]
+        slot = np.count_nonzero(cdf <= draw, axis=1)
+        if np.any(slot >= 17):
+            raise RuntimeError(f"categorical target slot out of range: max={int(slot.max())}")
+        map_slots_sampled += int(np.count_nonzero(slot == 16))
+        sampled_slots += int(len(slot))
+        goal_target = np.asarray(goals[selected, slot], dtype=np.float32)
+        condition = np.concatenate((np.asarray(states[selected], np.float32),
+            np.asarray(mprev[selected, None] * zhat[selected], np.float32),
+            np.asarray(mprev[selected, None], np.float32)), axis=1)
+        params, ema, opt_state, key, loss = update(
+            params, ema, opt_state, key, np.int32(step), condition, goal_target)
+        completed_steps = step + 1
+        if completed_steps % 5000 == 0:
+            mse = float(loss)
+            mse_history.append({"step": completed_steps, "mse": mse})
+            print(f"LG_F step={completed_steps}/{total_steps} mse={mse:.8g}", flush=True)
+        if completed_steps % checkpoint_steps == 0:
+            path = PM_LONG300_FLOW / f"ema_{completed_steps}.msgpack"
+            checkpoints[str(completed_steps)] = _save_tree(path, ema)
+    _save_tree(PM_LONG300_FLOW / "training_state.msgpack", (params, ema, opt_state, key))
+    result = {"steps": total_steps, "training_rows": int(len(rows)),
+        "seconds": time.perf_counter() - started, "mse_every_5000": mse_history,
+        "checkpoints": checkpoints,
+        "training_state_sha256": sha(PM_LONG300_FLOW / "training_state.msgpack"),
+        "sampled_map_slot_fraction": map_slots_sampled / sampled_slots if sampled_slots else None,
+        "sampled_map_slots": map_slots_sampled, "sampled_target_slots": sampled_slots,
+        "xla_gpu_deterministic_ops": os.environ.get("XLA_FLAGS") == "--xla_gpu_deterministic_ops=true",
+        "xla_deterministic_flag_retry": os.environ.get("V21PS_DETERMINISTIC_FLAG_RETRIED") == "1",
+        "xla_flags": os.environ.get("XLA_FLAGS"), "devices": [str(d) for d in jax.devices()]}
+    write_json(PM_LONG300_FLOW / "summary.json", result)
+    return result
+
+
 def _load_flow_predictor(step: int, flow_dir: Path = FLOW):
     import flax.serialization as serial
     import jax
@@ -1062,7 +1205,7 @@ def _jsonl_append(path: Path, value):
 
 def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = EVAL,
            stage_prefix: str = "PS", collect_round: int | None = None,
-           eval_name: str | None = None):
+           eval_name: str | None = None, collection_output_dir: Path | None = None):
     import v21gf_transport_data as data
     import v21gf_transport_online as online
     import v21gf_transport_learning as inverse_learning
@@ -1073,7 +1216,8 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
 
     collecting = collect_round is not None
     if collecting:
-        directory = online.collection_dir(int(collect_round))
+        directory = (Path(collection_output_dir) if collection_output_dir is not None else
+                     online.collection_dir(int(collect_round)))
         seed_start = 2000 + 50 * (int(collect_round) - 1)
         collect_prefix = "ON" if stage_prefix == "PS" else stage_prefix
         stage_name = f"{collect_prefix}_collect_{collect_round}"
@@ -1271,6 +1415,41 @@ def collect_pm_online2_round(round_id: int, workers: int):
             if attempt == 3:
                 raise
     raise RuntimeError("unreachable online2 collection retry state")
+
+
+def collect_pm_long300(workers: int):
+    """Collect round 1 from the fixed 300k offline policy."""
+    flow_step = 300000
+    flow_path = PM_LONG300_FLOW / f"ema_{flow_step}.msgpack"
+    directory = PM_LONG300_COLLECTION
+    seed_list = list(range(2000, 2050))
+    attempts = []
+    for attempt in range(1, 4):
+        if directory.exists():
+            shutil.rmtree(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        write_json(directory / "meta_pre.json", {
+            "seed_list": seed_list, "flow_sha256": sha(flow_path), "flow_step": flow_step})
+        try:
+            result = run_ps(flow_step, workers, flow_dir=PM_LONG300_FLOW,
+                collect_round=1, stage_prefix="LG", collection_output_dir=directory)
+            write_json(directory / "meta_post.json", {
+                "episodes": int(result.get("episodes", 0)),
+                "success_count": int(result.get("successes", 0)),
+                "env_step_sum": int(result.get("env_steps", 0)), "retries": attempt})
+            result.update({"retries": attempt, "attempt_errors": attempts,
+                "flow_sha256": sha(flow_path), "flow_step": flow_step})
+            write_json(directory / "summary.json", result)
+            return result
+        except MemoryLimitExceeded:
+            raise
+        except BaseException as exc:
+            attempts.append({"attempt": attempt, "type": type(exc).__name__,
+                "message": str(exc), "traceback": traceback.format_exc()})
+            write_json(LOGS / f"LG_collect.retry_{attempt}.json", attempts[-1])
+            if attempt == 3:
+                raise
+    raise RuntimeError("unreachable long300 collection retry state")
 
 
 def augment_pm_graph(round_id: int):
@@ -2286,11 +2465,11 @@ def make_cx_thresholds():
     return thresholds
 
 
-def _cx_collection_episodes():
+def _cx_collection_episodes(collection_directory: Path | None = None):
     import v21gf_transport_online as online
     from v21gf_task import TRANSPORT, velocity
 
-    directory = online.collection_dir(1)
+    directory = Path(collection_directory) if collection_directory is not None else online.collection_dir(1)
     episodes = _read_jsonl(directory / "episodes.jsonl")
     result = []
     for episode in sorted(episodes, key=lambda item: int(item["seed"])):
@@ -2401,7 +2580,8 @@ def _cx_cosine(left, right):
     return np.clip(result, -1.0, 1.0)
 
 
-def make_cx_labels(thresholds=None):
+def make_cx_labels(thresholds=None, *, collection_directory: Path | None = None,
+                   output_directory: Path | None = None):
     import v21gf_transport as transport
     import v21gf_transport_data as data
     from v21gf_candidates import query_candidates
@@ -2416,7 +2596,7 @@ def make_cx_labels(thresholds=None):
     tau = float(pf_constants["tau_T"])
     table = transport.table_for(0)
     graph_observations = data.array(data.graph_dir(0), "observations")
-    _directory, episodes = _cx_collection_episodes()
+    _directory, episodes = _cx_collection_episodes(collection_directory)
     perturb_scale = float(read_json(TRK_PATH / "constants.json")["perturb_scale"])
 
     failed_episode_count = sum(not episode["success"] for episode in episodes)
@@ -2523,7 +2703,7 @@ def make_cx_labels(thresholds=None):
         "source": array("source", np.int32, (-1, 4)),
         "rho": array("rho", np.float32, (-1,)),
     }
-    directory = PM_CROSSING_R1 / "labels"
+    directory = (PM_CROSSING_R1 / "labels" if output_directory is None else Path(output_directory))
     directory.mkdir(parents=True, exist_ok=True)
     array_hashes = {}
     for name, values in arrays.items():
@@ -2904,6 +3084,276 @@ def train_cx2():
     return train_cx(PM_CROSSING2_R1, stage_name="CX2_F")
 
 
+def train_pm_annealed(variant: str):
+    """Fine-tune from 300k with a warmup/cosine schedule for the long300 run."""
+    import flax.serialization as serial
+    import jax
+    import jax.numpy as jnp
+    import optax
+    from agents.dqc import DQCAgent, actor_warmup_cosine_lr
+
+    variant = str(variant)
+    if variant not in ("B0", "B1"):
+        raise ValueError(f"unknown long300 fine-tuning variant: {variant}")
+    started = time.perf_counter()
+    output = PM_LONG300_FT_B0 if variant == "B0" else PM_LONG300_FT_B1
+    output.mkdir(parents=True, exist_ok=True)
+    global_start, global_end = 300000, 320000
+    fields = ("states", "zhat", "mprev", "goals", "weights")
+    offline = {name: np.load(PM_LABELS / f"{name}.npy", mmap_mode="r", allow_pickle=False)
+               for name in (*fields, "valid")}
+    offline_rows = np.flatnonzero(offline["valid"])
+    online_dir = PM_LONG300_CX_ROOT
+    if variant == "B1":
+        online_data = {name: np.load(online_dir / f"{name}.npy", mmap_mode="r", allow_pickle=False)
+                       for name in (*fields, "valid")}
+        online_rows = np.flatnonzero(online_data["valid"])
+    else:
+        online_data = None
+        online_rows = np.empty(0, dtype=np.int64)
+    n_off, n_on = len(offline_rows), len(online_rows)
+    if n_off == 0:
+        raise RuntimeError("long300 fine-tuning has no valid offline rows")
+    fraction = min(0.25, 50.0 * n_on / (FLOW_BATCH * 20000)) if n_on else 0.0
+    n_online_batch = max(1, int(round(FLOW_BATCH * fraction))) if n_on else 0
+    if n_online_batch > FLOW_BATCH:
+        raise RuntimeError(f"online batch exceeds batch size: {n_online_batch}")
+    if variant == "B1" and n_on == 0:
+        result = {"status": "not_trained_no_online_rows", "variant": variant, "steps": 0,
+            "N_on": 0, "N_off": int(n_off), "f": 0.0, "n_online_batch": 0,
+            "actual_online_fraction": 0.0, "online_row_average_reuse": 0.0,
+            "seconds": time.perf_counter() - started, "devices": [str(d) for d in jax.devices()]}
+        write_json(output / "summary.json", result)
+        return result
+
+    model, params_template = _flow_model()
+    optimizer = optax.scale_by_adam()
+    state_template = (params_template, params_template, optimizer.init(params_template), jax.random.PRNGKey(0))
+    params, ema, opt_state, key = serial.from_bytes(
+        state_template, (PM_LONG300_FLOW / "training_state.msgpack").read_bytes())
+    peak_lr = pf.PEAK_LR * 0.1
+
+    @jax.jit
+    def update(params, ema, opt_state, key, local_step, condition, goal_target):
+        key, kt, ke = jax.random.split(key, 3)
+        times = DQCAgent.sample_adaln_flow_times(kt, FLOW_BATCH)
+        noise = jax.random.normal(ke, goal_target.shape)
+        mixed = (1.0 - times) * noise + times * goal_target
+
+        def objective(current):
+            prediction = model.apply({"params": current}, condition, actions=mixed, times=times)
+            return jnp.mean((prediction - (goal_target - noise)) ** 2)
+
+        loss, grad = jax.value_and_grad(objective)(params)
+        updates, opt_state = optimizer.update(grad, opt_state, params)
+        lr = actor_warmup_cosine_lr(local_step, peak_lr=peak_lr, warmup_steps=500,
+                                    total_steps=20000)
+        params = optax.apply_updates(params, jax.tree.map(lambda value: -lr * value, updates))
+        decay = DQCAgent.ema_decay(local_step + global_start)
+        ema = jax.tree.map(lambda old, new: decay * old + (1.0 - decay) * new, ema, params)
+        return params, ema, opt_state, key, loss
+
+    rng = np.random.default_rng(1)
+    sampled_online = 0
+    sampled_map = 0
+    mse_history = []
+    row_ids = np.arange(FLOW_BATCH)
+    for local_step in range(20000):
+        offline_count = FLOW_BATCH - n_online_batch
+        offline_selected = rng.choice(offline_rows, size=offline_count, replace=True)
+        batch = {}
+        for name in fields:
+            batch[name] = np.empty((FLOW_BATCH, *offline[name].shape[1:]), dtype=offline[name].dtype)
+            batch[name][:offline_count] = offline[name][offline_selected]
+        if n_online_batch:
+            online_selected = rng.choice(online_rows, size=n_online_batch, replace=True)
+            for name in fields:
+                batch[name][offline_count:] = online_data[name][online_selected]
+            sampled_online += n_online_batch
+        cdf = np.cumsum(np.asarray(batch["weights"], dtype=np.float64), axis=1)
+        draw = rng.random(FLOW_BATCH)[:, None] * cdf[:, -1:]
+        slots = np.count_nonzero(cdf <= draw, axis=1)
+        if np.any(slots >= 17):
+            raise RuntimeError("categorical target slot out of range")
+        sampled_map += int(np.count_nonzero(slots == 16))
+        goal_target = np.asarray(batch["goals"][row_ids, slots], dtype=np.float32)
+        condition = np.concatenate((np.asarray(batch["states"], dtype=np.float32),
+            np.asarray(batch["mprev"][:, None] * batch["zhat"], dtype=np.float32),
+            np.asarray(batch["mprev"][:, None], dtype=np.float32)), axis=1)
+        if condition.shape != (FLOW_BATCH, FLOW_STATE_DIM):
+            raise RuntimeError(f"bad long300 fine-tuning batch shape: {condition.shape}")
+        params, ema, opt_state, key, loss = update(params, ema, opt_state, key,
+            np.int32(local_step), condition, goal_target)
+        completed = local_step + 1
+        if completed % 5000 == 0:
+            mse = float(loss)
+            mse_history.append({"step": global_start + completed, "mse": mse})
+            print(f"LG_{variant}_F step={completed}/20000 global={global_start + completed} "
+                  f"mse={mse:.8g}", flush=True)
+
+    ema_path = output / f"ema_{global_end}.msgpack"
+    checkpoint_sha = _save_tree(ema_path, ema)
+    _save_tree(output / "training_state.msgpack", (params, ema, opt_state, key))
+    lr_values = [float(actor_warmup_cosine_lr(step, peak_lr=peak_lr, warmup_steps=500,
+        total_steps=20000)) for step in (0, 500, 19999, 20000)]
+    result = {"variant": variant, "steps": 20000, "global_step_start": global_start,
+        "global_step_end": global_end, "seconds": time.perf_counter() - started,
+        "mse_every_5000": mse_history, "ema_sha256": checkpoint_sha,
+        "training_state_sha256": sha(output / "training_state.msgpack"),
+        "N_on": int(n_on), "N_off": int(n_off), "f": fraction,
+        "n_online_batch": int(n_online_batch),
+        "actual_online_fraction": sampled_online / (20000 * FLOW_BATCH),
+        "online_rows_sampled": int(sampled_online),
+        "online_row_average_reuse": sampled_online / n_on if n_on else 0.0,
+        "learning_rate_start": lr_values[0], "learning_rate_peak": lr_values[1],
+        "learning_rate_end": lr_values[2], "learning_rate_at_total_steps": lr_values[3],
+        "learning_rate_peak_target": peak_lr,
+        "sampled_map_slot_fraction": sampled_map / (20000 * FLOW_BATCH),
+        "devices": [str(device) for device in jax.devices()]}
+    write_json(output / "summary.json", result)
+    return result
+
+
+def generate_pm_long300_report():
+    def load(path):
+        return read_json(path) if path.is_file() else {}
+
+    def score(summary):
+        if not summary:
+            return "—"
+        successes = summary.get("successes")
+        length = summary.get("success_length_p50")
+        return f"{successes}/50, {_fmt(length)}"
+
+    lines = ["# Graph Critic v2.1pm long-schedule flow and annealed fine-tuning", "",
+        f"HEAD: `{subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()}`",
+        "", "## 1. (A) 오프라인 곡선", ""]
+    flow_summary = load(PM_LONG300_FLOW / "summary.json")
+    mse = {int(item["step"]): item["mse"] for item in flow_summary.get("mse_every_5000", [])}
+    offline_rows = []
+    for step in LG_STEPS:
+        evaluation = load(PM_LONG300_EVAL / f"E_{step}" / "summary.json")
+        offline_rows.append((step, score(evaluation), _fmt(evaluation.get("success_length_p50")),
+                             _fmt(mse.get(step))))
+    _table(lines, ("step", "성공 (/50)", "성공 길이 p50", "학습 MSE"), offline_rows)
+    lines.extend(("", "학습 초:", _fmt(flow_summary.get("seconds")), "",
+        "참조(상수): 100k 스케줄 pm 25k/50k/75k/100k = 10/20/16/26; "
+        "ps MAP 단독 = 4/9/16/26", ""))
+
+    lines.extend(("## 2. (B) 라운드 1", ""))
+    b0_train = load(PM_LONG300_FT_B0 / "summary.json")
+    b1_train = load(PM_LONG300_FT_B1 / "summary.json")
+    pi0_eval = load(PM_LONG300_EVAL / "E_300000" / "summary.json")
+    b0_eval = load(PM_LONG300_EVAL_B0 / "summary.json")
+    b1_eval = load(PM_LONG300_EVAL_B1 / "summary.json")
+    policy_rows = [
+        ("π₀′", "300k", "offline: 0→3e-4→0", "없음", 0, 0, score(pi0_eval)),
+        ("B0", "300k", "3e-5 warmup/cosine", "없음", 0, 0, score(b0_eval)),
+        ("B1", "300k", "3e-5 warmup/cosine", "CX 교차 상태", b1_train.get("N_on", "—"),
+         _fmt(b1_train.get("actual_online_fraction", b1_train.get("f"))), score(b1_eval)),
+        ("V3 참조", "100k", "3e-5 constant", "온라인 포함", 2129, 0.25, "20/50"),
+        ("CX 참조", "100k", "3e-5 constant", "CX", "—", "—", "26/50"),
+        ("CX2 참조", "100k", "3e-5 constant", "CX2", "—", "—", "21/50"),
+        ("π₀ 참조", "100k", "—", "오프라인", 0, 0, "26/50, 486.5"),
+    ]
+    _table(lines, ("정책", "시작", "미세조정 학습률", "온라인 라벨", "N_on", "f", "성공 (/50, 성공 길이 p50)"),
+           policy_rows)
+    finetune_rows = []
+    for variant, summary in (("B0", b0_train), ("B1", b1_train)):
+        finetune_rows.append((variant, summary.get("status", "trained"),
+            _fmt(summary.get("learning_rate_start")), _fmt(summary.get("learning_rate_peak")),
+            _fmt(summary.get("learning_rate_end")), _fmt(summary.get("learning_rate_at_total_steps")),
+            summary.get("N_on", 0), _fmt(summary.get("f")),
+            _fmt(summary.get("actual_online_fraction")), _fmt(summary.get("online_row_average_reuse")),
+            summary.get("ema_sha256", "—")))
+    _table(lines, ("run", "상태", "LR 시작", "LR 최대", "LR 마지막 step", "LR 20k", "N_on", "f 목표",
+        "실제 온라인 비율", "온라인 행 평균 반복", "EMA SHA256"), finetune_rows)
+    lines.extend(("", "## 3. 수집 성공", ""))
+    collection = load(PM_LONG300_COLLECTION / "summary.json")
+    _table(lines, ("정책", "seed", "에피소드", "성공"), [
+        ("π₀′ 300k", "2000–2049", collection.get("episodes", 0), collection.get("successes", 0)),
+        ("π₀ 100k 참조", "2000–2049", 50, 19)])
+
+    lines.extend(("", "## 4. 교차 상태 라벨 summary", ""))
+    long_labels = load(PM_LONG300_CX_ROOT / "summary.json")
+    cx_labels = load(PM_CROSSING_R1 / "labels" / "summary.json")
+    metric_rows = []
+    for label, key_path in (
+        ("실패 에피소드", ("failed_episode_count",)),
+        ("departure point", ("departure_point_count",)),
+        ("교차 상태", ("crossing_state_count",)),
+        ("섭동 일관성 통과", ("criterion_counts", "perturbation_consistency_pass")),
+        ("채택 교차 상태", ("criterion_counts", "accepted_crossing_states")),
+        ("학습 행", ("training_row_count",)),
+        ("κ_T d_min p10/p50/p90", ("crossing_state_metrics", "kappa_T_d_min_p10_p50_p90")),
+        ("ρ p10/p50/p90", ("crossing_state_metrics", "rho_p10_p50_p90")),
+        ("섭동 cosine 평균 p10/p50/p90", ("crossing_state_metrics", "perturbation_cosine_mean_p10_p50_p90")),
+        ("통과 상태 κd_min p50", ("passed_states", "kappa_d_min_p50")),
+        ("통과 상태 ρ p50/p90", ("passed_states", "rho_p50_p90")),
+        ("통과 상태 Ḡ preclip p50", ("passed_states", "gbar_norm_preclip_p50")),
+        ("통과 상태 Ḡ postclip p50", ("passed_states", "gbar_norm_postclip_p50")),
+        ("통과 상태 cosine p50", ("passed_states", "perturbation_cosine_mean_p50")),
+        ("MAP slot 비율", ("map_slot_fraction",)),
+    ):
+        def at(summary):
+            current = summary
+            for key in key_path:
+                current = current.get(key) if isinstance(current, dict) else None
+            return current if current is not None else "—"
+        metric_rows.append((label, at(long_labels), at(cx_labels)))
+    _table(lines, ("항목", "LG_CX_L", "CX 기존"), metric_rows)
+
+    lines.extend(("", "## 5. 결정 진단", ""))
+    diagnostic_stages = ("LG_E_300000", "LG_B0_E", "LG_B1_E")
+    diagnostics = []
+    for stage in diagnostic_stages:
+        diagnostics.extend(_decision_summary(stage))
+    _table(lines, ("stage", "frame", "decisions", "zbar outside old arm0", "zbar outside old arm1",
+        "coherence p50", "gripper sign-change arm0", "gripper sign-change arm1"), diagnostics)
+    lines.extend(("", "### 진행 단계 도달 비율", ""))
+    progress_names = ("lid moved", "payload lifted", "payload delivered", "payload bin", "trash bin")
+    progress_rows = []
+    for stage in diagnostic_stages:
+        episodes = _read_episodes(stage)
+        for success in (True, False):
+            group = [episode for episode in episodes if bool(episode.get("success")) == success]
+            reached = [sum(len(ep.get("progress_first_frame", [])) > index and
+                           ep["progress_first_frame"][index] is not None for ep in group) / len(group)
+                       if group else None for index in range(5)]
+            progress_rows.append((stage, "success" if success else "failure", len(group),
+                                  *[_fmt(value) for value in reached]))
+    _table(lines, ("stage", "outcome", "episodes", *progress_names), progress_rows)
+
+    lines.extend(("", "## 6. 단계별 시간 및 자원", ""))
+    stage_rows = []
+    for stage in LG_STAGES[:-1]:
+        record = _get_record(stage)
+        result = record.get("result", {})
+        episodes_per_second = (50.0 / float(record["wall_time_seconds"])
+            if (stage.startswith("LG_E_") or stage in ("LG_collect", "LG_B0_E", "LG_B1_E"))
+            and record.get("wall_time_seconds") else None)
+        stage_rows.append((stage, record.get("status", "not_run"), record.get("exit_code", "—"),
+            _fmt(record.get("wall_time_seconds")), record.get("MemoryMax", "—"), record.get("W", "—"),
+            record.get("max_process_tree_PSS_bytes", "—"), record.get("max_process_tree_RSS_bytes", "—"),
+            _fmt(episodes_per_second), record.get("GPU", "—")))
+    report_record = _get_record("LG_report")
+    stage_rows.append(("LG_report", report_record.get("status", "not_run"), report_record.get("exit_code", "—"),
+        _fmt(report_record.get("wall_time_seconds")), report_record.get("MemoryMax", "—"),
+        report_record.get("W", "—"), report_record.get("max_process_tree_PSS_bytes", "—"),
+        report_record.get("max_process_tree_RSS_bytes", "—"), "—", report_record.get("GPU", "—")))
+    _table(lines, ("stage", "status", "exit", "wall s", "MemoryMax", "W", "max PSS", "max RSS",
+        "episodes/s", "GPU"), stage_rows)
+    lines.extend(("", "## 커밋 목록", ""))
+    commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline",
+        "origin/v2.1oc..HEAD"], text=True).splitlines()
+    lines.extend(f"- {commit}" for commit in commits)
+    lines.extend(("", "## push 명령", "",
+        "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc"))
+    PM_LONG_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    PM_LONG_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"report": str(PM_LONG_REPORT), "sha256": sha(PM_LONG_REPORT)}
+
+
 def generate_pm_crossing_report():
     lines = ["# Graph Critic v2.1pm crossing-state fine-tuning (round 1)", "",
         f"HEAD: `{subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()}`",
@@ -3254,6 +3704,30 @@ def _stage_dispatch(stage: str, workers: int):
                       eval_dir=PM_CROSSING2_R1 / "eval", stage_prefix="CX2", eval_name="E")
     if stage == "CX2_report":
         return {"report": str(PM_CX2_REPORT), "generated": generate_pm_crossing2_report()}
+    if stage == "LG_F":
+        return train_pm_long()
+    if stage.startswith("LG_E_"):
+        step = int(stage.removeprefix("LG_E_"))
+        return run_ps(step, workers, flow_dir=PM_LONG300_FLOW,
+                      eval_dir=PM_LONG300_EVAL, stage_prefix="LG")
+    if stage == "LG_collect":
+        return collect_pm_long300(workers)
+    if stage == "LG_CX_L":
+        pf._enable_pd_x64()
+        import jax
+        return {"labels": make_cx_labels(collection_directory=PM_LONG300_COLLECTION,
+                output_directory=PM_LONG300_CX_ROOT),
+            "devices": [str(device) for device in jax.devices()]}
+    if stage == "LG_B0_F":
+        return train_pm_annealed("B0")
+    if stage == "LG_B1_F":
+        return train_pm_annealed("B1")
+    if stage in ("LG_B0_E", "LG_B1_E"):
+        variant = stage.removeprefix("LG_").removesuffix("_E")
+        return run_ps(320000, workers, flow_dir=PM_LONG300 / f"ft_{variant}",
+            eval_dir=PM_LONG300, stage_prefix="LG", eval_name=f"eval_{variant}")
+    if stage == "LG_report":
+        return {"report": str(PM_LONG_REPORT), "generated": generate_pm_long300_report()}
     raise ValueError(stage)
 
 
@@ -3294,6 +3768,8 @@ def _run_cli_stage(stage: str):
             generate_pm_crossing_report()
         elif stage == "CX2_report":
             generate_pm_crossing2_report()
+        elif stage == "LG_report":
+            generate_pm_long300_report()
         print(json.dumps({k: record[k] for k in ("stage", "status", "exit_code", "MemoryMax",
             "W", "wall_time_seconds", "max_process_tree_PSS_bytes", "max_process_tree_RSS_bytes", "GPU")},
             ensure_ascii=False), flush=True)
@@ -3342,6 +3818,8 @@ def _get_record(stage):
 def _read_episodes(stage):
     if stage.startswith(("ON_collect_", "ON2_collect_")) or stage in (
             "ON_E4", "ON2_E4", *ON2_FIXED_EVALS, "CX_E", "CX2_E") or stage.startswith("AB_E_"):
+        return _read_jsonl(output_path(stage) / "episodes.jsonl")
+    if stage.startswith(("LG_E_", "LG_B")):
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
     if not (stage.startswith("PS_E_") or stage.startswith("PM_E_")):
         return []

@@ -2834,7 +2834,9 @@ def _stage_dispatch(stage: str, workers: int):
     if stage == "CX_L":
         pf._enable_pd_x64()
         thresholds = make_cx_thresholds()
-        return {"thresholds": thresholds, "labels": make_cx_labels(thresholds)}
+        import jax
+        return {"thresholds": thresholds, "labels": make_cx_labels(thresholds),
+                "devices": [str(device) for device in jax.devices()]}
     if stage == "CX_F":
         return train_cx()
     if stage == "CX_E":

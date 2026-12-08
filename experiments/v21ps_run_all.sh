@@ -24,7 +24,13 @@ STAGES=(PS_L PS_F PS_E_25000 PS_E_50000 PS_E_75000 PS_E_100000 PS_report \
         LR_collect_2 LR_CX_L_2 LR_F_2 LR_E_2 \
         LR_collect_3 LR_CX_L_3 LR_F_3 LR_E_3 \
         LR_collect_4 LR_CX_L_4 LR_F_4 LR_E_4 \
-        LS_E_p0 LS_E_B0 LS_E_B1 LS_E_p4 LR_report)
+        LS_E_p0 LS_E_B0 LS_E_B1 LS_E_p4 LR_report \
+        LU_lo_F_1 LU_lo_E_1 LU_lo_collect_2 LU_lo_CX_L_2 LU_lo_F_2 LU_lo_E_2 \
+        LU_lo_collect_3 LU_lo_CX_L_3 LU_lo_F_3 LU_lo_E_3 \
+        LU_lo_collect_4 LU_lo_CX_L_4 LU_lo_F_4 LU_lo_E_4 \
+        LU_hi_F_1 LU_hi_E_1 LU_hi_collect_2 LU_hi_CX_L_2 LU_hi_F_2 LU_hi_E_2 \
+        LU_hi_collect_3 LU_hi_CX_L_3 LU_hi_F_3 LU_hi_E_3 \
+        LU_hi_collect_4 LU_hi_CX_L_4 LU_hi_F_4 LU_hi_E_4 LU_report)
 
 cd "$ROOT"
 
@@ -330,6 +336,43 @@ artifact_present() {
             [[ -f "$directory/episodes.jsonl" && -f "$directory/summary.json" ]]
             ;;
         LR_report) [[ -f "$ROOT/docs/reports/v2.1pm_long300_rounds.md" ]] ;;
+        LU_*_collect_*)
+            local chain round_id start directory
+            chain="${stage#LU_}"; chain="${chain%%_*}"
+            round_id="${stage##*_}"; start=$((2000+50*(round_id-1)))
+            directory="$PS_DIR/long300/update/$chain/round_$round_id/collection"
+            [[ -f "$directory/episodes.jsonl" && -f "$directory/meta_pre.json" && \
+               -f "$directory/meta_post.json" && -f "$directory/summary.json" ]] || return 1
+            for ((seed=start; seed<start+50; seed++)); do [[ -f "$directory/$seed.npz" ]] || return 1; done
+            ;;
+        LU_*_CX_L_*)
+            local chain round_id directory
+            chain="${stage#LU_}"; chain="${chain%%_*}"
+            round_id="${stage##*_}"
+            directory="$PS_DIR/long300/update/$chain/round_$round_id/cx_labels"
+            [[ -f "$directory/summary.json" && -f "$directory/states.npy" && \
+               -f "$directory/zhat.npy" && -f "$directory/mprev.npy" && \
+               -f "$directory/valid.npy" && -f "$directory/goals.npy" && \
+               -f "$directory/weights.npy" && -f "$directory/energy.npy" && \
+               -f "$directory/source.npy" && -f "$directory/rho.npy" ]]
+            ;;
+        LU_*_F_*)
+            local chain round_id step directory
+            chain="${stage#LU_}"; chain="${chain%%_*}"
+            round_id="${stage##*_}"; step=$((300000+20000*round_id))
+            directory="$PS_DIR/long300/update/$chain/round_$round_id/flow"
+            [[ -f "$directory/summary.json" && -f "$directory/ema_$step.msgpack" && \
+               -f "$directory/training_state.msgpack" ]]
+            ;;
+        LU_*_E_*)
+            local chain round_id directory
+            chain="${stage#LU_}"; chain="${chain%%_*}"
+            round_id="${stage##*_}"
+            directory="$PS_DIR/long300/update/$chain/round_$round_id/eval"
+            [[ -f "$directory/episodes.jsonl" && -f "$directory/summary.json" ]]
+            ;;
+        LU_report) [[ -f "$ROOT/docs/reports/v2.1pm_long300_update.md" && \
+                      -f "$ROOT/docs/reports/v2.1pm_long300_update_progress.md" ]] ;;
         *) return 1 ;;
     esac
 }
@@ -393,6 +436,21 @@ prerequisites() {
         LS_E_B0) echo LG_B0_F ;;
         LS_E_B1) echo LG_B1_F ;;
         LS_E_p4) echo LR_F_4 ;;
+        LU_*_collect_*)
+            local chain round_id; chain="${1#LU_}"; chain="${chain%%_*}"
+            round_id="${1##*_}"
+            if ((round_id == 2)); then echo "LU_${chain}_F_1"; else echo "LU_${chain}_F_$((round_id-1))"; fi
+            ;;
+        LU_*_CX_L_*) local chain; chain="${1#LU_}"; chain="${chain%%_*}"; echo "LU_${chain}_collect_${1##*_}" ;;
+        LU_*_F_*)
+            local chain round_id; chain="${1#LU_}"; chain="${chain%%_*}"
+            round_id="${1##*_}"
+            if ((round_id == 1)); then echo LG_F; else echo "LU_${chain}_CX_L_${round_id}"; echo "LU_${chain}_F_$((round_id-1))"; fi
+            ;;
+        LU_*_E_*) local chain; chain="${1#LU_}"; chain="${chain%%_*}"; echo "LU_${chain}_F_${1##*_}" ;;
+        LU_report)
+            for chain in lo hi; do for round_id in 1 2 3 4; do echo "LU_${chain}_E_$round_id"; done; done
+            ;;
         *) : ;;
     esac
 }
@@ -411,7 +469,8 @@ workers_for() {
           "$stage" == ON2_E1 || "$stage" == ON2_E2 || "$stage" == ON2_E3 || \
           "$stage" == AB_E_* || "$stage" == CX_E || "$stage" == CX2_E || \
           "$stage" == LG_E_* || "$stage" == LG_collect || "$stage" == LG_B0_E || "$stage" == LG_B1_E || \
-          "$stage" == LR_collect_* || "$stage" == LR_E_* || "$stage" == LS_E_* ]]; then
+          "$stage" == LR_collect_* || "$stage" == LR_E_* || "$stage" == LS_E_* || \
+          "$stage" == LU_*_collect_* || "$stage" == LU_*_E_* ]]; then
         awk -v m="$memory" 'BEGIN {w=int(0.8*m/1200000000); if(w<1) w=1; if(w>13) w=13; print w}'
     else
         echo 1
@@ -471,7 +530,9 @@ run_attempt() {
           "$stage" == LG_F || "$stage" == LG_collect || "$stage" == LG_CX_L || \
           "$stage" == LG_B0_F || "$stage" == LG_B1_F || "$stage" == LG_E_* || \
           "$stage" == LG_B0_E || "$stage" == LG_B1_E || "$stage" == LR_collect_* || \
-          "$stage" == LR_CX_L_* || "$stage" == LR_F_* || "$stage" == LR_E_* || "$stage" == LS_E_* ]]; then
+          "$stage" == LR_CX_L_* || "$stage" == LR_F_* || "$stage" == LR_E_* || "$stage" == LS_E_* || \
+          "$stage" == LU_*_collect_* || "$stage" == LU_*_CX_L_* || \
+          "$stage" == LU_*_F_* || "$stage" == LU_*_E_* ]]; then
         {
             echo "[$stage] GPU preflight: nvidia-smi"
             nvidia-smi

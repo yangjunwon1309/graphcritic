@@ -57,6 +57,9 @@ PM_LONG_REPORT = ROOT / "docs/reports/v2.1pm_long300.md"
 PM_LONG300_ONLINE = PM_LONG300 / "online"
 PM_LONG300_EVAL_SEED2 = PM_LONG300 / "eval_seed2"
 PM_LONG_ROUNDS_REPORT = ROOT / "docs/reports/v2.1pm_long300_rounds.md"
+PM_LONG300_UPDATE = PM_LONG300 / "update"
+PM_LONG300_UPDATE_REPORT = ROOT / "docs/reports/v2.1pm_long300_update.md"
+PM_LONG300_UPDATE_PROGRESS = ROOT / "docs/reports/v2.1pm_long300_update_progress.md"
 SEEDS = tuple(range(1000, 1050))
 E_STEPS = (25000, 50000, 75000, 100000)
 LABEL_BLOCK = 4096
@@ -92,8 +95,13 @@ LR_STAGES = tuple(stage for round_id in LR_ROUNDS for stage in (
     f"LR_collect_{round_id}", f"LR_CX_L_{round_id}", f"LR_F_{round_id}", f"LR_E_{round_id}"))
 LS_STAGES = ("LS_E_p0", "LS_E_B0", "LS_E_B1", "LS_E_p4")
 LR_ALL_STAGES = (*LR_STAGES, *LS_STAGES, "LR_report")
+LU_CHAINS = ("lo", "hi")
+LU_STAGES = tuple(stage for chain in LU_CHAINS for round_id in range(1, 5) for stage in (
+    *((f"LU_{chain}_collect_{round_id}", f"LU_{chain}_CX_L_{round_id}")
+      if round_id >= 2 else ()),
+    f"LU_{chain}_F_{round_id}", f"LU_{chain}_E_{round_id}")) + ("LU_report",)
 STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES, *AB_STAGES,
-          *CX_STAGES, *CX2_STAGES, *LG_STAGES, *LR_ALL_STAGES)
+          *CX_STAGES, *CX2_STAGES, *LG_STAGES, *LR_ALL_STAGES, *LU_STAGES)
 
 sys.path[:0] = [str(ROOT), str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"),
                 str(ROOT / "third_party/fql"), str(ROOT / "experiments")]
@@ -232,6 +240,20 @@ def output_path(stage: str) -> Path:
         return PM_LONG300_EVAL_SEED2 / name
     if stage == "LR_report":
         return PM_LONG_ROUNDS_REPORT
+    if stage.startswith("LU_"):
+        if stage == "LU_report":
+            return PM_LONG300_UPDATE_REPORT
+        parts = stage.split("_")
+        chain, kind, round_id = parts[1], parts[2], int(parts[-1])
+        directory = PM_LONG300_UPDATE / chain / f"round_{round_id}"
+        if kind == "collect":
+            return directory / "collection"
+        if kind == "CX":
+            return directory / "cx_labels"
+        if kind == "F":
+            return directory / "flow"
+        if kind == "E":
+            return directory / "eval"
     raise ValueError(stage)
 
 
@@ -424,6 +446,29 @@ def artifacts_exist(stage: str) -> bool:
         return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
     if stage == "LR_report":
         return PM_LONG_ROUNDS_REPORT.is_file()
+    if stage.startswith("LU_"):
+        if stage == "LU_report":
+            return PM_LONG300_UPDATE_REPORT.is_file() and PM_LONG300_UPDATE_PROGRESS.is_file()
+        parts = stage.split("_")
+        chain, kind, round_id = parts[1], parts[2], int(parts[-1])
+        directory = output_path(stage)
+        if kind == "collect":
+            seed_start = 2000 + 50 * (round_id - 1)
+            return all((directory / f"{seed}.npz").is_file()
+                       for seed in range(seed_start, seed_start + 50)) and all(
+                (directory / name).is_file() for name in
+                ("episodes.jsonl", "meta_pre.json", "meta_post.json", "summary.json"))
+        if kind == "CX":
+            return all((directory / f"{name}.npy").is_file() for name in
+                ("states", "zhat", "mprev", "valid", "goals", "weights", "energy", "source", "rho")) and \
+                (directory / "summary.json").is_file()
+        if kind == "F":
+            checkpoint = 300000 + 20000 * round_id
+            return (directory / f"ema_{checkpoint}.msgpack").is_file() and \
+                (directory / "training_state.msgpack").is_file() and \
+                (directory / "summary.json").is_file()
+        if kind == "E":
+            return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
     return False
 
 
@@ -1252,7 +1297,8 @@ def _jsonl_append(path: Path, value):
 def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = EVAL,
            stage_prefix: str = "PS", collect_round: int | None = None,
            eval_name: str | None = None, collection_output_dir: Path | None = None,
-           seed_ids: tuple[int, ...] | None = None):
+           seed_ids: tuple[int, ...] | None = None,
+           eval_output_directory: Path | None = None):
     import v21gf_transport_data as data
     import v21gf_transport_online as online
     import v21gf_transport_learning as inverse_learning
@@ -1269,7 +1315,8 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
         collect_prefix = "ON" if stage_prefix == "PS" else stage_prefix
         stage_name = f"{collect_prefix}_collect_{collect_round}"
     else:
-        directory = eval_dir / (eval_name or f"E_{step}")
+        directory = (Path(eval_output_directory) if eval_output_directory is not None else
+                     eval_dir / (eval_name or f"E_{step}"))
         seeds = tuple(SEEDS if seed_ids is None else (int(seed) for seed in seed_ids))
         stage_name = f"{stage_prefix}_{eval_name}" if eval_name else f"{stage_prefix}_E_{step}"
     if collecting:
@@ -1379,6 +1426,11 @@ def _online2_round_dir(round_id: int, kind: str) -> Path:
 
 def _long300_round_dir(round_id: int, kind: str) -> Path:
     return PM_LONG300_ONLINE / f"round_{int(round_id)}" / kind
+
+
+def _update_round_dir(chain: str, round_id: int, kind: str | None = None) -> Path:
+    directory = PM_LONG300_UPDATE / str(chain) / f"round_{int(round_id)}"
+    return directory if kind is None else directory / kind
 
 
 def collect_pm_round(round_id: int, workers: int):
@@ -3455,6 +3507,299 @@ def train_annealed_round(round_id: int):
     return result
 
 
+def collect_pm_long300_update(chain: str, round_id: int, workers: int):
+    """Collect one update-chain round from the immediately preceding policy."""
+    chain, round_id = str(chain), int(round_id)
+    if chain not in LU_CHAINS or round_id not in (2, 3, 4):
+        raise ValueError(f"unsupported update collection: {chain}/{round_id}")
+    previous_round = round_id - 1
+    flow_dir = _update_round_dir(chain, previous_round, "flow")
+    flow_step = 300000 + 20000 * previous_round
+    flow_path = flow_dir / f"ema_{flow_step}.msgpack"
+    directory = _update_round_dir(chain, round_id, "collection")
+    seed_start = 2000 + 50 * (round_id - 1)
+    seed_list = list(range(seed_start, seed_start + 50))
+    attempts = []
+    for attempt in range(1, 4):
+        if directory.exists():
+            shutil.rmtree(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        write_json(directory / "meta_pre.json", {
+            "chain": chain, "round": round_id, "seed_list": seed_list,
+            "flow_sha256": sha(flow_path), "flow_step": flow_step,
+            "flow_path": str(flow_path)})
+        try:
+            result = run_ps(flow_step, workers, flow_dir=flow_dir,
+                collect_round=round_id, stage_prefix=f"LU_{chain}",
+                collection_output_dir=directory)
+            write_json(directory / "meta_post.json", {
+                "episodes": int(result.get("episodes", 0)),
+                "success_count": int(result.get("successes", 0)),
+                "env_step_sum": int(result.get("env_steps", 0)), "retries": attempt})
+            result.update({"chain": chain, "round": round_id, "retries": attempt,
+                "attempt_errors": attempts, "flow_sha256": sha(flow_path),
+                "flow_step": flow_step, "flow_path": str(flow_path), "seed_list": seed_list})
+            write_json(directory / "summary.json", result)
+            return result
+        except MemoryLimitExceeded:
+            raise
+        except BaseException as exc:
+            attempts.append({"attempt": attempt, "type": type(exc).__name__,
+                "message": str(exc), "traceback": traceback.format_exc()})
+            write_json(LOGS / f"LU_{chain}_collect_{round_id}.retry_{attempt}.json", attempts[-1])
+            if attempt == 3:
+                raise
+    raise RuntimeError("unreachable update collection retry state")
+
+
+def _update_loss_group_arrays(label_directory: Path, label_round: int):
+    fields = ("states", "zhat", "mprev", "goals", "weights", "valid")
+    arrays = {name: np.load(label_directory / f"{name}.npy", mmap_mode="r", allow_pickle=False)
+              for name in fields}
+    rows = np.flatnonzero(arrays["valid"])
+    if not len(rows):
+        raise RuntimeError(f"update round {label_round} has no valid labels: {label_directory}")
+    return arrays, rows
+
+
+def _ensure_update_loss_sets(offline, offline_rows, online_groups):
+    """Save the held-fixed row choices and FM noise/time draws used for loss curves."""
+    path = PM_LONG300_UPDATE / "loss_sets.npz"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    saved = {}
+    if path.is_file():
+        with np.load(path, allow_pickle=False) as source:
+            saved = {key: source[key].copy() for key in source.files}
+    if "offline_rows" not in saved:
+        if len(offline_rows) < 8192:
+            raise RuntimeError(f"offline loss set requires 8192 valid rows, found {len(offline_rows)}")
+        selection_rng = np.random.default_rng(777)
+        chosen = selection_rng.choice(offline_rows, size=8192, replace=False).astype(np.int64)
+        draw_rng = np.random.default_rng(1777)
+        saved.update({"offline_rows": chosen,
+            "offline_u": draw_rng.random(len(chosen)).astype(np.float32),
+            "offline_x0": draw_rng.normal(size=(len(chosen), FLOW_GOAL_DIM)).astype(np.float32),
+            "offline_t": (0.999 * (1.0 - draw_rng.beta(1.5, 1.0, size=len(chosen)))).astype(np.float32)})
+    elif len(saved["offline_rows"]) != 8192 or np.any(~np.isin(saved["offline_rows"], offline_rows)):
+        raise RuntimeError("stored offline loss set does not match the valid labels")
+
+    for label_round, arrays, valid_rows in online_groups:
+        prefix = f"r{label_round}"
+        row_key = f"{prefix}_rows"
+        if row_key in saved:
+            if not np.array_equal(saved[row_key], valid_rows):
+                raise RuntimeError(f"stored {prefix} loss rows do not match current valid labels")
+            continue
+        draw_rng = np.random.default_rng(2000 + int(label_round))
+        saved.update({row_key: valid_rows.astype(np.int64),
+            f"{prefix}_u": draw_rng.random(len(valid_rows)).astype(np.float32),
+            f"{prefix}_x0": draw_rng.normal(size=(len(valid_rows), FLOW_GOAL_DIM)).astype(np.float32),
+            f"{prefix}_t": (0.999 * (1.0 - draw_rng.beta(1.5, 1.0, size=len(valid_rows)))).astype(np.float32)})
+
+    temporary = path.with_suffix(".npz.tmp")
+    with temporary.open("wb") as stream:
+        np.savez(stream, **saved)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+    return path, saved
+
+
+def _evaluate_update_fixed_loss(model, ema, label_refs, fixed_sets, *, batch_size=1024):
+    """Evaluate the training FM objective on fixed row/slot/noise/time draws."""
+    import jax
+    import jax.numpy as jnp
+
+    @jax.jit
+    def evaluate(params, condition, target, noise, times):
+        mixed = (1.0 - times) * noise + times * target
+        prediction = model.apply({"params": params}, condition, actions=mixed, times=times)
+        return jnp.mean((prediction - (target - noise)) ** 2)
+
+    squared_sum = 0.0
+    row_total = 0
+    for arrays, rows, units, noises, times_values in label_refs:
+        for start in range(0, len(rows), batch_size):
+            end = min(start + batch_size, len(rows))
+            local_rows = rows[start:end]
+            weights = np.asarray(arrays["weights"][local_rows], dtype=np.float64)
+            cdf = np.cumsum(weights, axis=1)
+            draws = units[start:end, None].astype(np.float64) * cdf[:, -1:]
+            slots = np.count_nonzero(cdf <= draws, axis=1)
+            if np.any(slots >= 17):
+                raise RuntimeError("fixed loss target slot out of range")
+            target = np.asarray(arrays["goals"][local_rows, slots], dtype=np.float32)
+            state = np.asarray(arrays["states"][local_rows], dtype=np.float32)
+            mprev = np.asarray(arrays["mprev"][local_rows], dtype=np.float32)
+            zhat = np.asarray(arrays["zhat"][local_rows], dtype=np.float32)
+            condition = np.concatenate((state, mprev[:, None] * zhat, mprev[:, None]), axis=1)
+            noise = noises[start:end]
+            times = times_values[start:end, None]
+            value = float(evaluate(ema, condition, target, noise, times))
+            count = end - start
+            squared_sum += value * count
+            row_total += count
+    return squared_sum / row_total if row_total else None
+
+
+def train_update(chain: str, round_id: int):
+    """Run one 20k update round with a fixed half-offline/half-online batch."""
+    import flax.serialization as serial
+    import jax
+    import jax.numpy as jnp
+    import optax
+    from agents.dqc import DQCAgent, actor_warmup_cosine_lr
+
+    chain, round_id = str(chain), int(round_id)
+    if chain not in LU_CHAINS or round_id not in (1, 2, 3, 4):
+        raise ValueError(f"unsupported update training: {chain}/{round_id}")
+    started = time.perf_counter()
+    output = _update_round_dir(chain, round_id, "flow")
+    output.mkdir(parents=True, exist_ok=True)
+    global_start = 300000 + 20000 * (round_id - 1)
+    global_end = global_start + 20000
+    peak_lr = 3e-5 if chain == "lo" else 3e-4
+    fields = ("states", "zhat", "mprev", "goals", "weights")
+    offline = {name: np.load(PM_LABELS / f"{name}.npy", mmap_mode="r", allow_pickle=False)
+               for name in (*fields, "valid")}
+    offline_rows = np.flatnonzero(offline["valid"])
+    if len(offline_rows) < 128:
+        raise RuntimeError(f"update training lacks offline rows: {len(offline_rows)}")
+
+    online_groups = []
+    counts_by_round = {}
+    for label_round in range(1, round_id + 1):
+        label_dir = (PM_LONG300_CX_ROOT if label_round == 1 else
+                     _update_round_dir(chain, label_round, "cx_labels"))
+        arrays, valid_rows = _update_loss_group_arrays(label_dir, label_round)
+        online_groups.append((label_round, arrays, valid_rows))
+        counts_by_round[str(label_round)] = int(len(valid_rows))
+    n_online = sum(counts_by_round.values())
+    if n_online < 128:
+        raise RuntimeError(f"update training lacks cumulative online rows: {n_online}")
+    loss_sets_path, fixed_sets = _ensure_update_loss_sets(offline, offline_rows, online_groups)
+
+    model, params_template = _flow_model()
+    optimizer = optax.scale_by_adam()
+    state_template = (params_template, params_template, optimizer.init(params_template), jax.random.PRNGKey(0))
+    prior_state = (PM_LONG300_FLOW / "training_state.msgpack" if round_id == 1 else
+                   _update_round_dir(chain, round_id - 1, "flow") / "training_state.msgpack")
+    params, ema, opt_state, key = serial.from_bytes(state_template, prior_state.read_bytes())
+
+    @jax.jit
+    def update(params, ema, opt_state, key, local_step, condition, goal_target):
+        key, kt, ke = jax.random.split(key, 3)
+        times = DQCAgent.sample_adaln_flow_times(kt, FLOW_BATCH)
+        noise = jax.random.normal(ke, goal_target.shape)
+        mixed = (1.0 - times) * noise + times * goal_target
+
+        def objective(current):
+            prediction = model.apply({"params": current}, condition, actions=mixed, times=times)
+            return jnp.mean((prediction - (goal_target - noise)) ** 2)
+
+        loss, grad = jax.value_and_grad(objective)(params)
+        updates, opt_state = optimizer.update(grad, opt_state, params)
+        lr = actor_warmup_cosine_lr(local_step, peak_lr=peak_lr, warmup_steps=500,
+                                    total_steps=20000)
+        params = optax.apply_updates(params, jax.tree.map(lambda value: -lr * value, updates))
+        decay = DQCAgent.ema_decay(local_step + global_start)
+        ema = jax.tree.map(lambda old, new: decay * old + (1.0 - decay) * new, ema, params)
+        return params, ema, opt_state, key, loss
+
+    def fixed_refs(prefixes):
+        refs = []
+        for prefix in prefixes:
+            if prefix == "offline":
+                arrays, rows = offline, fixed_sets["offline_rows"]
+            else:
+                label_round = int(prefix[1:])
+                arrays = next(item[1] for item in online_groups if item[0] == label_round)
+                rows = fixed_sets[f"{prefix}_rows"]
+            refs.append((arrays, rows, fixed_sets[f"{prefix}_u"],
+                         fixed_sets[f"{prefix}_x0"], fixed_sets[f"{prefix}_t"]))
+        return refs
+
+    loss_history = []
+    def record_fixed_losses(completed_steps):
+        item = {"step": int(global_start + completed_steps),
+                "L_off": _evaluate_update_fixed_loss(model, ema, fixed_refs(("offline",)), fixed_sets)}
+        if round_id > 1:
+            item["L_on_prev"] = _evaluate_update_fixed_loss(
+                model, ema, fixed_refs(tuple(f"r{i}" for i in range(1, round_id))), fixed_sets)
+        else:
+            item["L_on_prev"] = None
+        item["L_on_new"] = _evaluate_update_fixed_loss(
+            model, ema, fixed_refs((f"r{round_id}",)), fixed_sets)
+        loss_history.append(item)
+        print(f"LU_{chain}_F_{round_id} loss step={completed_steps}/20000 "
+              f"L_off={item['L_off']:.8g} L_on_prev={item['L_on_prev'] if item['L_on_prev'] is not None else '—'} "
+              f"L_on_new={item['L_on_new']:.8g}", flush=True)
+
+    record_fixed_losses(0)
+    rng = np.random.default_rng(round_id)
+    sampled_online = 0
+    sampled_map = 0
+    group_ends = np.cumsum([len(valid_rows) for _, _, valid_rows in online_groups], dtype=np.int64)
+    local_offsets = np.r_[0, group_ends[:-1]]
+    row_ids = np.arange(FLOW_BATCH)
+    for local_step in range(20000):
+        offline_selected = rng.choice(offline_rows, size=128, replace=True)
+        online_global = rng.integers(0, n_online, size=128, endpoint=False)
+        group_index = np.searchsorted(group_ends, online_global, side="right")
+        batch = {}
+        for name in fields:
+            batch[name] = np.empty((FLOW_BATCH, *offline[name].shape[1:]), dtype=offline[name].dtype)
+            batch[name][:128] = offline[name][offline_selected]
+        for group_id, (_label_round, arrays, valid_rows) in enumerate(online_groups):
+            positions = np.flatnonzero(group_index == group_id)
+            if not len(positions):
+                continue
+            selected_rows = valid_rows[online_global[positions] - local_offsets[group_id]]
+            for name in fields:
+                batch[name][128 + positions] = arrays[name][selected_rows]
+        sampled_online += 128
+        cdf = np.cumsum(np.asarray(batch["weights"], dtype=np.float64), axis=1)
+        draw = rng.random(FLOW_BATCH)[:, None] * cdf[:, -1:]
+        slots = np.count_nonzero(cdf <= draw, axis=1)
+        if np.any(slots >= 17):
+            raise RuntimeError("categorical target slot out of range")
+        sampled_map += int(np.count_nonzero(slots == 16))
+        goal_target = np.asarray(batch["goals"][row_ids, slots], dtype=np.float32)
+        condition = np.concatenate((np.asarray(batch["states"], dtype=np.float32),
+            np.asarray(batch["mprev"][:, None] * batch["zhat"], dtype=np.float32),
+            np.asarray(batch["mprev"][:, None], dtype=np.float32)), axis=1)
+        if condition.shape != (FLOW_BATCH, FLOW_STATE_DIM):
+            raise RuntimeError(f"bad update batch shape: {condition.shape}")
+        params, ema, opt_state, key, loss = update(params, ema, opt_state, key,
+            np.int32(local_step), condition, goal_target)
+        completed_steps = local_step + 1
+        if completed_steps % 2000 == 0:
+            record_fixed_losses(completed_steps)
+
+    ema_path = output / f"ema_{global_end}.msgpack"
+    checkpoint_sha = _save_tree(ema_path, ema)
+    _save_tree(output / "training_state.msgpack", (params, ema, opt_state, key))
+    lr_values = [float(actor_warmup_cosine_lr(step, peak_lr=peak_lr, warmup_steps=500,
+        total_steps=20000)) for step in (0, 500, 19999, 20000)]
+    total_online_samples = 20000 * 128
+    result = {"chain": chain, "round": round_id, "steps": 20000,
+        "global_step_start": global_start, "global_step_end": global_end,
+        "seconds": time.perf_counter() - started, "fixed_loss_every_2000": loss_history,
+        "loss_sets_path": str(loss_sets_path), "loss_sets_sha256": sha(loss_sets_path),
+        "ema_sha256": checkpoint_sha, "training_state_sha256": sha(output / "training_state.msgpack"),
+        "N_on": int(n_online), "N_on_by_round": counts_by_round, "N_off": int(len(offline_rows)),
+        "f": 0.5, "n_online_batch": 128, "actual_online_fraction": sampled_online / (20000 * FLOW_BATCH),
+        "online_rows_sampled": int(sampled_online),
+        "online_row_average_reuse": total_online_samples / n_online,
+        "learning_rate_start": lr_values[0], "learning_rate_peak": lr_values[1],
+        "learning_rate_end": lr_values[2], "learning_rate_at_total_steps": lr_values[3],
+        "learning_rate_peak_target": peak_lr,
+        "sampled_map_slot_fraction": sampled_map / (20000 * FLOW_BATCH),
+        "devices": [str(device) for device in jax.devices()]}
+    write_json(output / "summary.json", result)
+    return result
+
+
 def generate_pm_long300_report():
     def load(path):
         return read_json(path) if path.is_file() else {}
@@ -3726,6 +4071,171 @@ def generate_pm_long300_rounds_report():
     PM_LONG_ROUNDS_REPORT.parent.mkdir(parents=True, exist_ok=True)
     PM_LONG_ROUNDS_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {"report": str(PM_LONG_ROUNDS_REPORT), "sha256": sha(PM_LONG_ROUNDS_REPORT)}
+
+
+def _update_loss_endpoints(training_summary, name):
+    curve = training_summary.get("fixed_loss_every_2000", [])
+    values = [(item.get("step"), item.get(name)) for item in curve if item.get(name) is not None]
+    return (values[0][1], values[-1][1]) if values else (None, None)
+
+
+def _append_update_progress(chain: str, round_id: int, eval_summary, collection_summary,
+                            training_summary):
+    line = (f"[chain {chain}, round {round_id}] 성공 {eval_summary.get('successes', '—')}/50 "
+        f"(성공 길이 p50 {_fmt(eval_summary.get('success_length_p50'))}), "
+        f"수집 성공 {collection_summary.get('successes', '—')}/50, "
+        f"N_on {training_summary.get('N_on', '—')}, "
+        f"L_off {_fmt(_update_loss_endpoints(training_summary, 'L_off')[0])}→"
+        f"{_fmt(_update_loss_endpoints(training_summary, 'L_off')[1])}, "
+        f"L_on_new {_fmt(_update_loss_endpoints(training_summary, 'L_on_new')[0])}→"
+        f"{_fmt(_update_loss_endpoints(training_summary, 'L_on_new')[1])}")
+    path = PM_LONG300_UPDATE_PROGRESS
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = path.read_text(encoding="utf-8").splitlines() if path.is_file() else [
+        "# Graph Critic v2.1pm long300 update progress", ""]
+    prefix = f"[chain {chain}, round {round_id}]"
+    found = False
+    for index, old in enumerate(existing):
+        if old.startswith(prefix):
+            existing[index] = line
+            found = True
+            break
+    if not found:
+        existing.append(line)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text("\n".join(existing).rstrip() + "\n", encoding="utf-8")
+    temporary.replace(path)
+    print(line, flush=True)
+    return line
+
+
+def generate_pm_long300_update_report():
+    def load(path):
+        return read_json(path) if path.is_file() else {}
+
+    def score(summary):
+        return (f"{summary.get('successes', '—')}/50 "
+                f"(p50 {_fmt(summary.get('success_length_p50'))})") if summary else "—"
+
+    lines = ["# Graph Critic v2.1pm long300 update rounds 1–4", "",
+        f"HEAD: `{subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()}`",
+        "", "## 1. Fixed-seed success (/50, success-length p50)", "",
+        "π₀′ reference: 26/50. Existing-chain columns are π₁–π₄: 32/50, 34/50, 29/50, 29/50.", ""]
+    result_rows = [("기존", "32/50", "34/50", "29/50", "29/50")]
+    for chain in LU_CHAINS:
+        cells = []
+        for round_id in range(1, 5):
+            summary = load(_update_round_dir(chain, round_id, "eval") / "summary.json")
+            cells.append(score(summary))
+        result_rows.append((chain, *cells))
+    _table(lines, ("chain", "round 1", "round 2", "round 3", "round 4"), result_rows)
+
+    lines.extend(("", "## 2. Fixed losses, learning rate, online-row reuse", ""))
+    train_rows = []
+    for chain in LU_CHAINS:
+        for round_id in range(1, 5):
+            training = load(_update_round_dir(chain, round_id, "flow") / "summary.json")
+            curves = training.get("fixed_loss_every_2000", [])
+            by_loss = {}
+            for name in ("L_off", "L_on_prev", "L_on_new"):
+                by_loss[name] = ", ".join(f"{item.get('step')}:{_fmt(item.get(name))}"
+                    for item in curves)
+            train_rows.append((chain, round_id,
+                f"{_fmt(_update_loss_endpoints(training, 'L_off')[0])}→{_fmt(_update_loss_endpoints(training, 'L_off')[1])}",
+                by_loss["L_off"],
+                f"{_fmt(_update_loss_endpoints(training, 'L_on_prev')[0])}→{_fmt(_update_loss_endpoints(training, 'L_on_prev')[1])}",
+                by_loss["L_on_prev"] or "—",
+                f"{_fmt(_update_loss_endpoints(training, 'L_on_new')[0])}→{_fmt(_update_loss_endpoints(training, 'L_on_new')[1])}",
+                by_loss["L_on_new"], training.get("N_on", "—"),
+                _fmt(training.get("online_row_average_reuse")),
+                _fmt(training.get("actual_online_fraction")),
+                _fmt(training.get("learning_rate_peak_target"))))
+    _table(lines, ("chain", "round", "L_off start→end", "L_off 2k curve", "L_on_prev start→end",
+        "L_on_prev 2k curve", "L_on_new start→end", "L_on_new 2k curve", "N_on", "mean row reuse",
+        "actual online fraction", "LR peak"), train_rows)
+
+    lines.extend(("", "## 3. Collection and crossing-label summaries", ""))
+    collection_rows, label_rows = [], []
+    root_label = load(PM_LONG300_CX_ROOT / "summary.json")
+    root_collection = load(PM_LONG300_COLLECTION / "summary.json")
+    label_summaries = {(chain, 1): root_label for chain in LU_CHAINS}
+    collection_summaries = {(chain, 1): root_collection for chain in LU_CHAINS}
+    for chain in LU_CHAINS:
+        for round_id in range(2, 5):
+            collection_summaries[(chain, round_id)] = load(
+                _update_round_dir(chain, round_id, "collection") / "summary.json")
+            label_summaries[(chain, round_id)] = load(
+                _update_round_dir(chain, round_id, "cx_labels") / "summary.json")
+    for chain in LU_CHAINS:
+        for round_id in range(1, 5):
+            collection = collection_summaries[(chain, round_id)]
+            labels = label_summaries[(chain, round_id)]
+            metrics = labels.get("crossing_state_metrics", {})
+            criteria = labels.get("criterion_counts", {})
+            passed = labels.get("passed_states", {})
+            collection_rows.append((chain, round_id, score(collection),
+                collection.get("episodes", "—"), collection.get("env_steps", "—")))
+            label_rows.append((chain, round_id, labels.get("failed_episode_count", "—"),
+                labels.get("departure_point_count", "—"), labels.get("crossing_state_count", "—"),
+                criteria.get("perturbation_consistency_pass", "—"),
+                criteria.get("accepted_crossing_states", "—"), labels.get("training_row_count", "—"),
+                metrics.get("kappa_T_d_min_p10_p50_p90", "—"),
+                metrics.get("rho_p10_p50_p90", "—"),
+                metrics.get("perturbation_cosine_mean_p10_p50_p90", "—"),
+                _fmt(labels.get("map_slot_fraction")),
+                passed.get("kappa_d_min_p50", "—"), passed.get("rho_p50_p90", "—"),
+                _fmt(passed.get("perturbation_cosine_mean_p50"))))
+    _table(lines, ("chain", "round", "collection success", "episodes", "env steps"), collection_rows)
+    lines.append("")
+    _table(lines, ("chain", "round", "failed episodes", "departures", "crossing states",
+        "perturbation pass", "accepted states", "training rows", "κd_min p10/p50/p90",
+        "ρ p10/p50/p90", "cosine p10/p50/p90", "MAP slot", "passed κd_min p50",
+        "passed ρ p50/p90", "passed cosine p50"), label_rows)
+
+    lines.extend(("", "## 4. Decision diagnostics and progress reached ratio", ""))
+    diagnostic_stages = [f"LU_{chain}_E_{round_id}" for chain in LU_CHAINS for round_id in range(1, 5)]
+    diagnostics = []
+    for stage in diagnostic_stages:
+        diagnostics.extend(_decision_summary(stage))
+    _table(lines, ("stage", "frame", "decisions", "zbar outside old arm0", "zbar outside old arm1",
+        "coherence p50", "gripper sign-change arm0", "gripper sign-change arm1"), diagnostics)
+    progress_names = ("lid moved", "payload lifted", "payload delivered", "payload bin", "trash bin")
+    progress_rows = []
+    for stage in diagnostic_stages:
+        episodes = _read_episodes(stage)
+        for success in (True, False):
+            group = [episode for episode in episodes if bool(episode.get("success")) == success]
+            reached = [sum(len(ep.get("progress_first_frame", [])) > index and
+                           ep["progress_first_frame"][index] is not None for ep in group) / len(group)
+                       if group else None for index in range(5)]
+            progress_rows.append((stage, "success" if success else "failure", len(group),
+                                  *[_fmt(value) for value in reached]))
+    _table(lines, ("stage", "outcome", "episodes", *progress_names), progress_rows)
+
+    lines.extend(("", "## 5. Stage time and resources", ""))
+    stage_rows = []
+    for stage in LU_STAGES:
+        record = _get_record(stage)
+        is_rollout = "_collect_" in stage or "_E_" in stage
+        eps = (50.0 / float(record["wall_time_seconds"])
+               if is_rollout and record.get("wall_time_seconds") else None)
+        stage_rows.append((stage, record.get("status", "not_run"), record.get("exit_code", "—"),
+            _fmt(record.get("wall_time_seconds")), record.get("MemoryMax", "—"), record.get("W", "—"),
+            record.get("max_process_tree_PSS_bytes", "—"), record.get("max_process_tree_RSS_bytes", "—"),
+            _fmt(eps), record.get("GPU", "—")))
+    _table(lines, ("stage", "status", "exit", "wall s", "MemoryMax", "W", "max PSS", "max RSS",
+        "episodes/s", "GPU"), stage_rows)
+    lines.extend(("", "## 6. Artifacts", "",
+        f"- output: `{PM_LONG300_UPDATE}`", f"- loss sets: `{PM_LONG300_UPDATE / 'loss_sets.npz'}`",
+        f"- progress: `{PM_LONG300_UPDATE_PROGRESS}`", "", "## Commits", ""))
+    commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline",
+        "origin/v2.1oc..HEAD"], text=True).splitlines()
+    lines.extend(f"- {commit}" for commit in commits)
+    lines.extend(("", "## push 명령", "",
+        "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc"))
+    PM_LONG300_UPDATE_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    PM_LONG300_UPDATE_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"report": str(PM_LONG300_UPDATE_REPORT), "sha256": sha(PM_LONG300_UPDATE_REPORT)}
 
 
 def generate_pm_crossing_report():
@@ -4136,6 +4646,35 @@ def _stage_dispatch(stage: str, workers: int):
     if stage == "LR_report":
         return {"report": str(PM_LONG_ROUNDS_REPORT),
                 "generated": generate_pm_long300_rounds_report()}
+    if stage == "LU_report":
+        return {"report": str(PM_LONG300_UPDATE_REPORT),
+                "generated": generate_pm_long300_update_report()}
+    if stage.startswith("LU_"):
+        parts = stage.split("_")
+        chain, kind, round_id = parts[1], parts[2], int(parts[-1])
+        if kind == "collect":
+            return collect_pm_long300_update(chain, round_id, workers)
+        if kind == "CX":
+            pf._enable_pd_x64()
+            import jax
+            return {"labels": make_cx_labels(
+                collection_directory=_update_round_dir(chain, round_id, "collection"),
+                output_directory=_update_round_dir(chain, round_id, "cx_labels"),
+                perturb_seed_base=round_id),
+                "devices": [str(device) for device in jax.devices()]}
+        if kind == "F":
+            return train_update(chain, round_id)
+        if kind == "E":
+            step = 300000 + 20000 * round_id
+            flow_dir = _update_round_dir(chain, round_id, "flow")
+            result = run_ps(step, workers, flow_dir=flow_dir,
+                stage_prefix="LU", eval_name=f"{chain}_E_{round_id}", seed_ids=SEEDS,
+                eval_output_directory=_update_round_dir(chain, round_id, "eval"))
+            collection_dir = (PM_LONG300_COLLECTION if round_id == 1 else
+                              _update_round_dir(chain, round_id, "collection"))
+            _append_update_progress(chain, round_id, result,
+                read_json(collection_dir / "summary.json"), read_json(flow_dir / "summary.json"))
+            return result
     raise ValueError(stage)
 
 
@@ -4180,6 +4719,11 @@ def _run_cli_stage(stage: str):
             generate_pm_long300_report()
         elif stage == "LR_report":
             generate_pm_long300_rounds_report()
+        elif stage == "LU_report":
+            generated = generate_pm_long300_update_report()
+            record["wall_time_seconds"] = float(time.perf_counter() - started)
+            record.setdefault("result", {})["generated"] = generated
+            write_json(result_path(stage), record)
         print(json.dumps({k: record[k] for k in ("stage", "status", "exit_code", "MemoryMax",
             "W", "wall_time_seconds", "max_process_tree_PSS_bytes", "max_process_tree_RSS_bytes", "GPU")},
             ensure_ascii=False), flush=True)
@@ -4232,6 +4776,8 @@ def _read_episodes(stage):
     if stage.startswith(("LG_E_", "LG_B")):
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
     if stage.startswith(("LR_collect_", "LR_E_", "LS_E_")):
+        return _read_jsonl(output_path(stage) / "episodes.jsonl")
+    if stage.startswith("LU_") and "_E_" in stage:
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
     if not (stage.startswith("PS_E_") or stage.startswith("PM_E_")):
         return []

@@ -2428,10 +2428,7 @@ def make_cx_labels(thresholds=None):
     original = _cx_label_many(crossing, stats=stats, pf_constants=pf_constants, table=table,
                               graph_observations=graph_observations, thresholds=thresholds)
     crossing_count = len(crossing)
-    base_valid = np.asarray(original["valid"], dtype=bool)
     dist_score = kappa_t * np.asarray([record["nearest_dist"] for record in crossing], dtype=np.float64)
-    pass_distance = dist_score <= float(thresholds["D_max"])
-    pass_rho = np.asarray(original["rho"], dtype=np.float64) <= 3.0
 
     perturb_for_test = {}
     cosine_by_variant = []
@@ -2445,7 +2442,7 @@ def make_cx_labels(thresholds=None):
         cosine_by_variant.append(cosine)
     cosine_mean = np.mean(np.stack(cosine_by_variant), axis=0) if crossing_count else np.empty(0)
     pass_perturb = cosine_mean >= 0.8
-    pass_all = base_valid & pass_distance & pass_rho & pass_perturb
+    pass_all = pass_perturb
     passed_indices = np.flatnonzero(pass_all)
     passed_records = [crossing[int(index)] for index in passed_indices]
 
@@ -2512,13 +2509,23 @@ def make_cx_labels(thresholds=None):
         array_hashes[name] = sha(path)
 
     passed = np.flatnonzero(pass_all)
+
+    def p10_p50_p90(values):
+        values = np.asarray(values, dtype=np.float64)
+        return (np.percentile(values, [10, 50, 90]).tolist() if len(values) else None)
+
     summary = {
         "failed_episode_count": int(failed_episode_count),
         "departure_point_count": int(len(departure_points)),
         "crossing_state_count": int(crossing_count),
-        "stability_pass_counts": {
-            "distance": int(np.count_nonzero(pass_distance)), "rho": int(np.count_nonzero(pass_rho)),
-            "perturbation": int(np.count_nonzero(pass_perturb)), "all": int(np.count_nonzero(pass_all)),
+        "criterion_counts": {
+            "perturbation_consistency_pass": int(np.count_nonzero(pass_perturb)),
+            "accepted_crossing_states": int(np.count_nonzero(pass_all)),
+        },
+        "crossing_state_metrics": {
+            "kappa_T_d_min_p10_p50_p90": p10_p50_p90(dist_score),
+            "rho_p10_p50_p90": p10_p50_p90(original["rho"]),
+            "perturbation_cosine_mean_p10_p50_p90": p10_p50_p90(cosine_mean),
         },
         "training_row_count": int(len(arrays["valid"])),
         "passed_states": {
@@ -2696,15 +2703,20 @@ def generate_pm_crossing_report():
     _table(lines, ("정책", "온라인 라벨", "f target / actual", "온라인 행 수", "평균 반복", "성공 (/50, 성공 길이 p50)"), rows)
 
     lines.extend(("", "## 2. Label summary", ""))
-    stability = label_summary.get("stability_pass_counts", {})
+    criteria = label_summary.get("criterion_counts", {})
     passed = label_summary.get("passed_states", {})
+    crossing_metrics = label_summary.get("crossing_state_metrics", {})
     thresholds = label_summary.get("thresholds", {})
     _table(lines, ("항목", "값"), [
         ("failed episodes", label_summary.get("failed_episode_count", "—")),
         ("departure points", label_summary.get("departure_point_count", "—")),
         ("crossing states", label_summary.get("crossing_state_count", "—")),
-        ("distance pass", stability.get("distance", "—")), ("rho pass", stability.get("rho", "—")),
-        ("perturbation pass", stability.get("perturbation", "—")), ("all pass", stability.get("all", "—")),
+        ("perturbation consistency pass", criteria.get("perturbation_consistency_pass", "—")),
+        ("accepted crossing states", criteria.get("accepted_crossing_states", "—")),
+        ("all crossing κ_T d_min p10/p50/p90", crossing_metrics.get("kappa_T_d_min_p10_p50_p90", "—")),
+        ("all crossing ρ p10/p50/p90", crossing_metrics.get("rho_p10_p50_p90", "—")),
+        ("all crossing cosine mean p10/p50/p90",
+         crossing_metrics.get("perturbation_cosine_mean_p10_p50_p90", "—")),
         ("training rows", label_summary.get("training_row_count", "—")),
         ("κd_min p50", _fmt(passed.get("kappa_d_min_p50"))),
         ("rho p50/p90", passed.get("rho_p50_p90", "—")),

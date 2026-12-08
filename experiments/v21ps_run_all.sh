@@ -325,7 +325,8 @@ artifact_present() {
             [[ -f "$directory/episodes.jsonl" && -f "$directory/summary.json" ]]
             ;;
         LS_E_*)
-            local name="${stage#LS_E_}" directory="$PS_DIR/long300/eval_seed2/$name"
+            local name="${stage#LS_E_}"
+            local directory="$PS_DIR/long300/eval_seed2/$name"
             [[ -f "$directory/episodes.jsonl" && -f "$directory/summary.json" ]]
             ;;
         LR_report) [[ -f "$ROOT/docs/reports/v2.1pm_long300_rounds.md" ]] ;;

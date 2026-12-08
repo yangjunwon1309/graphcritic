@@ -517,7 +517,7 @@ prerequisites() {
         AG_*_F_1) local variant; variant="${1#AG_}"; variant="${variant%%_*}"; echo "AG_${variant}_CX_L_1"; echo LG_F ;;
         AG_*_F_2) local variant; variant="${1#AG_}"; variant="${variant%%_*}"; echo "AG_${variant}_CX_L_2"; echo "AG_${variant}_F_1" ;;
         AG_*_E_*) local variant; variant="${1#AG_}"; variant="${variant%%_*}"; echo "AG_${variant}_F_${1##*_}" ;;
-        AG_*_collect_2) local variant; variant="${1#AG_}"; variant="${variant%%_*}"; echo "AG_${variant}_F_1" ;;
+        AG_*_collect_2) local variant; variant="${1#AG_}"; variant="${variant%%_*}"; echo "AG_${variant}_F_1"; echo "AG_${variant}_E_1" ;;
         AG_report)
             for variant in fail all; do for round_id in 1 2; do echo "AG_${variant}_E_$round_id"; done; done
             ;;
@@ -692,5 +692,8 @@ for stage in "${STAGES[@]}"; do
         run_attempt "$stage" 0
         rc=$?
     fi
-    if ((rc != 0)); then echo "$stage: 종료 코드 $rc" >&2; fi
+    if ((rc != 0)); then
+        echo "$stage: 종료 코드 $rc; stopping so this stage can be resumed first" >&2
+        exit "$rc"
+    fi
 done

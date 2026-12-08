@@ -5507,9 +5507,9 @@ def _stage_dispatch(stage: str, workers: int):
             result = run_ps(step, workers, flow_dir=flow_dir, stage_prefix="AG",
                 eval_name=f"{variant}_E_{round_id}", seed_ids=SEEDS,
                 eval_output_directory=_aug_round_dir(variant, round_id, "eval"))
-            collection = _read_json(_aug_collection_dir(variant, round_id) / "summary.json")
-            labels = _read_json(_aug_round_dir(variant, round_id, "cx_labels") / "summary.json")
-            training = _read_json(flow_dir / "summary.json")
+            collection = read_json(_aug_collection_dir(variant, round_id) / "summary.json")
+            labels = read_json(_aug_round_dir(variant, round_id, "cx_labels") / "summary.json")
+            training = read_json(flow_dir / "summary.json")
             _append_aug_progress(variant, round_id, result, collection, labels, training)
             return result
         if kind == "collect":

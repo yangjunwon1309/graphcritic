@@ -3233,8 +3233,9 @@ def generate_pm_long300_report():
     offline_rows = []
     for step in LG_STEPS:
         evaluation = load(PM_LONG300_EVAL / f"E_{step}" / "summary.json")
-        offline_rows.append((step, score(evaluation), _fmt(evaluation.get("success_length_p50")),
-                             _fmt(mse.get(step))))
+        successes = evaluation.get("successes")
+        offline_rows.append((step, f"{successes}/50" if successes is not None else "—",
+                             _fmt(evaluation.get("success_length_p50")), _fmt(mse.get(step))))
     _table(lines, ("step", "성공 (/50)", "성공 길이 p50", "학습 MSE"), offline_rows)
     lines.extend(("", "학습 초:", _fmt(flow_summary.get("seconds")), "",
         "참조(상수): 100k 스케줄 pm 25k/50k/75k/100k = 10/20/16/26; "
@@ -3250,7 +3251,7 @@ def generate_pm_long300_report():
         ("π₀′", "300k", "offline: 0→3e-4→0", "없음", 0, 0, score(pi0_eval)),
         ("B0", "300k", "3e-5 warmup/cosine", "없음", 0, 0, score(b0_eval)),
         ("B1", "300k", "3e-5 warmup/cosine", "CX 교차 상태", b1_train.get("N_on", "—"),
-         _fmt(b1_train.get("actual_online_fraction", b1_train.get("f"))), score(b1_eval)),
+         _fmt(b1_train.get("f")), score(b1_eval)),
         ("V3 참조", "100k", "3e-5 constant", "온라인 포함", 2129, 0.25, "20/50"),
         ("CX 참조", "100k", "3e-5 constant", "CX", "—", "—", "26/50"),
         ("CX2 참조", "100k", "3e-5 constant", "CX2", "—", "—", "21/50"),

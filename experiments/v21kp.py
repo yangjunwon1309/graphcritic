@@ -869,10 +869,6 @@ def _kitchen_worker(worker_id, task_queue, messages, replies, target_tasks):
     for key, value in {"CUDA_VISIBLE_DEVICES": "", "JAX_PLATFORMS": "cpu", "OMP_NUM_THREADS": "1",
                        "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}.items():
         os.environ[key] = value
-    import gymnasium as gym
-    import gymnasium_robotics
-    import minari
-    from v21k_kitchen_eval import _kitchen_compat, _target_status
     dataset = None; env = None
     def own_memory():
         pss=rss=0
@@ -884,6 +880,10 @@ def _kitchen_worker(worker_id, task_queue, messages, replies, target_tasks):
         except (OSError,ValueError):pass
         return pss,rss
     try:
+        import gymnasium as gym
+        import gymnasium_robotics
+        import minari
+        from v21k_kitchen_eval import _kitchen_compat, _target_status
         _kitchen_compat(); gym.register_envs(gymnasium_robotics)
         dataset = minari.load_dataset(DATASET_ID)
         env = dataset.recover_environment()
@@ -1003,10 +1003,17 @@ def _run_tasks(tasks, flow_step, *, flow_dir=FLOW, workers=None, probe=False):
     processes = [context.Process(target=_kitchen_worker,
         args=(i, task_q, messages, reply_qs[i], target_tasks), name=f"v21kp-worker-{i}") for i in range(nprobe)]
     old_env = {k: os.environ.get(k) for k in ("CUDA_VISIBLE_DEVICES", "JAX_PLATFORMS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")}
+    # spawn transfers the coordinator's sys.path to the Kitchen interpreter.
+    # Put Kitchen's site-packages ahead of bench packages for worker imports.
+    kitchen_site = str(KITCHEN_PY.parent.parent / "lib/python3.11/site-packages")
+    old_sys_path = sys.path.copy()
     try:
+        if kitchen_site not in sys.path:
+            sys.path.insert(0, kitchen_site)
         for k,v in {"CUDA_VISIBLE_DEVICES":"", "JAX_PLATFORMS":"cpu", "OMP_NUM_THREADS":"1", "MKL_NUM_THREADS":"1", "OPENBLAS_NUM_THREADS":"1"}.items(): os.environ[k]=v
         for p in processes: p.start()
     finally:
+        sys.path[:] = old_sys_path
         for k,v in old_env.items():
             if v is None: os.environ.pop(k,None)
             else: os.environ[k]=v

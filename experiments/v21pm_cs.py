@@ -1,0 +1,1417 @@
+#!/usr/bin/env python3
+"""Can/Square adaptation of the v2.1pm P_lambda flow experiment."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import sys
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "experiments"), str(ROOT / "third_party/dqc"),
+                str(ROOT / "third_party/qc"), str(ROOT / "third_party/fql")]
+
+TASKS = ("canwo", "canwb", "sqwo", "sqwb")
+TASK_CONFIG = {
+    "canwo": {
+        "source": ROOT / "outputs/robomimic/can_mh/v21gf_can2/wo20",
+        "reported_source": ROOT / "outputs/robomimic/can_mh/v21gf_can/wo20",
+        "subset": ROOT / "outputs/robomimic/can_mh/v21/data/gsr_subset.hdf5",
+        "cost": ROOT / "outputs/robomimic/can_mh/v21b/graph/cost_steps.npy",
+        "feature": "can", "task": "can", "phase": "previous_action",
+        "horizon": 400,
+    },
+    "canwb": {
+        "source": ROOT / "outputs/robomimic/can_mh/v21gf_can4/wb20",
+        "reported_source": ROOT / "outputs/robomimic/can_mh/v21gf_can/wb20",
+        "subset": ROOT / "outputs/robomimic/can_mh/v21wb/data/wb_subset.hdf5",
+        "cost": ROOT / "outputs/robomimic/can_mh/v21wb/graph/cost_steps.npy",
+        "feature": "can", "task": "can", "phase": "hysteresis",
+        "horizon": 400,
+    },
+    "sqwo": {
+        "source": ROOT / "outputs/robomimic/square_mh/v21gf_o",
+        "reported_source": ROOT / "outputs/robomimic/square_mh/v21gf_o",
+        "subset": ROOT / "outputs/robomimic/square_mh/v21/data/gsr_subset.hdf5",
+        "cost": ROOT / "outputs/robomimic/square_mh/v21b/graph/cost_steps.npy",
+        "feature": "square", "task": "square", "phase": "observation",
+        "horizon": 400,
+    },
+    "sqwb": {
+        "source": ROOT / "outputs/robomimic/square_mh/v21gf_wb",
+        "reported_source": ROOT / "outputs/robomimic/square_mh/v21gf_wb",
+        "subset": ROOT / "outputs/robomimic/square_mh/v21wb/data/wb_subset.hdf5",
+        "cost": ROOT / "outputs/robomimic/square_mh/v21wb/graph/cost_steps.npy",
+        "feature": "square", "task": "square", "phase": "observation",
+        "horizon": 400,
+    },
+}
+BASE = ROOT / "outputs/robomimic/v21pm_cs"
+PROGRESS = ROOT / "docs/reports/v2.1pm_cs_progress.md"
+REPORT = ROOT / "docs/reports/v2.1pm_cs.md"
+NVAR = 3
+K = 16
+SOLVE_K = 60
+SOLVE_SIGMA = 0.1
+RHO = 0.01
+EPS = 1e-6
+FLOW_STEPS = 10
+FLOW_TOTAL = 300_000
+FLOW_CHECKPOINTS = tuple(range(50_000, 300_001, 50_000))
+FLOW_BATCH = 256
+
+
+def _sha(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _write_json(path: Path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _read_json(path: Path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _task_dir(task: str) -> Path:
+    return BASE / task
+
+
+def _cfg(task: str):
+    if task not in TASK_CONFIG:
+        raise ValueError(f"unknown task {task}")
+    return TASK_CONFIG[task]
+
+
+def _configure(task: str):
+    import v21gf_data as data
+    import v21gf_learning as learning
+    cfg = _cfg(task)
+    source = cfg["source"]
+    graph = source / "graph"
+    stats = _read_json(source / "constants.json")
+    data.OUT = source
+    data.ROWS = len(np_load(graph / "states.npy"))
+    data.TASK = cfg["task"]
+    learning.data = data
+    if cfg["phase"] == "hysteresis":
+        phase_file = source / "phase/data_closed.npy"
+        phase_array = np_load(phase_file)
+        def phase_closed(rows, offsets=None, actions=None):
+            ids = np.asarray(rows, dtype=np.int64).reshape(-1)
+            return np.asarray(phase_array[ids], dtype=bool)
+        data.phase_closed_for_rows = phase_closed
+    return data, learning, cfg, stats
+
+
+def np_load(path: Path):
+    import numpy as np
+    return np.load(path, mmap_mode="r", allow_pickle=False)
+
+
+def _phase_rows(task: str, data, rows, offsets, actions):
+    import numpy as np
+    cfg = _cfg(task)
+    ids = np.asarray(rows, dtype=np.int64).reshape(-1)
+    if cfg["phase"] == "observation":
+        return None
+    if cfg["phase"] == "hysteresis":
+        return np.asarray(np_load(cfg["source"] / "phase/data_closed.npy")[ids], dtype=bool)
+    return data.phase_closed_for_rows(ids, offsets, actions)
+
+
+def _features(task: str, source: Path, stats, raw_obs):
+    import numpy as np
+    from v21gf_can2_geometry import raw_new
+    if _cfg(task)["feature"] == "can":
+        values = raw_new(np.asarray(raw_obs, dtype=np.float64))
+        return ((values - np.asarray(stats["mu_new"], dtype=np.float64)) /
+                np.asarray(stats["sigma_new"], dtype=np.float64)).astype(np.float32)
+    obs_mean = np.asarray(stats["obs_mean"], dtype=np.float64)
+    obs_std = np.asarray(stats["obs_std"], dtype=np.float64)
+    return ((np.asarray(raw_obs, dtype=np.float64) - obs_mean) / obs_std).astype(np.float32)
+
+
+def _source_hashes(task: str):
+    cfg = _cfg(task)
+    source = cfg["source"]
+    graph = source / "graph"
+    names = [cfg["subset"], cfg["cost"], source / "constants.json", graph / "states.npy",
+             graph / "actions.npy", graph / "offsets.npy", graph / "normalized.npy",
+             source / "flow/training_state.msgpack", *(source / f"inverse/seed_{i}.msgpack" for i in range(5))]
+    if cfg["feature"] == "can":
+        names.append(graph / "neighbor_normalized.npy")
+    else:
+        names.append(source / "normalized23.npy")
+    if cfg["phase"] == "hysteresis":
+        names.append(source / "phase/data_closed.npy")
+    if task == "canwb":
+        names.append(source / "candidates/round_0/table.npz")
+    missing = [str(p) for p in names if not Path(p).is_file()]
+    if missing:
+        raise FileNotFoundError(json.dumps({"task": task, "missing": missing}, ensure_ascii=False))
+    return {str(p): _sha(p) for p in names}
+
+
+def _offset_meta(offsets):
+    import numpy as np
+    offsets = np.asarray(offsets, dtype=np.int64)
+    lengths = np.diff(offsets)
+    demo = np.repeat(np.arange(len(lengths), dtype=np.int64), lengths)
+    frame = np.arange(int(offsets[-1]), dtype=np.int64) - np.repeat(offsets[:-1], lengths)
+    return np.column_stack((demo, frame, np.repeat(lengths, lengths)))
+
+
+def _candidate_table(task, data, stats):
+    import numpy as np
+    from v21gf_candidates import build_candidate_table, load_candidate_table
+    cfg = _cfg(task)
+    source = cfg["source"]
+    if task == "canwb":
+        table = load_candidate_table(source / "candidates/round_0/table.npz")
+    else:
+        graph = data.graph_dir(0)
+        feature_path = graph / "neighbor_normalized.npy" if cfg["feature"] == "can" else source / "normalized23.npy"
+        feature = np_load(feature_path)
+        offsets = np_load(graph / "offsets.npy")
+        cost = np_load(graph / "cost_steps_v.npy")
+        table = build_candidate_table(feature, _offset_meta(offsets), cost, offline_rows=len(feature))
+    table.kappa = float(stats.get("kappa_new", stats.get("kappa")))
+    return table
+
+
+def _query_feature(task, source, stats, state_norm):
+    import numpy as np
+    if _cfg(task)["feature"] == "can":
+        from v21gf_can2_geometry import raw_new
+        raw = np.asarray(state_norm, dtype=np.float64)[:23] * np.asarray(stats["sigma_s"][:23]) + np.asarray(stats["mu_s"][:23])
+        value = raw_new(raw)
+        return ((value - np.asarray(stats["mu_new"])) / np.asarray(stats["sigma_new"])).astype(np.float32)
+    raw = np.asarray(state_norm, dtype=np.float64)[:23] * np.asarray(stats["sigma_s"][:23]) + np.asarray(stats["mu_s"][:23])
+    return ((raw - np.asarray(stats["obs_mean"])) / np.asarray(stats["obs_std"])).astype(np.float32)
+
+
+def _perturbed_state(task, states_norm, stats, rng, scale):
+    import numpy as np
+    x = np.asarray(states_norm, dtype=np.float32).copy()
+    if _cfg(task)["feature"] == "can":
+        x[:, :23] += rng.normal(0.0, scale, size=x[:, :23].shape).astype(np.float32)
+    else:
+        raw = x[:, :23].astype(np.float64) * np.asarray(stats["sigma_s"][:23]) + np.asarray(stats["mu_s"][:23])
+        o = (raw - np.asarray(stats["obs_mean"])) / np.asarray(stats["obs_std"])
+        o += rng.normal(0.0, scale, size=o.shape)
+        raw = o * np.asarray(stats["obs_std"]) + np.asarray(stats["obs_mean"])
+        x[:, :23] = ((raw - np.asarray(stats["mu_s"][:23])) /
+                     np.asarray(stats["sigma_s"][:23])).astype(np.float32)
+    return x
+
+
+def _calibrate_perturb_scale(task, data, stats, table, graph_obs, offsets, actions, kappa):
+    import numpy as np
+    from v21gf_candidates import query_candidates
+    pair_rows = data.pair_rows(offsets)
+    sample_rows = np.random.default_rng(0).choice(len(graph_obs), size=min(10_000, len(graph_obs)), replace=False)
+    noise = np.random.default_rng(1).normal(size=(len(sample_rows), 23))
+    base_s = np.asarray(np_load(data.graph_dir(0) / "normalized.npy")[sample_rows], dtype=np.float32)
+    start = float(stats.get("perturb_scale", stats.get("sigma_p")))
+    scale = start
+    history = []
+    # The v2.1gf task-specific perturbation is defined in Can sbar or Square observation space.
+    base_feature = _features(task, _cfg(task)["source"], stats, np.asarray(graph_obs[sample_rows, :23]))
+    for _ in range(6):
+        if _cfg(task)["feature"] == "can":
+            varied = base_s.copy()
+            varied[:, :23] += (noise * scale).astype(np.float32)
+            raw = varied[:, :23].astype(np.float64) * np.asarray(stats["sigma_s"][:23]) + np.asarray(stats["mu_s"][:23])
+            from v21gf_can2_geometry import raw_new
+            feat = (raw_new(raw) - np.asarray(stats["mu_new"])) / np.asarray(stats["sigma_new"])
+        else:
+            feat = base_feature.astype(np.float64) + noise * scale
+        displacement = np.linalg.norm(np.asarray(feat, dtype=np.float64) - base_feature.astype(np.float64), axis=1)
+        value = float(np.median(float(kappa) * displacement))
+        history.append({"scale": scale, "median_kappa_feature_distance": value})
+        if abs(value - 5.0) <= 0.1:
+            break
+        if value <= 0:
+            break
+        scale *= 5.0 / value
+    return float(scale), history
+
+
+def setup(task):
+    import numpy as np
+    import v21gf_data as data
+    import v21pf_flow as pf
+    data, _learning, cfg, stats = _configure(task)
+    hashes = _source_hashes(task)
+    graph = data.graph_dir(0)
+    states = np_load(graph / "states.npy")
+    raw = states[:, :23]
+    offsets, actions = np_load(graph / "offsets.npy"), np_load(graph / "actions.npy")
+    cost = np_load(graph / "cost_steps_v.npy")
+    if len(states) != len(cost) or int(offsets[-1]) != len(states):
+        raise RuntimeError(f"state/cost/offset rows: {len(states)}/{len(cost)}/{offsets[-1]}")
+    table = _candidate_table(task, data, stats)
+    tau = float(stats.get("tau_new", stats.get("tau_s")))
+    kappa = float(stats.get("kappa_new", stats.get("kappa")))
+    # Fit the same v2.1pm κ_z from all in-demo five-step transitions.
+    pair = data.pair_rows(offsets)
+    phase = _phase_rows(task, data, pair, offsets, actions)
+    pair_z = data.goal(raw[pair], raw[pair + 5], phase_closed=phase)
+    z0 = data.goal(raw[pair], raw[pair], phase_closed=phase)
+    delta = (np.asarray(pair_z, np.float64) - np.asarray(z0, np.float64)) / np.asarray(stats["sigma_z"], np.float64)
+    norms = np.linalg.norm(delta, axis=1)
+    finite = np.isfinite(norms) & (norms > 0)
+    kappa_z = float(np.median(5.0 / norms[finite]))
+    graph_obs = raw
+    perturb_scale, perturb_history = _calibrate_perturb_scale(task, data, stats, table, graph_obs,
+                                                               offsets, actions, kappa)
+    constants = {"task": task, "tau": tau, "kappa": kappa, "kappa_z": kappa_z,
+                 "rho": RHO, "epsilon": EPS, "K": SOLVE_K, "centering_sigma": SOLVE_SIGMA,
+                 "perturb_scale": perturb_scale, "perturb_calibration": perturb_history,
+                 "perturb_target_step": 5.0, "perturb_sample_rows": int(len(sample_rows := np.random.default_rng(0).choice(len(raw), size=min(10_000,len(raw)), replace=False))),
+                 "source_hashes": hashes, "source": str(cfg["source"]),
+                 "reported_source": str(cfg["reported_source"]), "candidate_rows": len(table),
+                 "data_rows": len(states), "demo_count": len(offsets)-1,
+                 "phase_rule": cfg["phase"], "horizon": cfg["horizon"]}
+    out = _task_dir(task)
+    out.mkdir(parents=True, exist_ok=True)
+    _write_json(out / "pf_constants.json", constants)
+    summary = {"task": task, "source_hashes": hashes, "constants": constants,
+               "row_count": len(states), "finite_cost_rows": int(np.isfinite(cost).sum()),
+               "candidate_rows": len(table), "completed": True}
+    _write_json(out / "setup.json", summary)
+    return summary
+
+
+def _make_teacher_batch(task, states_norm, rows, *, stats, constants, table, graph_obs,
+                        phases, zhat, mprev, allow_replacement, use_full_E, rng=None):
+    import numpy as np
+    import v21pf_flow as pf
+    from v21gf_candidates import query_candidates
+    source = _cfg(task)["source"]
+    graph = source / "graph"
+    offsets = np_load(graph / "offsets.npy")
+    s = np.asarray(states_norm, dtype=np.float32)
+    n = len(s)
+    q = np.stack([_query_feature(task, source, stats, row) for row in s]).astype(np.float32)
+    queried = query_candidates(q, table, constants["tau"], constants["kappa"])
+    E = np.asarray(queried.in_E, dtype=bool)
+    E_size = E.sum(axis=1)
+    short = E & (constants["kappa"] * queried.dist16 <= 5.0)
+    source_mask = E if use_full_E else short
+    selected_count = source_mask.sum(axis=1)
+    eligible = E_size if (allow_replacement and not use_full_E) else selected_count
+    valid = eligible > 0
+    result = {"states": s.astype(np.float32), "zhat": np.asarray(zhat, np.float32),
+              "mprev": np.asarray(mprev, np.uint8), "valid": valid,
+              "goals": np.zeros((n, 17, 8), dtype=np.float32),
+              "weights": np.zeros((n, 17), dtype=np.float32),
+              "energy": np.full((n, 17), np.inf, dtype=np.float32),
+              "map_slot": np.zeros(n, dtype=bool), "E_size": E_size.astype(np.int16),
+              "short_size": short.sum(axis=1).astype(np.int16),
+              "nearest_replacement": np.zeros(n, dtype=bool), "solver_fallback": np.zeros(n, dtype=bool),
+              "weight_map": np.zeros(n, dtype=np.float32), "rho": np.full(n, RHO, dtype=np.float32),
+              "best_motion": np.zeros((n, 8), dtype=np.float32)}
+    local = np.flatnonzero(valid)
+    if not len(local):
+        return result
+    candidate_mask = source_mask[local].copy()
+    nearest_only = ~candidate_mask.any(axis=1)
+    if allow_replacement:
+        candidate_mask[nearest_only, 0] = True
+    elif nearest_only.any():
+        raise RuntimeError("full-E labels have an empty source set")
+    result["nearest_replacement"][local] = nearest_only
+    positions = queried.idx16[local]
+    successor = table.cand_succ_index[positions]
+    active_row, active_slot = np.nonzero(candidate_mask)
+    active_rows = local[active_row]
+    target_rows = successor[active_row, active_slot]
+    phase_active = None if phases is None else np.asarray(phases, dtype=bool)[active_rows]
+    curr_raw = np.asarray(s[active_rows, :23], dtype=np.float64) * np.asarray(stats["sigma_s"][:23]) + np.asarray(stats["mu_s"][:23])
+    target_raw = np.asarray(graph_obs[target_rows, :23], dtype=np.float64)
+    raw_z = data_goal(task, curr_raw, target_raw, phase_active)
+    z = ((raw_z - np.asarray(stats["mu_z"], np.float64)) / np.asarray(stats["sigma_z"], np.float64)).astype(np.float32)
+    zbar = np.zeros((len(local), K, 8), dtype=np.float32)
+    zbar[active_row, active_slot] = z
+    features = np.asarray(table.cand_onew[positions], dtype=np.float64)
+    delta_t = features - q[local, None, :].astype(np.float64)
+    delta_t[~candidate_mask] = 0.0
+    delta_z = zbar.astype(np.float64) - np.asarray(zhat, np.float64)[local, None, :]
+    delta_z[~candidate_mask] = 0.0
+    G_T = np.einsum("bpd,bqd->bpq", delta_t, delta_t, optimize=True)
+    G_Z = np.einsum("bpd,bqd->bpq", delta_z, delta_z, optimize=True)
+    both = ~candidate_mask[:, :, None] & ~candidate_mask[:, None, :]
+    G_T[both] = 0.0
+    G_Z[both] = 0.0
+    lin = 5.0 + np.asarray(table.cand_C_succ[positions], dtype=np.float64)
+    lin[~candidate_mask] = 0.0
+    lam, _objective, _iters, _conv, fallback, _pg = pf.solve_pd(
+        G_T, G_Z, lin, np.asarray(mprev, dtype=np.float64)[local], candidate_mask,
+        kappa_t=float(constants["kappa"]), kappa_z=float(constants["kappa_z"]),
+        rho=RHO, eps=EPS, sigma=SOLVE_SIGMA, K_use=SOLVE_K, batch_size=pf.SOLVE_BATCH)
+    lam = np.asarray(lam, dtype=np.float64)
+    diag_t = np.maximum(np.diagonal(G_T, axis1=1, axis2=2), 0.0)
+    diag_z = np.maximum(np.diagonal(G_Z, axis1=1, axis2=2), 0.0)
+    E_node = lin + constants["kappa"] * np.sqrt(diag_t) + \
+        np.asarray(mprev, np.float64)[local, None] * constants["kappa_z"] * np.sqrt(diag_z)
+    E_node[~candidate_mask] = np.inf
+    mix_t = np.maximum(np.einsum("bi,bij,bj->b", lam, G_T, lam, optimize=True), 0.0)
+    mix_z = np.maximum(np.einsum("bi,bij,bj->b", lam, G_Z, lam, optimize=True), 0.0)
+    E_map_raw = np.einsum("bi,bi->b", lam, lin, optimize=True) + constants["kappa"] * np.sqrt(mix_t) + \
+        np.asarray(mprev, np.float64)[local] * constants["kappa_z"] * np.sqrt(mix_z)
+    map_slot = np.max(lam, axis=1) < 0.999
+    all_energy = np.full((len(local), 17), np.inf, dtype=np.float64)
+    all_energy[:, :16] = E_node
+    all_energy[map_slot, 16] = E_map_raw[map_slot]
+    minimum = np.min(all_energy, axis=1)
+    weights = np.exp(-(all_energy - minimum[:, None]))
+    weights[~np.isfinite(all_energy)] = 0.0
+    weights /= weights.sum(axis=1, keepdims=True)
+    mix_goal = np.einsum("bi,bid->bd", lam, zbar.astype(np.float64), optimize=True)
+    goals = np.zeros((len(local), 17, 8), dtype=np.float32)
+    goals[:, :16] = zbar
+    goals[map_slot, 16] = mix_goal[map_slot].astype(np.float32)
+    best = np.argmax(weights, axis=1)
+    result["goals"][local] = goals
+    result["weights"][local] = weights.astype(np.float32)
+    result["energy"][local] = all_energy.astype(np.float32)
+    result["map_slot"][local] = map_slot
+    result["weight_map"][local] = weights[:, 16]
+    result["solver_fallback"][local] = fallback
+    result["best_motion"][local] = goals[np.arange(len(local)), best]
+    return result
+
+
+def data_goal(task, current, target, phase):
+    import v21gf_data as data
+    data.TASK = _cfg(task)["task"]
+    return data.goal(current, target, phase_closed=phase)
+
+
+def labels(task):
+    import numpy as np
+    import v21gf_data as data
+    data, _learning, cfg, stats = _configure(task)
+    constants = _read_json(_task_dir(task) / "pf_constants.json")
+    graph = data.graph_dir(0)
+    raw = np_load(graph / "states.npy")
+    normalized = np_load(graph / "normalized.npy")
+    offsets, actions = np_load(graph / "offsets.npy"), np_load(graph / "actions.npy")
+    phases_all = _phase_rows(task, data, np.arange(len(raw)), offsets, actions)
+    table = _candidate_table(task, data, stats)
+    n = len(raw)
+    pair_rows = data.pair_rows(offsets)
+    has_prev = pair_rows - 5 >= offsets[np.searchsorted(offsets, pair_rows, side="right") - 1]
+    previous_rows = np.maximum(pair_rows - 5, 0)
+    prior_phase = None if phases_all is None else phases_all[previous_rows]
+    current_raw = np.asarray(raw[pair_rows, :23], dtype=np.float64)
+    previous_raw = np.asarray(raw[previous_rows, :23], dtype=np.float64)
+    zhat_raw = data_goal(task, previous_raw, current_raw, prior_phase)
+    zhat = ((zhat_raw - np.asarray(stats["mu_z"])) / np.asarray(stats["sigma_z"])).astype(np.float32)
+    zhat[~has_prev] = 0.0
+    m = has_prev.astype(np.uint8)
+    row_to_pair = np.full(n, -1, dtype=np.int64)
+    row_to_pair[pair_rows] = np.arange(len(pair_rows))
+    out = _task_dir(task) / "labels"
+    out.mkdir(parents=True, exist_ok=True)
+    shape = (NVAR * n,)
+    arrays = {
+        "states": np.lib.format.open_memmap(out / "states.npy", mode="w+", dtype="float32", shape=(3*n, 46)),
+        "zhat": np.lib.format.open_memmap(out / "zhat.npy", mode="w+", dtype="float32", shape=(3*n, 8)),
+        "mprev": np.lib.format.open_memmap(out / "mprev.npy", mode="w+", dtype="uint8", shape=shape),
+        "valid": np.lib.format.open_memmap(out / "valid.npy", mode="w+", dtype="bool", shape=shape),
+        "goals": np.lib.format.open_memmap(out / "goals.npy", mode="w+", dtype="float32", shape=(3*n, 17, 8)),
+        "weights": np.lib.format.open_memmap(out / "weights.npy", mode="w+", dtype="float32", shape=(3*n, 17)),
+        "energy": np.lib.format.open_memmap(out / "energy.npy", mode="w+", dtype="float32", shape=(3*n, 17)),
+        "source_ids": np.lib.format.open_memmap(out / "source_ids.npy", mode="w+", dtype="int32", shape=(3*n, 2)),
+    }
+    for arr in arrays.values():
+        arr[...] = 0
+    arrays["energy"][...] = np.inf
+    rng1, rng2 = np.random.default_rng(0), np.random.default_rng(0)
+    rng2.normal(0.0, constants["perturb_scale"], size=(n, 23))
+    metrics = []
+    for variant in range(3):
+        started = time.perf_counter()
+        rng = None if variant == 0 else (rng1 if variant == 1 else rng2)
+        total = {"valid": 0, "E_empty": 0, "E_s_empty": 0, "nearest_replacement": 0,
+                 "map_count": 0, "map_weight": [], "seconds": 0.0}
+        for lo in range(0, len(pair_rows), 1024):
+            hi = min(lo + 1024, len(pair_rows))
+            ids = pair_rows[lo:hi]
+            x = np.asarray(normalized[ids], dtype=np.float32).copy()
+            if rng is not None:
+                x = _perturbed_state(task, x, stats, rng, constants["perturb_scale"])
+            pair_index = np.arange(lo, hi)
+            zhat_batch, m_batch = zhat[lo:hi], m[lo:hi]
+            phase_batch = None if phases_all is None else phases_all[ids]
+            teacher = _make_teacher_batch(task, x, ids, stats=stats, constants=constants,
+                table=table, graph_obs=raw, phases=phase_batch, zhat=zhat_batch, mprev=m_batch,
+                allow_replacement=True, use_full_E=False)
+            target_index = variant*n + ids
+            arrays["states"][target_index] = x
+            arrays["zhat"][target_index] = zhat_batch
+            arrays["mprev"][target_index] = m_batch
+            arrays["valid"][target_index] = teacher["valid"]
+            arrays["goals"][target_index] = teacher["goals"]
+            arrays["weights"][target_index] = teacher["weights"]
+            arrays["energy"][target_index] = teacher["energy"]
+            arrays["source_ids"][target_index, 0] = ids
+            arrays["source_ids"][target_index, 1] = variant
+            total["valid"] += int(teacher["valid"].sum())
+            total["E_empty"] += int(np.count_nonzero(teacher["E_size"] == 0))
+            total["E_s_empty"] += int(np.count_nonzero((teacher["E_size"] > 0) & (teacher["short_size"] == 0)))
+            total["nearest_replacement"] += int(teacher["nearest_replacement"].sum())
+            valid_map = teacher["valid"]
+            total["map_count"] += int(np.count_nonzero(teacher["map_slot"] & teacher["valid"]))
+            if valid_map.any():
+                total["map_weight"].extend(teacher["weight_map"][valid_map].tolist())
+            print(f"CS_{task}_labels variant={variant} rows={hi}/{len(pair_rows)}", flush=True)
+        total["seconds"] = time.perf_counter() - started
+        total["rows"] = int(len(pair_rows))
+        total["valid_fraction"] = total["valid"] / max(1, len(pair_rows))
+        total["E_empty_fraction"] = total["E_empty"] / max(1, len(pair_rows))
+        total["E_s_empty_fraction"] = total["E_s_empty"] / max(1, len(pair_rows))
+        total["nearest_replacement_fraction"] = total["nearest_replacement"] / max(1, len(pair_rows))
+        total["MAP_slot_fraction"] = total["map_count"] / max(1, total["valid"])
+        total["w_MAP_p50"] = float(np.percentile(total["map_weight"], 50)) if total["map_weight"] else None
+        del total["map_weight"]
+        metrics.append(total)
+    for arr in arrays.values():
+        arr.flush()
+    summary = {"task": task, "rows_per_variant": len(pair_rows), "variants": metrics,
+               "valid_total": int(np.count_nonzero(arrays["valid"])), "arrays": {k: str(out/f"{k}.npy") for k in arrays},
+               "completed": True}
+    _write_json(out / "summary.json", summary)
+    return summary
+
+
+def _flow_model():
+    import jax
+    import jax.numpy as jnp
+    from utils.networks import ActorAdaLNZeroVectorField
+    model = ActorAdaLNZeroVectorField(hidden_dim=512, action_dim=8)
+    template = model.init(jax.random.PRNGKey(0), jnp.zeros((1, 46), jnp.float32),
+                          actions=jnp.zeros((1, 8), jnp.float32),
+                          times=jnp.zeros((1, 1), jnp.float32))["params"]
+    return model, template
+
+
+def _save_tree(path, tree):
+    import flax.serialization as serial
+    import jax
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(serial.to_bytes(jax.device_get(tree)))
+    tmp.replace(path)
+    return _sha(path)
+
+
+def _fit_flow(task, round_id=0):
+    import numpy as np
+    import jax
+    import jax.numpy as jnp
+    import optax
+    from agents.dqc import DQCAgent, actor_warmup_cosine_lr
+    task_out = _task_dir(task)
+    labels_dir = task_out / ("labels" if round_id == 0 else f"online/round_{round_id}/labels")
+    arrays = {key: np_load(labels_dir / f"{key}.npy") for key in ("states", "zhat", "mprev", "goals", "weights", "valid")}
+    valid_rows = np.flatnonzero(arrays["valid"])
+    if not len(valid_rows):
+        raise RuntimeError(f"no valid training rows: {labels_dir}")
+    output = task_out / ("flow" if round_id == 0 else f"online/round_{round_id}/flow")
+    output.mkdir(parents=True, exist_ok=True)
+    model, params = _flow_model()
+    optimizer = optax.scale_by_adam()
+    ema, opt_state, key = params, optimizer.init(params), jax.random.PRNGKey(0)
+    previous_count = 0
+    if round_id:
+        previous_count = 300_000 + 20_000 * (round_id - 1)
+        prior = task_out / ("flow/training_state.msgpack" if round_id == 1 else
+                            f"online/round_{round_id-1}/flow/training_state.msgpack")
+        import flax.serialization as serial
+        params, ema, opt_state, key = serial.from_bytes((params, ema, opt_state, key), prior.read_bytes())
+    total_steps = 300_000 if round_id == 0 else 20_000
+    @jax.jit
+    def update(params, ema, opt_state, key, step, cond, goal):
+        key, kt, ke = jax.random.split(key, 3)
+        t = DQCAgent.sample_adaln_flow_times(kt, FLOW_BATCH)
+        noise = jax.random.normal(ke, goal.shape)
+        mixed = (1.0 - t) * noise + t * goal
+        def objective(p):
+            pred = model.apply({"params": p}, cond, actions=mixed, times=t)
+            return jnp.mean((pred - (goal - noise)) ** 2)
+        loss, grad = jax.value_and_grad(objective)(params)
+        updates, opt_state = optimizer.update(grad, opt_state, params)
+        lr = actor_warmup_cosine_lr(step, total_steps=FLOW_TOTAL) if round_id == 0 else \
+            actor_warmup_cosine_lr(step, peak_lr=3e-5, warmup_steps=500, total_steps=20_000)
+        params = optax.apply_updates(params, jax.tree.map(lambda v: -lr*v, updates))
+        decay = DQCAgent.ema_decay(step + previous_count)
+        ema = jax.tree.map(lambda old, new: decay*old + (1.0-decay)*new, ema, params)
+        return params, ema, opt_state, key, loss
+    rng = np.random.default_rng(0 if round_id == 0 else round_id)
+    history, checkpoint_hashes = [], {}
+    for step in range(total_steps):
+        selected = rng.choice(valid_rows, size=FLOW_BATCH, replace=True)
+        cdf = np.cumsum(np.asarray(arrays["weights"][selected], dtype=np.float64), axis=1)
+        draws = rng.random(FLOW_BATCH)[:, None] * cdf[:, -1:]
+        slot = np.count_nonzero(cdf <= draws, axis=1)
+        goals = np.asarray(arrays["goals"][selected, slot], dtype=np.float32)
+        cond = np.concatenate((np.asarray(arrays["states"][selected], np.float32),
+            np.asarray(arrays["mprev"][selected, None] * arrays["zhat"][selected], np.float32),
+            np.asarray(arrays["mprev"][selected, None], np.float32)), axis=1)
+        params, ema, opt_state, key, loss = update(params, ema, opt_state, key, np.int32(step),
+            jnp.asarray(cond), jnp.asarray(goals))
+        done = step + 1
+        if done % 10_000 == 0:
+            value = float(loss)
+            history.append({"step": done + previous_count, "mse": value})
+            print(f"CS_{task}_flow step={done}/{total_steps} mse={value:.8g}", flush=True)
+        if round_id == 0 and done in FLOW_CHECKPOINTS:
+            checkpoint_hashes[str(done)] = _save_tree(output / f"ema_{done}.msgpack", ema)
+        if round_id and done == total_steps:
+            checkpoint_hashes[str(done + previous_count)] = _save_tree(output / f"ema_{done+previous_count}.msgpack", ema)
+    state_sha = _save_tree(output / "training_state.msgpack", (params, ema, opt_state, key))
+    summary = {"task": task, "round": round_id, "steps": total_steps, "global_step": previous_count + total_steps,
+        "training_rows": int(len(valid_rows)), "mse_every_10000": history, "checkpoints": checkpoint_hashes,
+        "training_state_sha256": state_sha, "devices": [str(d) for d in jax.devices()], "completed": True}
+    _write_json(output / "summary.json", summary)
+    return summary
+
+
+def _flow_predictor(flow_dir: Path, step: int):
+    import numpy as np
+    import flax.serialization as serial
+    import jax
+    import jax.numpy as jnp
+    model, template = _flow_model()
+    params = serial.from_bytes(template, (flow_dir / f"ema_{step}.msgpack").read_bytes())
+    @jax.jit
+    def sample(condition, key):
+        key = jax.random.split(key, 1)[0]
+        z0 = jax.random.normal(key, (8,), dtype=jnp.float32)
+        def body(i, z):
+            t = jnp.full((1, 1), i / FLOW_STEPS, jnp.float32)
+            v = model.apply({"params": params}, condition[None, :], actions=z[None, :], times=t)[0]
+            return z + v / FLOW_STEPS
+        return jax.lax.fori_loop(0, FLOW_STEPS, body, z0)
+    def predict(condition, seed, decision):
+        key = jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(0), int(seed)), int(decision))
+        return np.asarray(sample(jnp.asarray(condition, jnp.float32), key), np.float32)[None, :]
+    return predict
+
+
+def _runtime_neighborhood(task, data, stats, constants, table):
+    import numpy as np
+    from v21gf_candidates import query_candidates
+    cfg = _cfg(task)
+    source, graph = cfg["source"], data.graph_dir(0)
+    raw = np_load(graph / "states.npy")
+    norm = np_load(graph / "normalized.npy")
+    cost = np_load(graph / "cost_steps_v.npy")
+    offsets = np_load(graph / "offsets.npy")
+    class Neighborhood:
+        def __init__(self, round_id):
+            self.raw, self.norm, self.cost, self.offsets = raw, norm, cost, offsets
+            self.stats = {k: np.asarray(v) if isinstance(v, list) else v for k, v in stats.items()}
+            self.table = table
+            self.new_norm = np_load(graph / "neighbor_normalized.npy") if cfg["feature"] == "can" else np_load(source / "normalized23.npy")
+        def query_feature(self, observation):
+            if cfg["feature"] == "can":
+                from v21gf_can2_geometry import raw_new
+                value = raw_new(np.asarray(observation, np.float64)[:23])
+                return ((value - np.asarray(stats["mu_new"])) / np.asarray(stats["sigma_new"])).astype(np.float32)
+            value = (np.asarray(observation, np.float64)[:23] - np.asarray(stats["obs_mean"])) / np.asarray(stats["obs_std"])
+            return value.astype(np.float32)
+        def candidates(self, observation):
+            return query_candidates(self.query_feature(observation), table,
+                                    constants["tau"], constants["kappa"]).row(0)
+        def normalized_goals(self, state_rows, target_rows, phase_closed=None):
+            return (data.goal(state_rows, raw[np.asarray(target_rows, dtype=np.int64)], phase_closed=phase_closed)
+                    - np.asarray(stats["mu_z"])) / np.asarray(stats["sigma_z"])
+    return Neighborhood
+
+
+def _online_choose(task, previous_cache, phase_cache, flow_predictor, inverse, stats, constants, table):
+    import numpy as np
+    import v21gf_data as data
+    from v21gf_phase import phase_sequence
+    cfg = _cfg(task)
+    source = cfg["source"]
+    def choose(neighborhood, _inverse, _flow, mode, observation, previous, stats_arg,
+               seed, decision, frame, previous_action=None, **kwargs):
+        seed = int(seed)
+        if cfg["phase"] == "hysteresis":
+            tracker = phase_cache.get(seed)
+            if frame == 0 or tracker is None:
+                tracker = {"commands": [], "pending": None}
+            if tracker["pending"] is not None:
+                tracker["commands"].extend(float(v) for v in tracker["pending"])
+                tracker["pending"] = None
+            phase_closed = bool(phase_sequence(np.asarray(tracker["commands"] + [0.0], np.float64))[-1])
+        elif cfg["phase"] == "previous_action":
+            phase_closed = bool(previous_action is not None and float(previous_action[6]) > 0.0)
+            tracker = None
+        else:
+            phase_closed, tracker = None, None
+        state_raw = data.state(observation, previous)
+        state_norm = ((state_raw - np.asarray(stats["mu_s"])) / np.asarray(stats["sigma_s"])).astype(np.float32)
+        prev = previous_cache.get(seed)
+        m = int(prev is not None)
+        if m:
+            prior_obs, prior_phase = prev
+            phase_arg = None if cfg["phase"] == "observation" else np.asarray([prior_phase], dtype=bool)
+            raw_z = data.goal(prior_obs[None, :], np.asarray(observation, dtype=np.float64)[None, :], phase_closed=phase_arg)[0]
+            zhat = ((raw_z - np.asarray(stats["mu_z"])) / np.asarray(stats["sigma_z"])).astype(np.float32)
+        else:
+            zhat = np.zeros(8, dtype=np.float32)
+        cond = np.concatenate((state_norm, m * zhat, np.asarray([m], np.float32))).astype(np.float32)
+        zbar = flow_predictor(cond, seed, int(decision))[0]
+        action = np.asarray(inverse(np.r_[state_norm, zbar][None, :])[0], dtype=np.float32)
+        action = np.clip(action, -1.0, 1.0)
+        if tracker is not None:
+            tracker["pending"] = action.reshape(5, 7)[:, 6].astype(np.float64).copy()
+            phase_cache[seed] = tracker
+        previous_cache[seed] = (np.asarray(observation, dtype=np.float64).copy(), phase_closed)
+        result = neighborhood.candidates(observation)
+        detail = {"frame": int(frame), "decision": int(decision), "phase_closed": phase_closed,
+                  "m": m, "coherence": float(np.linalg.norm(zbar - zhat)) if m else None,
+                  "eligible": int(result.E_size), "E_size": int(result.E_size),
+                  "nearest_dist": float(result.nearest_dist), "zbar": zbar.astype(float).tolist()}
+        return action, detail
+    return choose
+
+
+def _eval_dispatch(task, step, seed_name, collect_round=None):
+    import numpy as np
+    import v21gf_data as data
+    import v21gf_learning as learning
+    import v21oc_oracle_continuous_adv as oc
+    data, learning, cfg, stats = _configure(task)
+    constants = _read_json(_task_dir(task) / "pf_constants.json")
+    table = _candidate_table(task, data, stats)
+    data.Neighborhood = _runtime_neighborhood(task, data, stats, constants, table)
+    neighborhood = data.Neighborhood(0)
+    prev_cache, phase_cache = {}, {}
+    if collect_round == 1:
+        flow_dir = _task_dir(task) / "flow"
+        flow_step = 300_000
+    elif collect_round == 2:
+        flow_dir = _task_dir(task) / "online/round_1/flow"
+        flow_step = 320_000
+    else:
+        flow_dir = _task_dir(task) / "flow"
+        flow_step = int(step)
+    flow = _flow_predictor(flow_dir, flow_step)
+    inverse = learning.inverse_predictor(0, clip=True)
+    choose = _online_choose(task, prev_cache, phase_cache, flow, inverse, stats, constants, table)
+    workers = 10
+    os.environ["V21GF_CAN_DATA_PATH"] = str(cfg["subset"])
+    os.environ["V21GF_CAN_DATASET"] = "wo20" if task == "canwo" else "wb20"
+    out = Path(seed_name)
+    is_collect = collect_round is not None
+    out.mkdir(parents=True,exist_ok=True)
+    episodes_path=out/"episodes.jsonl"
+    episodes=oc._jsonl_read(episodes_path)
+    seed_start=(2000+50*(collect_round-1)) if is_collect else (0 if str(seed_name).endswith("_s0") else 1000)
+    seed_ids=tuple(range(seed_start,seed_start+50))
+    if any(int(ep.get("seed",-1)) not in seed_ids for ep in episodes):
+        raise RuntimeError(f"unexpected seed in {episodes_path}")
+    done={int(ep["seed"]) for ep in episodes}
+    tasks=[{"kind":"eval","eval_id":out.relative_to(_task_dir(task)).as_posix(),"seed":seed,
+            "max_frames":400,"capture_trajectory":True,"raw_observation":True,
+            "include_last_action":cfg["task"]=="can"} for seed in seed_ids if seed not in done]
+    pool=oc.WorkerPool(workers) if tasks else None
+    started=time.perf_counter();worker_memory=[]
+    try:
+        for one in tasks: pool.tasks.put(one)
+        pending=len(tasks)
+        while pending:
+            message=pool.messages.get(timeout=180.0)
+            kind,wid,payload=message[:3]
+            if kind=="action_request":
+                _,_,request,_eval_id,seed,decision,frame,obs,previous=message[:9]
+                previous_action=message[9] if len(message)>9 else None
+                try:
+                    action,detail=choose(neighborhood,inverse,flow,"1",obs,previous,stats,seed,decision,frame,
+                                         previous_action=previous_action)
+                    pool.replies[wid].put((request,"ok",action,detail))
+                except Exception as exc:
+                    pool.replies[wid].put((request,"error",str(exc)))
+                    raise
+            elif kind=="task_done":
+                result=payload
+                if is_collect:
+                    trajectory_dir=out/"trajectories";trajectory_dir.mkdir(exist_ok=True)
+                    target=trajectory_dir/f"{int(result['seed'])}.npz";temporary=target.with_suffix(".tmp")
+                    with temporary.open("wb") as handle:
+                        np.savez(handle,observations=result["observations"],executed_actions=result["executed_actions"],
+                                 length=result["length"],success=result["success"],
+                                 success_frame=result["length"] if result["success"] else -1)
+                    temporary.replace(target)
+                row={key:result[key] for key in ("seed","success","length","decision_count","decisions")}
+                row["success_frame"]=row["length"] if row["success"] else None
+                oc._jsonl_append(episodes_path,row);episodes.append(row);pending-=1
+                print(f"{out.name} episode={len(episodes)}/50 seed={row['seed']} success={int(row['success'])}",flush=True)
+            elif kind in ("worker_error","task_error"):
+                raise RuntimeError(json.dumps(payload,ensure_ascii=False))
+    finally:
+        if pool is not None:worker_memory=pool.close()
+    episodes=sorted(episodes,key=lambda x:int(x["seed"]))
+    if len(episodes)!=50 or [int(e["seed"]) for e in episodes]!=list(seed_ids):
+        raise RuntimeError(f"episode/seed verification failed at {out}: {len(episodes)}")
+    lengths=[int(e["length"]) for e in episodes if e["success"]]
+    decisions=[d for e in episodes for d in e.get("decisions",[])]
+    wall_seconds=time.perf_counter()-started
+    result={"episodes":len(episodes),"new_episodes":len(tasks),"successes":len(lengths),
+        "success_rate":len(lengths)/len(episodes),"success_length_p50":float(np.median(lengths)) if lengths else None,
+        "env_steps":sum(int(e["length"]) for e in episodes),"decisions":len(decisions),
+        "empty":sum(int(d.get("eligible",0))==0 for d in decisions),
+        "empty_rate":sum(int(d.get("eligible",0))==0 for d in decisions)/max(1,len(decisions)),
+        "eligible_p50":float(np.median([d.get("eligible",0) for d in decisions])) if decisions else None,
+        "coherence_p50":float(np.median([d["coherence"] for d in decisions if d.get("coherence") is not None])) if any(d.get("coherence") is not None for d in decisions) else None,
+        "gripper_sign_change_fraction":float(np.mean([bool(d.get("chunk_gripper_sign_changed",False)) for d in decisions])) if decisions else None,
+        "workers":workers,"worker_memory":worker_memory,"checkpoint":flow_step,
+        "flow_sha256":_sha(flow_dir/f"ema_{flow_step}.msgpack"),
+        "inverse_sha256":[_sha(cfg["source"]/f"inverse/seed_{i}.msgpack") for i in range(5)],
+        "wall_time_seconds":wall_seconds,"episodes_per_second":len(tasks)/wall_seconds if wall_seconds else None,
+        "seed_ids":list(seed_ids),"completed":True}
+    _write_json(out/"summary.json",result)
+    return result
+
+
+def collect(task, round_id):
+    out = _task_dir(task) / f"online/round_{round_id}/collection"
+    result = _eval_dispatch(task, 300_000 + (round_id-1)*20_000, out, collect_round=round_id)
+    return result
+
+
+def _collection_decision_records(task, episode_dir, table, stats, constants):
+    import numpy as np
+    import v21gf_data as data
+    from v21gf_candidates import query_candidates
+    episodes = [json.loads(line) for line in (episode_dir / "episodes.jsonl").read_text().splitlines() if line.strip()]
+    out_records, summary = [], {"failed_episodes": 0, "departure_points": 0, "crossing_states": 0}
+    source = _cfg(task)["source"]
+    graph = source / "graph"
+    offsets, actions = np_load(graph / "offsets.npy"), np_load(graph / "actions.npy")
+    for ep in episodes:
+        if ep.get("success"):
+            continue
+        summary["failed_episodes"] += 1
+        trajectory_path = episode_dir / "trajectories" / f"{int(ep['seed'])}.npz"
+        with np.load(trajectory_path, allow_pickle=False) as tr:
+            obs = np.asarray(tr["observations"], dtype=np.float64)
+        decisions = ep.get("decisions", [])
+        flags = []
+        for d in decisions:
+            frame = int(d["frame"])
+            feature = _features(task, source, stats, obs[frame:frame+1, :23])
+            res = query_candidates(feature, table, constants["tau"], constants["kappa"]).row(0)
+            flags.append(bool(res.E_size > 0))
+        departures = [i for i, inside in enumerate(flags) if inside and not any(flags[i+1:min(i+4,len(flags))])]
+        summary["departure_points"] += len(departures)
+        selected = set()
+        for departure in departures:
+            for i in range(max(0, departure-3), departure+1):
+                if flags[i]: selected.add(i)
+        for i in sorted(selected):
+            d = decisions[i]
+            frame = int(d["frame"])
+            current = obs[frame, :23]
+            prev_frame = max(frame-1, 0)
+            current_state = data.state(current, obs[prev_frame, :23] if frame else None)
+            sbar = ((current_state - np.asarray(stats["mu_s"])) / np.asarray(stats["sigma_s"])).astype(np.float32)
+            decision = int(d.get("decision", i))
+            m = int(decision > 0)
+            if m:
+                prior = obs[max(0, frame-5), :23]
+                pp = decisions[i-1] if i else d
+                phase = (None if _cfg(task)["phase"] == "observation" else np.asarray([pp.get("phase_closed", False)]))
+                zz = data.goal(prior[None, :], current[None, :], phase_closed=phase)[0]
+                zhat = ((zz-np.asarray(stats["mu_z"]))/np.asarray(stats["sigma_z"])).astype(np.float32)
+            else:
+                zhat = np.zeros(8,np.float32)
+            phase_current = None if _cfg(task)["phase"] == "observation" else np.asarray([d.get("phase_closed", False)])
+            out_records.append({"seed": int(ep["seed"]), "decision": decision, "frame": frame,
+                "state": sbar, "zhat": zhat, "mprev": m, "phase": phase_current})
+    summary["crossing_states"] = len(out_records)
+    return out_records, summary
+
+
+def _record_teacher_batch(task, records, stats, constants, table, graph_obs, variant=0,
+                          allow_replacement=False, use_full_E=True):
+    import numpy as np
+    if not records:
+        return {key: np.zeros((0,)) for key in ("states", "zhat", "mprev", "valid", "goals", "weights", "energy", "map_slot", "best_motion", "E_size", "short_size", "weight_map", "solver_fallback", "nearest_replacement", "rho")}
+    states = np.stack([r["state"] for r in records]).astype(np.float32)
+    zhat = np.stack([r["zhat"] for r in records]).astype(np.float32)
+    m = np.asarray([r["mprev"] for r in records], np.uint8)
+    phase = None if _cfg(task)["phase"] == "observation" else np.asarray([bool(r["phase"][0]) for r in records])
+    return _make_teacher_batch(task, states, np.arange(len(records)), stats=stats, constants=constants,
+        table=table, graph_obs=graph_obs, phases=phase, zhat=zhat, mprev=m,
+        allow_replacement=allow_replacement, use_full_E=use_full_E)
+
+
+def _cx_perturb(task, records, stats, constants, variant, round_id):
+    import numpy as np
+    rng = np.random.default_rng([int(round_id), int(variant)])
+    if not records:
+        return []
+    states = np.stack([r["state"] for r in records])
+    moved = _perturbed_state(task, states, stats, rng, constants["perturb_scale"])
+    return [{**r, "state": moved[i]} for i, r in enumerate(records)]
+
+
+def _cosine(a, b):
+    import numpy as np
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    den = np.linalg.norm(a, axis=1)*np.linalg.norm(b,axis=1)
+    out = np.zeros(len(a),np.float64); good=den>0
+    out[good]=np.sum(a[good]*b[good],axis=1)/den[good]
+    return np.clip(out,-1,1)
+
+
+def _clip_raw_goals(values, stats, pmax, rmax):
+    import numpy as np
+    z = np.asarray(values, np.float64) * np.asarray(stats["sigma_z"]) + np.asarray(stats["mu_z"])
+    result = z.copy()
+    for start, limit in ((0,pmax),(3,rmax)):
+        norm=np.linalg.norm(result[...,start:start+3],axis=-1,keepdims=True)
+        result[...,start:start+3] *= np.minimum(1.0, limit/np.maximum(norm,1e-12))
+    return ((result-np.asarray(stats["mu_z"]))/np.asarray(stats["sigma_z"])).astype(np.float32)
+
+
+def _clip_labeled_goals(labeled, stats, pmax, rmax):
+    import numpy as np
+    result = dict(labeled)
+    normalized = np.asarray(labeled["goals"], dtype=np.float64)
+    raw = normalized * np.asarray(stats["sigma_z"], dtype=np.float64) + np.asarray(stats["mu_z"], dtype=np.float64)
+    clipped = raw.copy()
+    for start, limit in ((0, pmax), (3, rmax)):
+        norm = np.linalg.norm(clipped[..., start:start+3], axis=-1, keepdims=True)
+        clipped[..., start:start+3] *= np.minimum(1.0, float(limit) / np.maximum(norm, 1e-12))
+    result["goals"] = ((clipped - np.asarray(stats["mu_z"], dtype=np.float64)) /
+                       np.asarray(stats["sigma_z"], dtype=np.float64)).astype(np.float32)
+    weights = np.asarray(labeled["weights"], dtype=np.float64)
+    slots = np.argmax(weights, axis=1)
+    result["best_motion"] = clipped[np.arange(len(slots)), slots, :6].astype(np.float32)
+    return result
+
+
+def crossing_labels(task, round_id):
+    import numpy as np
+    import v21gf_data as data
+    data, _learning, cfg, stats = _configure(task)
+    constants = _read_json(_task_dir(task)/"pf_constants.json")
+    source, graph = cfg["source"], cfg["source"] / "graph"
+    table = _candidate_table(task,data,stats)
+    raw = np_load(graph/"states.npy")
+    collect_dir = _task_dir(task)/f"online/round_{round_id}/collection"
+    started=time.perf_counter()
+    records, summary = _collection_decision_records(task,collect_dir,table,stats,constants)
+    base = _record_teacher_batch(task,records,stats,constants,table,raw,allow_replacement=False,use_full_E=True)
+    map_valid=np.asarray(base["valid"],bool)&np.asarray(base["map_slot"],bool)
+    map_values=np.asarray(base["goals"][map_valid,16],np.float64)*np.asarray(stats["sigma_z"])+np.asarray(stats["mu_z"])
+    pmax=float(np.percentile(np.linalg.norm(map_values[:,:3],axis=1),90)) if len(map_values) else 0.0
+    rmax=float(np.percentile(np.linalg.norm(map_values[:,3:6],axis=1),90)) if len(map_values) else 0.0
+    clipped_base=_clip_labeled_goals(base,stats,pmax,rmax)
+    base=clipped_base
+    perturbed, cosine_rows = [], []
+    for variant in range(1,5):
+        changed=_cx_perturb(task,records,stats,constants,variant,round_id)
+        lbl=_record_teacher_batch(task,changed,stats,constants,table,raw,allow_replacement=False,use_full_E=True)
+        lbl=_clip_labeled_goals(lbl,stats,pmax,rmax)
+        cosine=_cosine(clipped_base["best_motion"],lbl["best_motion"])
+        cosine[~lbl["valid"]]=0.0
+        cosine_rows.append(cosine)
+        perturbed.append((changed,lbl))
+    mean_cos=np.mean(np.stack(cosine_rows),axis=0) if records else np.empty(0)
+    accepted=np.asarray(base["valid"],bool)&np.logical_and.reduce([np.asarray(x[1]["valid"],bool) for x in perturbed])&(mean_cos>=0.8)
+    idx=np.flatnonzero(accepted)
+    output_dir=_task_dir(task)/f"online/round_{round_id}/labels"
+    output_dir.mkdir(parents=True,exist_ok=True)
+    output={key:[] for key in ("states","zhat","mprev","goals","weights","energy","source_ids","rho")}
+    map_weight=[]
+    map_slot_rows=[]
+    def append(rlist,lbl,source_variant):
+        for i in range(len(rlist)):
+            if not lbl["valid"][i]: continue
+            output["states"].append(lbl["states"][i]);output["zhat"].append(lbl["zhat"][i]);output["mprev"].append(lbl["mprev"][i])
+            output["goals"].append(lbl["goals"][i]);output["weights"].append(lbl["weights"][i]);output["energy"].append(lbl["energy"][i])
+            output["source_ids"].append([rlist[i]["seed"],rlist[i]["frame"],rlist[i]["decision"],source_variant])
+            output["rho"].append(float(lbl["rho"][i]));map_weight.append(float(lbl["weight_map"][i]))
+            map_slot_rows.append(bool(lbl["map_slot"][i]))
+    append([records[i] for i in idx],{k:np.asarray(v)[idx] if isinstance(v,np.ndarray) and len(v)==len(records) else v for k,v in base.items()},0)
+    for variant,(changed,lbl) in enumerate(perturbed,1):
+        append([changed[i] for i in idx],{k:np.asarray(v)[idx] if isinstance(v,np.ndarray) and len(v)==len(records) else v for k,v in lbl.items()},variant)
+    passed_records=[records[i] for i in idx]
+    for variant in range(5,13):
+        changed=_cx_perturb(task,passed_records,stats,constants,variant,round_id)
+        lbl=_record_teacher_batch(task,changed,stats,constants,table,raw,allow_replacement=False,use_full_E=True)
+        lbl=_clip_labeled_goals(lbl,stats,pmax,rmax)
+        append(changed,lbl,variant)
+    count=len(output["states"])
+    arrays={
+        "states":np.asarray(output["states"],np.float32).reshape((-1,37)),
+        "zhat":np.asarray(output["zhat"],np.float32).reshape((-1,8)),
+        "mprev":np.asarray(output["mprev"],np.uint8).reshape((-1,)),
+        "valid":np.ones(count,dtype=bool),
+        "goals":np.asarray(output["goals"],np.float32).reshape((-1,17,8)),
+        "weights":np.asarray(output["weights"],np.float32).reshape((-1,17)),
+        "energy":np.asarray(output["energy"],np.float32).reshape((-1,17)),
+        "source_ids":np.asarray(output["source_ids"],np.int32).reshape((-1,4)),
+        "rho":np.asarray(output["rho"],np.float32).reshape((-1,)),
+    }
+    for key,value in arrays.items(): np.save(output_dir/f"{key}.npy",value,allow_pickle=False)
+    summary.update({"crossing_states":len(records),"accepted_states":int(accepted.sum()),"training_rows":count,
+        "valid_count":int(base["valid"].sum()),"empty_E":int(np.count_nonzero(base["E_size"]==0)),
+        "empty_short":int(np.count_nonzero((base["E_size"]>0)&(base["short_size"]==0))),
+        "perturbation_cosine_p10_p50_p90":np.percentile(mean_cos,[10,50,90]).tolist() if len(mean_cos) else None,
+        "perturbation_accepted":int(accepted.sum()),"P_max":pmax,"R_max":rmax,
+        "map_slot_fraction":float(np.mean(map_slot_rows)) if map_slot_rows else None,
+        "seconds":time.perf_counter()-started,"arrays":{k:str(output_dir/f"{k}.npy") for k in arrays},"completed":True})
+    _write_json(output_dir/"summary.json",summary)
+    return summary
+
+
+def finetune(task, round_id):
+    import numpy as np
+    import jax
+    import jax.numpy as jnp
+    import optax
+    import flax.serialization as serial
+    from agents.dqc import DQCAgent, actor_warmup_cosine_lr
+    task_out=_task_dir(task)
+    offline_dir=task_out/"labels"
+    online_dirs=[task_out/f"online/round_{r}/labels" for r in range(1,round_id+1)]
+    off={k:np_load(offline_dir/f"{k}.npy") for k in ("states","zhat","mprev","goals","weights","valid")}
+    off_rows=np.flatnonzero(off["valid"])
+    ons=[{k:np_load(d/f"{k}.npy") for k in ("states","zhat","mprev","goals","weights","valid")} for d in online_dirs]
+    on_rows=[np.flatnonzero(x["valid"]) for x in ons]
+    total_on=sum(len(x) for x in on_rows)
+    f=min(.25,50*total_on/(256*20_000)); n_on=max(1,int(round(256*f))); n_off=256-n_on
+    previous_dir=task_out/"flow" if round_id==1 else task_out/f"online/round_{round_id-1}/flow"
+    previous_step=300_000+20_000*(round_id-1)
+    model,template=_flow_model()
+    # Restore against optimizer/key templates from the fixed flow architecture.
+    optimizer=optax.scale_by_adam()
+    params0=template; opt0=optimizer.init(params0); key0=jax.random.PRNGKey(0)
+    params,ema,opt_state,key=serial.from_bytes((params0,params0,opt0,key0),(previous_dir/"training_state.msgpack").read_bytes())
+    @jax.jit
+    def update(params,ema,opt_state,key,step,cond,goal):
+        key,kt,ke=jax.random.split(key,3);t=DQCAgent.sample_adaln_flow_times(kt,256)
+        noise=jax.random.normal(ke,goal.shape);mixed=(1-t)*noise+t*goal
+        def objective(p):return jnp.mean((model.apply({"params":p},cond,actions=mixed,times=t)-(goal-noise))**2)
+        loss,grad=jax.value_and_grad(objective)(params);updates,opt_state=optimizer.update(grad,opt_state,params)
+        lr=actor_warmup_cosine_lr(step,peak_lr=3e-5,warmup_steps=500,total_steps=20_000)
+        params=optax.apply_updates(params,jax.tree.map(lambda v:-lr*v,updates))
+        decay=DQCAgent.ema_decay(step+previous_step)
+        ema=jax.tree.map(lambda a,b:decay*a+(1-decay)*b,ema,params)
+        return params,ema,opt_state,key,loss
+    rng=np.random.default_rng(round_id);history=[];start=time.perf_counter()
+    def get_rows(group,ix):
+        cond=np.concatenate((np.asarray(group["states"][ix],np.float32),
+            np.asarray(group["mprev"][ix,None]*group["zhat"][ix],np.float32),
+            np.asarray(group["mprev"][ix,None],np.float32)),axis=1)
+        return cond,np.asarray(group["weights"][ix],np.float32),np.asarray(group["goals"][ix],np.float32)
+    for local in range(20_000):
+        off_selected=rng.choice(off_rows,size=n_off,replace=True)
+        cond_o,weights_o,goals_o=get_rows(off,off_selected)
+        if n_on:
+            pick=rng.integers(0,total_on,n_on)
+            boundaries=np.cumsum([len(a) for a in on_rows])
+            group_ids=np.searchsorted(boundaries,pick,side="right")
+            cond_on=np.empty((n_on,46),dtype=np.float32)
+            weights_on=np.empty((n_on,17),dtype=np.float32)
+            goals_on=np.empty((n_on,17,8),dtype=np.float32)
+            for group_i,group in enumerate(ons):
+                positions=np.flatnonzero(group_ids==group_i)
+                if not len(positions):continue
+                start_i=0 if group_i==0 else int(boundaries[group_i-1])
+                idx=on_rows[group_i][pick[positions]-start_i]
+                cond_on[positions]=np.concatenate((np.asarray(group["states"][idx],np.float32),
+                    np.asarray(group["mprev"][idx,None]*group["zhat"][idx],np.float32),
+                    np.asarray(group["mprev"][idx,None],np.float32)),axis=1)
+                weights_on[positions]=np.asarray(group["weights"][idx],np.float32)
+                goals_on[positions]=np.asarray(group["goals"][idx],np.float32)
+        cond=np.concatenate((cond_o,cond_on),axis=0)
+        all_weights=np.concatenate((weights_o,weights_on),axis=0)
+        all_goals=np.concatenate((goals_o,goals_on),axis=0)
+        cdf=np.cumsum(all_weights.astype(np.float64),axis=1)
+        draw=rng.random(256)[:,None]*cdf[:,-1:]
+        slot=np.count_nonzero(cdf<=draw,axis=1)
+        goal=np.asarray(all_goals[np.arange(256),slot],np.float32)
+        params,ema,opt_state,key,loss=update(params,ema,opt_state,key,np.int32(local),jnp.asarray(cond),jnp.asarray(goal))
+        done=local+1
+        if done%5000==0:
+            record={"step":done,"mse":float(loss)};history.append(record);print(f"CS_{task}_F_{round_id} {done}/20000 mse={record['mse']:.8g}",flush=True)
+    out=task_out/f"online/round_{round_id}/flow";out.mkdir(parents=True,exist_ok=True)
+    ckpt=previous_step+20_000
+    digest=_save_tree(out/f"ema_{ckpt}.msgpack",ema);state_sha=_save_tree(out/"training_state.msgpack",(params,ema,opt_state,key))
+    summary={"task":task,"round":round_id,"steps":20000,"N_on":total_on,"f":f,"n_on":n_on,
+        "actual_online_fraction":n_on/256,"mean_online_row_repetitions":20_000*n_on/max(total_on,1),
+        "offline_rows":len(off_rows),"checkpoint":ckpt,"checkpoint_sha256":digest,
+        "training_state_sha256":state_sha,"mse_every_5000":history,"seconds":time.perf_counter()-start,
+        "devices":[str(d) for d in jax.devices()],"completed":True}
+    _write_json(out/"summary.json",summary);return summary
+
+
+def _eval_one(task, stage):
+    import re
+    task_out=_task_dir(task)
+    if stage.startswith("CS_") and "_E_off_" in stage:
+        match=re.search(r"_E_off_(\d+)_(s0|s1)$",stage);step=int(match.group(1));seedset=match.group(2)
+        seed_ids=tuple(range(0,50)) if seedset=="s0" else tuple(range(1000,1050))
+        directory=task_out/f"eval/off_{step}_{seedset}"
+        summary=_eval_dispatch(task,step,directory,collect_round=None)
+        summary["seed_range"]=[seed_ids[0],seed_ids[-1]]
+    else:
+        match=re.search(r"CS_(canwo|canwb|sqwo|sqwb)_E_r([12])_(s0|s1)$",stage)
+        round_id=int(match.group(2)); seedset=match.group(3)
+        flow_step=300_000+20_000*round_id
+        seed_ids=tuple(range(0,50)) if seedset=="s0" else tuple(range(1000,1050))
+        directory=task_out/f"online/round_{round_id}/eval_{seedset}"
+        summary=_eval_dispatch(task,flow_step,directory,collect_round=None)
+        summary["seed_range"]=[seed_ids[0],seed_ids[-1]]
+    _write_json(directory/"summary.json",summary)
+    _append_progress(task,stage,seed_ids,summary)
+    return summary
+
+
+def _append_progress(task, name, seeds, summary):
+    successes=int(summary.get("successes",0));length=summary.get("success_length_p50")
+    line=f"[{task}, {name}, seed {seeds[0]}–{seeds[-1]}] 성공 {successes}/50 (성공 길이 p50 {length})"
+    PROGRESS.parent.mkdir(parents=True,exist_ok=True)
+    with PROGRESS.open("a",encoding="utf-8") as handle:handle.write(line+"\n")
+    print(line,flush=True)
+    if task == "canwo" and name == "CS_canwo_E_r2_s1":
+        root = _task_dir(task)
+        completed = []
+        for p in root.joinpath("logs").glob("*.resources.json"):
+            try:
+                obj = _read_json(p)
+                if obj.get("status") == "completed": completed.append(float(obj.get("wall_seconds", 0.0)))
+            except Exception:
+                continue
+        elapsed = sum(completed) + float(summary.get("wall_time_seconds", 0.0))
+        remaining = 3.0 * elapsed
+        estimate = (f"[estimate after canwo] measured task wall={elapsed:.1f}s; "
+                    f"projected remaining for canwb/sqwo/sqwb={remaining:.1f}s "
+                    f"(each at canwo task elapsed)")
+        with PROGRESS.open("a",encoding="utf-8") as handle:handle.write(estimate+"\n")
+        print(estimate,flush=True)
+    return line
+
+
+def _stage_plan():
+    stages=[]
+    for task in TASKS:
+        stages += [f"CS_{task}_setup",f"CS_{task}_labels",f"CS_{task}_flow"]
+        for step in FLOW_CHECKPOINTS:
+            for seed_name in ("s0","s1"):stages.append(f"CS_{task}_E_off_{step}_{seed_name}")
+        for round_id in (1,2):
+            stages.append(f"CS_{task}_collect_{round_id}")
+            stages.append(f"CS_{task}_CX_L_{round_id}")
+            stages.append(f"CS_{task}_F_{round_id}")
+            for seed_name in ("s0","s1"):stages.append(f"CS_{task}_E_r{round_id}_{seed_name}")
+    stages.append("CS_report")
+    return stages
+
+
+def _stage_output(stage):
+    if stage=="CS_report":return REPORT
+    parts=stage.split("_")
+    task=parts[1]
+    root=_task_dir(task)
+    if stage.endswith("_setup"):return root/"setup.json"
+    if stage.endswith("_labels"):return root/"labels/summary.json"
+    if stage.endswith("_flow"):return root/"flow/summary.json"
+    if "_E_off_" in stage:
+        import re
+        m=re.search(r"_E_off_(\d+)_(s\d)$",stage);return root/f"eval/off_{m.group(1)}_{m.group(2)}/summary.json"
+    if "_collect_" in stage:
+        r=int(parts[-1]);return root/f"online/round_{r}/collection/summary.json"
+    if "_CX_L_" in stage:return root/f"online/round_{parts[-1]}/labels/summary.json"
+    if "_F_" in stage:return root/f"online/round_{parts[-1]}/flow/summary.json"
+    if "_E_r" in stage:
+        r=stage.split("_E_r",1)[1][0];seed=stage[-2:];return root/f"online/round_{r}/eval_{seed}/summary.json"
+    raise ValueError(stage)
+
+
+def _completed(stage):
+    result=_task_dir(stage.split("_")[1])/"logs"/f"{stage}.result.json" if stage!="CS_report" else None
+    output=_stage_output(stage)
+    if not output.exists():return False
+    if stage=="CS_report":return True
+    if result is None or not result.exists():return False
+    try:return _read_json(result).get("status")=="completed"
+    except Exception:return False
+
+
+class MemoryLimitExceeded(RuntimeError):
+    pass
+
+
+class TreeMemoryWatch:
+    def __init__(self, stage, memory_max):
+        self.stage = str(stage)
+        self.memory_max = int(memory_max)
+        self.threshold = int(self.memory_max * 0.8)
+        self.peak_pss = 0
+        self.peak_rss = 0
+        self.exceeded = False
+        self.stop_event = threading.Event()
+        self.thread = None
+
+    def _sample(self):
+        import psutil
+        try:
+            root = psutil.Process(os.getpid())
+            processes = [root, *root.children(recursive=True)]
+        except psutil.Error:
+            processes = []
+        pss = rss = 0
+        for process in processes:
+            try:
+                info = process.memory_full_info()
+                pss += int(getattr(info, "pss", info.rss))
+                rss += int(info.rss)
+            except psutil.Error:
+                continue
+        self.peak_pss = max(self.peak_pss, pss)
+        self.peak_rss = max(self.peak_rss, rss)
+        if pss > self.threshold and not self.exceeded:
+            self.exceeded = True
+            log_dir = (BASE / "logs") if self.stage == "CS_report" else (_task_dir(self.stage.split("_")[1]) / "logs")
+            _write_json(log_dir /
+                        f"{self.stage}.memory_abort.json", {
+                "stage": self.stage, "MemoryMax_bytes": self.memory_max,
+                "threshold_bytes": self.threshold, "pss_bytes": pss, "rss_bytes": rss,
+                "time_unix": time.time(), "action": "SIGUSR1"})
+            os.kill(os.getpid(), signal.SIGUSR1)
+
+    def start(self):
+        if self.memory_max <= 0:
+            return
+        def loop():
+            while not self.stop_event.is_set():
+                self._sample()
+                self.stop_event.wait(1.0)
+        self.thread = threading.Thread(target=loop, name="v21pm-cs-memory-watch", daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(timeout=3.0)
+            self._sample()
+        return {"maximum_pss_bytes": self.peak_pss, "maximum_rss_bytes": self.peak_rss,
+                "threshold_bytes": self.threshold, "exceeded": self.exceeded}
+
+
+def _handle_memory_signal(_signum, _frame):
+    raise MemoryLimitExceeded("process-tree PSS crossed 80% of MemoryMax")
+
+
+def _dispatch(stage):
+    if stage=="CS_report":return create_report()
+    task=stage.split("_")[1]
+    if stage.endswith("_setup"):return setup(task)
+    if stage.endswith("_labels"):return labels(task)
+    if stage.endswith("_flow"):return _fit_flow(task,0)
+    if "_E_off_" in stage:return _eval_one(task,stage)
+    if "_collect_" in stage:return collect(task,int(stage.rsplit("_",1)[1]))
+    if "_CX_L_" in stage:return crossing_labels(task,int(stage.rsplit("_",1)[1]))
+    if "_F_" in stage:return finetune(task,int(stage.rsplit("_",1)[1]))
+    if "_E_r" in stage:return _eval_one(task,stage)
+    raise ValueError(f"unknown stage: {stage}")
+
+
+def _run_stage(stage):
+    import traceback
+    out=_task_dir(stage.split("_")[1]) if stage!="CS_report" else BASE
+    logs=out/"logs";logs.mkdir(parents=True,exist_ok=True)
+    result_path=logs/f"{stage}.result.json"
+    resource_path=logs/f"{stage}.resources.json"
+    if _completed(stage):
+        print(json.dumps({"stage":stage,"status":"completed","skipped":True},ensure_ascii=False),flush=True)
+        return 0
+    if result_path.is_file():
+        previous=logs/f"{stage}.result.previous.{time.strftime('%Y%m%d%H%M%S')}.json"
+        result_path.replace(previous)
+    started=time.perf_counter()
+    memory_max=int(os.environ.get("V21PM_CS_MEMORY_MAX","0"))
+    watcher=TreeMemoryWatch(stage,memory_max)
+    old_handler=signal.signal(signal.SIGUSR1,_handle_memory_signal)
+    watcher.start()
+    try:
+        value=_dispatch(stage)
+        memory=watcher.close()
+        result={"stage":stage,"status":"completed","wall_seconds":time.perf_counter()-started,
+                "value":value,"completed_at":time.time(),"memory":memory,
+                "MemoryMax_bytes":memory_max,"workers":int(os.environ.get("V21PM_CS_WORKERS","1"))}
+        _write_json(result_path,result)
+        _write_json(resource_path,{"stage":stage,"status":"completed","wall_seconds":result["wall_seconds"],
+            "MemoryMax_bytes":memory_max,"workers":result["workers"],**memory})
+        if stage == "CS_report":
+            _finalize_report_resource_table()
+        print(json.dumps({"stage":stage,"status":"completed","wall_seconds":result["wall_seconds"]},ensure_ascii=False),flush=True)
+        return 0
+    except BaseException as exc:
+        memory=watcher.close()
+        result={"stage":stage,"status":"failed","wall_seconds":time.perf_counter()-started,
+                "error_type":type(exc).__name__,"error":str(exc),"traceback":traceback.format_exc(),
+                "memory":memory,"MemoryMax_bytes":memory_max}
+        _write_json(result_path,result)
+        _write_json(resource_path,{"stage":stage,"status":"failed","wall_seconds":result["wall_seconds"],
+            "MemoryMax_bytes":memory_max,**memory})
+        print(json.dumps(result,ensure_ascii=False),file=sys.stderr,flush=True)
+        return 1
+    finally:
+        signal.signal(signal.SIGUSR1,old_handler)
+
+
+def _resource_table_markdown():
+    lines=["| 단계 | MemoryMax (bytes) | W | wall (s) | episode/s | max PSS (bytes) | max RSS (bytes) | 종료 코드 |",
+           "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    entries=[]
+    for task in (*TASKS, "report"):
+        log_dir=(_task_dir(task)/"logs") if task != "report" else BASE/"logs"
+        if not log_dir.is_dir(): continue
+        for p in log_dir.glob("*.resources.json"):
+            try: item=_read_json(p)
+            except Exception: continue
+            if item.get("status") not in ("completed","failed"): continue
+            stage=item.get("stage",p.name.removesuffix(".resources.json"))
+            result_path=log_dir/f"{stage}.result.json"
+            result=_read_json(result_path) if result_path.is_file() else {}
+            value=result.get("value",{}) if isinstance(result.get("value",{}),dict) else {}
+            lines.append(f"| {stage} | {item.get('MemoryMax_bytes','—')} | {item.get('workers','—')} | {item.get('wall_seconds','—')} | {value.get('episodes_per_second','—')} | {item.get('maximum_pss_bytes','—')} | {item.get('maximum_rss_bytes','—')} | {0 if item.get('status')=='completed' else 1} |")
+            entries.append(stage)
+    if not entries: lines.append("| — | — | — | — | — | — | — | — |")
+    return lines
+
+
+def _finalize_report_resource_table():
+    text=REPORT.read_text(encoding="utf-8")
+    marker="<!-- CS_RESOURCE_TABLE -->"
+    if marker in text:
+        text=text.replace(marker,"\n".join(_resource_table_markdown()))
+        REPORT.write_text(text,encoding="utf-8")
+
+
+def create_report():
+    import numpy as np
+    import subprocess
+    REPORT.parent.mkdir(parents=True,exist_ok=True)
+    source_refs={
+        "canwo":{"offline":"46/50 (92%)","online":"42/50 (84%)","files":"docs/reports/v2.1gf_can_online.md; docs/reports/v2.1gf_can2_online.md"},
+        "canwb":{"offline":"38/50 (76%)","online":"48/50 (96%)","files":"docs/reports/v2.1gf_can_online.md; docs/reports/v2.1gf_can4_wb20_online.md"},
+        "sqwo":{"offline":"44/50 (88%)","online":"42/50 (84%)","files":"docs/reports/v2.1gf_o_online.md"},
+        "sqwb":{"offline":"45/50 (90%)","online":"49/50 (98%)","files":"docs/reports/v2.1gf_wb_online.md"},
+    }
+    def read_summary(path): return _read_json(path) if path.is_file() else {}
+    lines=["# Graph Critic v2.1pm-cs", "", "## 1. 요약 표", "",
+      "| 데이터 | 오프라인 100k–300k 평균 (%/100) | 오프라인 최고 (step, %/100) | 온라인 π₁ (%/100) | 온라인 π₂ (%/100) | v2.1gf 오프라인 최고 | v2.1gf 온라인 마지막 | 출처 파일 |",
+      "|---|---:|---:|---:|---:|---:|---:|---|"]
+    commit_lines=subprocess.run(["git","log","--format=%h %s","origin/v2.1oc..HEAD"],cwd=ROOT,text=True,capture_output=True,check=False).stdout.splitlines()
+    for task in TASKS:
+        root=_task_dir(task);off=[]
+        for step in FLOW_CHECKPOINTS[1:]:
+            a=read_summary(root/f"eval/off_{step}_s0/summary.json");b=read_summary(root/f"eval/off_{step}_s1/summary.json")
+            if a and b: off.append((step,int(a.get("successes",0))+int(b.get("successes",0))))
+        avg=float(np.mean([count for _,count in off])) if len(off)==5 else None
+        best=max(off,key=lambda item:(item[1],item[0])) if off else (None,None)
+        online=[]
+        for r in (1,2):
+            a=read_summary(root/f"online/round_{r}/eval_s0/summary.json");b=read_summary(root/f"online/round_{r}/eval_s1/summary.json")
+            online.append(int(a.get("successes",0))+int(b.get("successes",0)) if a and b else None)
+        ref=source_refs[task]
+        lines.append(f"| {task} | {avg if avg is not None else '—'} | {best[1] if best[1] is not None else '—'} ({best[0]}) | {online[0] if online[0] is not None else '—'} | {online[1] if online[1] is not None else '—'} | {ref['offline']} | {ref['online']} | {ref['files']} |")
+        lines += ["",f"### {task}: 재사용 입력 경로와 해시","",f"source=`{_cfg(task)['source']}`; reported source=`{_cfg(task)['reported_source']}`; subset=`{_cfg(task)['subset']}`; cost=`{_cfg(task)['cost']}`."]
+        setup=read_summary(root/"setup.json")
+        lines.append("SHA-256: `"+json.dumps(setup.get("source_hashes",{}),ensure_ascii=False,sort_keys=True)+"`")
+        lines += ["",f"### {task}: offline checkpoints","",
+          "| checkpoint | s0 /50 (p50) | s1 /50 (p50) | 합산 /100 |","|---:|---:|---:|---:|"]
+        for step in FLOW_CHECKPOINTS:
+            cells=[];count=0;complete=True
+            for seedset in ("s0","s1"):
+                sm=read_summary(root/f"eval/off_{step}_{seedset}/summary.json")
+                if not sm:complete=False;cells.append("—");continue
+                successes=int(sm.get("successes",0));count+=successes
+                cells.append(f"{successes}/50 ({sm.get('success_length_p50')})")
+            lines.append(f"| {step} | {cells[0]} | {cells[1]} | {count if complete else '—'}/100 |")
+        constants=setup.get("constants",{});labels=read_summary(root/"labels/summary.json");flow=read_summary(root/"flow/summary.json")
+        lines += ["",f"### {task}: constants, labels, flow","",
+          f"τ={constants.get('tau')}; κ={constants.get('kappa')}; κ_z={constants.get('kappa_z')}; ρ={constants.get('rho')}; ε={constants.get('epsilon')}; K={constants.get('K')}; σ={constants.get('centering_sigma')}; perturb_scale={constants.get('perturb_scale')}; calibration={json.dumps(constants.get('perturb_calibration'),ensure_ascii=False)}.",
+          f"labels variants={json.dumps(labels.get('variants'),ensure_ascii=False)}.",
+          f"offline flow MSE={json.dumps(flow.get('mse_every_10000'),ensure_ascii=False)}.",
+          "",f"### {task}: online","",
+          "| round | 수집 성공/50 | 실패 에피소드 | 이탈 지점 | 교차 상태 | 통과 | 학습 행 | N_on | f | 실제 온라인 비율 | 평균 반복 | P_max | R_max | π_r 평가 성공 /100 |",
+          "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        for r in (1,2):
+            col=read_summary(root/f"online/round_{r}/collection/summary.json");cx=read_summary(root/f"online/round_{r}/labels/summary.json");ft=read_summary(root/f"online/round_{r}/flow/summary.json")
+            a=read_summary(root/f"online/round_{r}/eval_s0/summary.json");b=read_summary(root/f"online/round_{r}/eval_s1/summary.json")
+            ev=(int(a.get("successes",0))+int(b.get("successes",0))) if a and b else None
+            lines.append(f"| {r} | {col.get('successes','—')}/50 | {cx.get('failed_episodes','—')} | {cx.get('departure_points','—')} | {cx.get('crossing_states','—')} | {cx.get('accepted_states','—')} | {cx.get('training_rows','—')} | {ft.get('N_on','—')} | {ft.get('f','—')} | {ft.get('actual_online_fraction','—')} | {ft.get('mean_online_row_repetitions','—')} | {cx.get('P_max','—')} | {cx.get('R_max','—')} | {ev if ev is not None else '—'}/100 |")
+        lines += ["",f"### {task}: decision diagnostics","",
+          "| stage | empty E fraction | |E| p50 | coherence p50 | gripper sign changes | episodes/s |","|---|---:|---:|---:|---:|---:|"]
+        diagnostics=[]
+        for step in FLOW_CHECKPOINTS:
+            for seedset in ("s0","s1"):diagnostics.append((f"offline {step} {seedset}",root/f"eval/off_{step}_{seedset}/summary.json"))
+        for r in (1,2):
+            diagnostics.append((f"collect {r}",root/f"online/round_{r}/collection/summary.json"))
+            for seedset in ("s0","s1"):diagnostics.append((f"online {r} {seedset}",root/f"online/round_{r}/eval_{seedset}/summary.json"))
+        for label,path in diagnostics:
+            sm=read_summary(path)
+            if sm: lines.append(f"| {label} | {sm.get('empty_rate','—')} | {sm.get('eligible_p50','—')} | {sm.get('coherence_p50','—')} | {sm.get('gripper_sign_change_fraction','—')} | {sm.get('episodes_per_second','—')} |")
+    lines += ["", "## 자원 (각 단계; /usr/bin/time -v 상세는 attempt log)", "", "<!-- CS_RESOURCE_TABLE -->", "",
+      "## 커밋 목록", ""]
+    lines.extend([f"- `{entry}`" for entry in commit_lines] or ["- 구현 커밋이 아직 기록되지 않음"])
+    lines.append("- `Report v2.1pm-cs` (이 보고서 커밋)")
+    lines += ["", "## push 명령", "", "push는 실행하지 않았다.",
+      "```bash", "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc", "```", ""]
+    REPORT.write_text("\n".join(lines),encoding="utf-8")
+    return {"report":str(REPORT),"completed":True}
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("stage",nargs="?")
+    parser.add_argument("--task",choices=TASKS)
+    parser.add_argument("--dry-run",action="store_true")
+    parser.add_argument("--list-stages",action="store_true")
+    parser.add_argument("--is-completed",action="store_true")
+    args=parser.parse_args()
+    if args.list_stages:
+        for stage in _stage_plan(): print(stage)
+        return 0
+    if args.dry_run:
+        for stage in _stage_plan(): print(f"{stage}: 실행")
+        return 0
+    if args.is_completed:
+        if not args.stage: parser.error("--is-completed requires a stage")
+        return 0 if _completed(args.stage) else 1
+    if not args.stage: parser.error("stage is required")
+    if args.stage not in _stage_plan():raise SystemExit(f"unknown stage {args.stage}")
+    return _run_stage(args.stage)
+
+
+if __name__=="__main__":raise SystemExit(main())

@@ -494,9 +494,9 @@ def labels(task, candidate_radius="short", *, output_dir=None, constants_path=No
     rng1, rng2 = np.random.default_rng(0), np.random.default_rng(0)
     rng2.normal(0.0, constants["perturb_scale"], size=(n, 23))
     metrics = []
-    radius_stats = {"short": {k: [] for k in ("candidate_count", "nearest_replacement_rows", "map_slot",
+    radius_stats = {"short": {k: [] for k in ("candidate_count", "valid_rows", "nearest_replacement_rows", "map_slot",
         "weight_map", "best_kappa_d", "C_gain", "other_demo")},
-        "full": {k: [] for k in ("candidate_count", "nearest_replacement_rows", "map_slot",
+        "full": {k: [] for k in ("candidate_count", "valid_rows", "nearest_replacement_rows", "map_slot",
         "weight_map", "best_kappa_d", "C_gain", "other_demo")}}
     for variant in range(3):
         started = time.perf_counter()

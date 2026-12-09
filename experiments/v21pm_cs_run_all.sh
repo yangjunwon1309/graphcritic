@@ -33,6 +33,8 @@ for stage in "${STAGES[@]}"; do
 
     if [[ "$stage" == "CSF_report" ]]; then
         log_dir="$BASE/logs"
+    elif [[ "$stage" == DSQ_* ]]; then
+        log_dir="$BASE/sqwo_fullE/logs"
     elif [[ "$stage" == CSF_* ]]; then
         task="${stage#CSF_}"
         task="${task%%_*}"
@@ -50,7 +52,7 @@ for stage in "${STAGES[@]}"; do
     read -r _ available_kb < <(awk '/^MemAvailable:/ {print $1, $2}' /proc/meminfo)
     memory_max=$((available_kb * 1024 * 80 / 100))
     workers=1
-    if [[ "$stage" == *_E_* || "$stage" == *_collect_* ]]; then workers=10; fi
+    if [[ "$stage" == *_E_* || "$stage" == *_collect_* || "$stage" == DSQ_eval_old_* ]]; then workers=10; fi
 
     if [[ "$stage" != "CS_report" && "$stage" != "CSF_report" ]]; then
         {

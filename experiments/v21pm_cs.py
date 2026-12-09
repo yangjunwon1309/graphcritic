@@ -1269,6 +1269,395 @@ def _eval_full_e_online_one(stage):
     return summary
 
 
+def _sqwo_full_e_diagnostic():
+    """Compare the immutable v2.1gf-o label/flow artifacts with Square WO full-E."""
+    import collections
+    import numpy as np
+    import v21pf_flow as pf
+    from v21gf_candidates import query_candidates
+    from v21gf_o_run import Neighborhood as OldNeighborhood
+
+    task = "sqwo"
+    cfg = _cfg(task)
+    source = cfg["source"]
+    root = _full_e_dir(task)
+    old_labels = source / "labels"
+    new_labels = root / "labels"
+    old_flow = source / "flow" / "ema_100000.msgpack"
+    new_flow_150 = root / "flow" / "ema_150000.msgpack"
+    new_flow_300 = root / "flow" / "ema_300000.msgpack"
+    old_report = ROOT / "docs/reports/v2.1gf_o_online.md"
+    current_report = ROOT / "docs/reports/v2.1pm_cs_full.md"
+    paths = {
+        "old_report": old_report,
+        "current_report": current_report,
+        "old_constants": source / "constants.json",
+        "old_label_summary": old_labels / "summary.json",
+        "old_label_states": old_labels / "states.npy",
+        "old_label_indices": old_labels / "indices.npy",
+        "old_label_weights": old_labels / "weights.npy",
+        "old_label_goals": old_labels / "goals.npy",
+        "old_flow_ema_100000": old_flow,
+        "current_constants": _full_e_constants_path(task),
+        "current_label_summary": new_labels / "summary.json",
+        "current_label_states": new_labels / "states.npy",
+        "current_label_weights": new_labels / "weights.npy",
+        "current_label_goals": new_labels / "goals.npy",
+        "current_label_energy": new_labels / "energy.npy",
+        "current_label_source_ids": new_labels / "source_ids.npy",
+        "current_label_valid": new_labels / "valid.npy",
+        "current_label_zhat": new_labels / "zhat.npy",
+        "current_label_mprev": new_labels / "mprev.npy",
+        "current_flow_ema_150000": new_flow_150,
+        "current_flow_ema_300000": new_flow_300,
+        "source_graph_offsets": source / "graph" / "offsets.npy",
+        "source_graph_cost": source / "graph" / "cost_steps_v.npy",
+        "source_graph_states": source / "graph" / "states.npy",
+    }
+    missing = [str(path) for path in paths.values() if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(json.dumps({"missing": missing}, ensure_ascii=False))
+    input_hashes = {key: _sha(path) for key, path in paths.items()}
+    data, _learning, _cfg_value, stats = _configure(task)
+    old_stats = _read_json(paths["old_constants"])
+    constants = _read_json(paths["current_constants"])
+    old_label_meta = _read_json(paths["old_label_summary"])
+    new_label_meta = _read_json(paths["current_label_summary"])
+
+    old_states_mm = np_load(paths["old_label_states"])
+    old_indices_mm = np_load(paths["old_label_indices"])
+    old_weights_mm = np_load(paths["old_label_weights"])
+    old_goals_mm = np_load(paths["old_label_goals"])
+    new_states_mm = np_load(paths["current_label_states"])
+    new_weights_mm = np_load(paths["current_label_weights"])
+    new_goals_mm = np_load(paths["current_label_goals"])
+    new_source_ids_mm = np_load(paths["current_label_source_ids"])
+    new_valid_mm = np_load(paths["current_label_valid"])
+    new_zhat_mm = np_load(paths["current_label_zhat"])
+    new_mprev_mm = np_load(paths["current_label_mprev"])
+    old_count = int(old_label_meta["counts"][0])
+    new_variant_mask = np.asarray(new_valid_mm, dtype=bool) & (new_source_ids_mm[:, 1] == 0)
+    new_storage_rows = np.flatnonzero(new_variant_mask)
+    new_data_rows = np.asarray(new_source_ids_mm[new_storage_rows, 0], dtype=np.int64)
+
+    # Old labels are compacted after dropping rows with no eligible source. Match
+    # the stored normalized state to the current labels' source row id.
+    new_state_lookup = collections.defaultdict(collections.deque)
+    for storage, row_id in zip(new_storage_rows, new_data_rows):
+        new_state_lookup[np.asarray(new_states_mm[storage], dtype=np.float32).tobytes()].append(
+            (int(row_id), int(storage)))
+    old_match_rows, new_match_rows = [], []
+    matched_data_rows = []
+    used_new_storage = set()
+    for old_row in range(old_count):
+        key = np.asarray(old_states_mm[old_row], dtype=np.float32).tobytes()
+        queue = new_state_lookup.get(key)
+        if not queue:
+            continue
+        while queue and queue[0][1] in used_new_storage:
+            queue.popleft()
+        if not queue:
+            continue
+        data_row, storage = queue.popleft()
+        old_match_rows.append(old_row)
+        new_match_rows.append(storage)
+        matched_data_rows.append(data_row)
+        used_new_storage.add(storage)
+    old_match_rows = np.asarray(old_match_rows, dtype=np.int64)
+    new_match_rows = np.asarray(new_match_rows, dtype=np.int64)
+    matched_data_rows = np.asarray(matched_data_rows, dtype=np.int64)
+    if not len(old_match_rows):
+        raise RuntimeError("no exact common Square WO label rows")
+
+    old_states = np.asarray(old_states_mm[old_match_rows], dtype=np.float32)
+    old_indices = np.asarray(old_indices_mm[old_match_rows], dtype=np.int32)
+    old_weights = np.asarray(old_weights_mm[old_match_rows], dtype=np.float64)
+    old_goals = np.asarray(old_goals_mm[old_match_rows], dtype=np.float64)
+    new_states = np.asarray(new_states_mm[new_match_rows], dtype=np.float32)
+    new_weights = np.asarray(new_weights_mm[new_match_rows], dtype=np.float64)
+    new_goals = np.asarray(new_goals_mm[new_match_rows], dtype=np.float64)
+    new_zhat = np.asarray(new_zhat_mm[new_match_rows], dtype=np.float64)
+    new_mprev = np.asarray(new_mprev_mm[new_match_rows], dtype=np.float64)
+    n_common = len(matched_data_rows)
+
+    def percentile_summary(values):
+        values = np.asarray(values, dtype=np.float64).reshape(-1)
+        values = values[np.isfinite(values)]
+        if not len(values):
+            return {"p50": None, "p90": None}
+        return {"p50": float(np.percentile(values, 50)),
+                "p90": float(np.percentile(values, 90))}
+
+    def distribution(weights, goals, candidate_slots):
+        mass = np.asarray(weights, dtype=np.float64)
+        targets = np.asarray(goals, dtype=np.float64)
+        ess = 1.0 / np.maximum(np.sum(mass * mass, axis=1), np.finfo(np.float64).tiny)
+        average = np.einsum("ij,ijk->ik", mass, targets, optimize=True)
+        raw = average * np.asarray(stats["sigma_z"], dtype=np.float64) + np.asarray(stats["mu_z"], dtype=np.float64)
+        return {
+            "candidate_count_p50": float(np.percentile(candidate_slots, 50)),
+            "weight_ess_p50": float(np.percentile(ess, 50)),
+            "max_weight_p50": float(np.percentile(np.max(mass, axis=1), 50)),
+            "weighted_mean_target_raw_position_norm_mm": percentile_summary(np.linalg.norm(raw[:, :3], axis=1) * 1000.0),
+            "weighted_mean_target_raw_rotation_norm_deg": percentile_summary(np.linalg.norm(raw[:, 3:6], axis=1) * (180.0 / np.pi)),
+            "weighted_mean_target_standardized": average,
+        }
+
+    old_valid = old_weights.sum(axis=1) > 0
+    new_valid = new_weights.sum(axis=1) > 0
+    old_top_slot = np.argmax(old_weights, axis=1)
+    old_top_source = old_indices[np.arange(n_common), old_top_slot]
+    old_top_node = old_top_source + 5
+    old_wavg = np.einsum("ij,ijk->ik", old_weights, old_goals, optimize=True)
+    new_wavg = np.einsum("ij,ijk->ik", new_weights, new_goals, optimize=True)
+
+    # Recreate only the query distances and MAP energy decomposition; saved labels
+    # remain read-only and are the source of all label weights and goals.
+    old_neighborhood = OldNeighborhood(0)
+    old_distances = np.empty((n_common, 16), dtype=np.float64)
+    old_query_rows = np.empty((n_common, 16), dtype=np.int64)
+    for lo in range(0, n_common, 2048):
+        hi = min(lo + 2048, n_common)
+        qrows, dists, _energy, _eligible = old_neighborhood.candidates(old_states[lo:hi])
+        old_query_rows[lo:hi] = qrows
+        old_distances[lo:hi] = dists
+    old_candidate_active = old_indices >= 0
+    old_query_match = (old_query_rows[old_candidate_active] == old_indices[old_candidate_active])
+    old_top_distance = old_distances[np.arange(n_common), old_top_slot]
+    old_kd = float(old_stats["kappa"]) * old_top_distance
+
+    table = _candidate_table(task, data, stats)
+    graph = data.graph_dir(0)
+    offsets = np_load(graph / "offsets.npy")
+    cost = np_load(graph / "cost_steps_v.npy")
+    current_constants = constants
+    current_top_slot = np.argmax(new_weights, axis=1)
+    current_top_node = np.empty(n_common, dtype=np.int64)
+    current_kd = np.empty(n_common, dtype=np.float64)
+    energy_cost = np.empty(n_common, dtype=np.float64)
+    energy_motion = np.empty(n_common, dtype=np.float64)
+    energy_coherence = np.empty(n_common, dtype=np.float64)
+    candidate_counts = np.empty(n_common, dtype=np.int64)
+    map_rows_total = 0
+    solver_fallbacks = 0
+    pf._enable_pd_x64()
+    for lo in range(0, n_common, 1024):
+        hi = min(lo + 1024, n_common)
+        s = new_states[lo:hi]
+        q = np.stack([_query_feature(task, source, stats, row) for row in s]).astype(np.float32)
+        queried = query_candidates(q, table, float(current_constants["tau"]), float(current_constants["kappa"]))
+        positions = np.asarray(queried.idx16, dtype=np.int64)
+        successors = np.asarray(table.cand_succ_index[positions], dtype=np.int64)
+        mask = np.asarray(queried.in_E, dtype=bool)
+        empty = ~mask.any(axis=1)
+        mask[empty, 0] = True
+        candidate_counts[lo:hi] = mask.sum(axis=1)
+        slots = current_top_slot[lo:hi]
+        rows_ix = np.arange(hi - lo)
+        candidate_slot = np.minimum(slots, 15)
+        current_top_node[lo:hi] = successors[rows_ix, candidate_slot]
+        selected_delta_t = np.asarray(table.cand_onew[positions[rows_ix, candidate_slot]], dtype=np.float64) - q[rows_ix].astype(np.float64)
+        current_kd[lo:hi] = float(current_constants["kappa"]) * np.linalg.norm(selected_delta_t, axis=1)
+        lin = 5.0 + np.asarray(table.cand_C_succ[positions], dtype=np.float64)
+        selected_z = new_goals[lo:hi, candidate_slot, :]
+        energy_cost[lo:hi] = lin[rows_ix, candidate_slot]
+        energy_motion[lo:hi] = current_kd[lo:hi]
+        energy_coherence[lo:hi] = new_mprev[lo:hi] * float(current_constants["kappa_z"]) * \
+            np.linalg.norm(selected_z - new_zhat[lo:hi], axis=1)
+        map_local = np.flatnonzero(slots == 16)
+        if len(map_local):
+            map_rows_total += len(map_local)
+            local_positions = positions[map_local]
+            local_mask = mask[map_local]
+            delta_t = np.asarray(table.cand_onew[local_positions], dtype=np.float64) - q[map_local, None, :].astype(np.float64)
+            delta_z = new_goals[lo + map_local, :16, :] - new_zhat[lo + map_local, None, :]
+            delta_t[~local_mask] = 0.0
+            delta_z[~local_mask] = 0.0
+            g_t = np.einsum("bpd,bqd->bpq", delta_t, delta_t, optimize=True)
+            g_z = np.einsum("bpd,bqd->bpq", delta_z, delta_z, optimize=True)
+            g_t[~local_mask[:, :, None] & ~local_mask[:, None, :]] = 0.0
+            g_z[~local_mask[:, :, None] & ~local_mask[:, None, :]] = 0.0
+            local_lin = lin[map_local].copy()
+            local_lin[~local_mask] = 0.0
+            lam, _obj, _iters, _converged, fallback, _pg = pf.solve_pd(
+                g_t, g_z, local_lin, new_mprev[lo + map_local], local_mask,
+                kappa_t=float(current_constants["kappa"]),
+                kappa_z=float(current_constants["kappa_z"]), rho=float(pf.RHO),
+                eps=float(pf.EPS), sigma=float(pf.SOLVE_SIGMA), K_use=int(pf.SOLVE_K),
+                batch_size=int(pf.SOLVE_BATCH))
+            lam = np.asarray(lam, dtype=np.float64)
+            solver_fallbacks += int(np.count_nonzero(fallback))
+            map_mix_t = np.maximum(np.einsum("bi,bij,bj->b", lam, g_t, lam, optimize=True), 0.0)
+            map_mix_z = np.maximum(np.einsum("bi,bij,bj->b", lam, g_z, lam, optimize=True), 0.0)
+            global_rows = lo + map_local
+            energy_cost[global_rows] = np.einsum("bi,bi->b", lam, local_lin, optimize=True)
+            energy_motion[global_rows] = float(current_constants["kappa"]) * np.sqrt(map_mix_t)
+            energy_coherence[global_rows] = new_mprev[global_rows] * float(current_constants["kappa_z"]) * np.sqrt(map_mix_z)
+            dominant = np.argmax(lam, axis=1)
+            current_top_node[global_rows] = successors[map_local, dominant]
+
+    old_cgain = np.asarray(cost[matched_data_rows + 5], dtype=np.float64) - np.asarray(cost[old_top_node], dtype=np.float64)
+    new_cgain = np.asarray(cost[matched_data_rows + 5], dtype=np.float64) - np.asarray(cost[current_top_node], dtype=np.float64)
+    demo_of = lambda row: np.searchsorted(offsets, np.asarray(row, dtype=np.int64), side="right") - 1
+    old_other_demo = demo_of(old_top_node) != demo_of(matched_data_rows)
+    new_other_demo = demo_of(current_top_node) != demo_of(matched_data_rows)
+    old_distribution = distribution(old_weights, old_goals, old_candidate_active.sum(axis=1))
+    new_distribution = distribution(new_weights, new_goals, candidate_counts)
+    label_comparison = {
+        "old_v21gf_o": {
+            "valid_fraction_over_all_pair_rows": float(old_count / max(1, len(data.pair_rows(offsets)))),
+            **{k: v for k, v in old_distribution.items() if k != "weighted_mean_target_standardized"},
+            "max_weight_goal_kappa_d_p50_p90": percentile_summary(old_kd),
+            "C_gain_p50_p90": percentile_summary(old_cgain),
+            "C_gain_positive_fraction": float(np.mean(old_cgain > 0.0)),
+            "other_demo_fraction": float(np.mean(old_other_demo)),
+        },
+        "current_full_E": {
+            "valid_fraction_over_all_pair_rows": float(len(new_storage_rows) / max(1, len(data.pair_rows(offsets)))),
+            **{k: v for k, v in new_distribution.items() if k != "weighted_mean_target_standardized"},
+            "max_weight_goal_kappa_d_p50_p90": percentile_summary(current_kd),
+            "C_gain_p50_p90": percentile_summary(new_cgain),
+            "C_gain_positive_fraction": float(np.mean(new_cgain > 0.0)),
+            "other_demo_fraction": float(np.mean(new_other_demo)),
+            "MAP_slot_fraction": float(np.mean(new_weights[:, 16] > 0.0)),
+            "w_MAP_p50": float(np.percentile(new_weights[:, 16], 50)),
+            "max_weight_slot_energy_components_p50": {
+                "c_j_5_plus_C": float(np.percentile(energy_cost, 50)),
+                "kappa_d_j": float(np.percentile(energy_motion, 50)),
+                "m_kappa_z_norm_z_minus_zhat": float(np.percentile(energy_coherence, 50)),
+            },
+            "map_max_weight_rows_solved": int(map_rows_total),
+            "map_solver_fallback_rows": int(solver_fallbacks),
+        },
+        "paired_rows": {
+            "old_variant0_rows": old_count,
+            "current_variant0_valid_rows": int(len(new_storage_rows)),
+            "common_exact_state_rows": int(n_common),
+            "old_rows_unmatched": int(old_count - n_common),
+            "current_rows_unmatched": int(len(new_storage_rows) - n_common),
+            "same_max_weight_goal_node_fraction": float(np.mean(old_top_node == current_top_node)),
+            "weighted_mean_goal_standardized_L2_p50_p90": percentile_summary(
+                np.linalg.norm(old_distribution["weighted_mean_target_standardized"] -
+                               new_distribution["weighted_mean_target_standardized"], axis=1)),
+            "old_query_candidate_row_match_fraction": float(np.mean(old_query_match)) if len(old_query_match) else None,
+        },
+    }
+
+    # One fixed row sample; the row id itself is the flow decision-key fold-in.
+    flow_row_ids = np.random.default_rng(0).choice(matched_data_rows, size=min(2000, n_common), replace=False)
+    current_storage_by_row = {int(row): int(storage) for row, storage in zip(new_data_rows, new_storage_rows)}
+    sample_storage = np.asarray([current_storage_by_row[int(row)] for row in flow_row_ids], dtype=np.int64)
+    sample_states = np.asarray(new_states_mm[sample_storage], dtype=np.float32)
+    sample_zhat = np.asarray(new_zhat_mm[sample_storage], dtype=np.float32)
+    sample_mprev = np.asarray(new_mprev_mm[sample_storage], dtype=np.float32)
+    sample_conditions_full = np.concatenate((sample_states, sample_mprev[:, None] * sample_zhat,
+                                             sample_mprev[:, None]), axis=1).astype(np.float32)
+
+    def sample_flow(flow_dir, step, condition_dim, conditions):
+        predictor = _flow_predictor(Path(flow_dir), int(step), condition_dim=int(condition_dim))
+        result = np.empty((len(flow_row_ids), 8), dtype=np.float32)
+        for i, (condition, row_id) in enumerate(zip(conditions, flow_row_ids)):
+            result[i] = predictor(condition, 0, int(row_id))[0]
+        return result
+
+    old_samples = sample_flow(source / "flow", 100_000, 37, sample_states)
+    current_150_samples = sample_flow(root / "flow", 150_000, 46, sample_conditions_full)
+    current_300_samples = sample_flow(root / "flow", 300_000, 46, sample_conditions_full)
+    sample_current_indices = np.asarray([np.flatnonzero(matched_data_rows == int(row))[0]
+                                         for row in flow_row_ids], dtype=np.int64)
+    old_avg_sample = old_wavg[sample_current_indices]
+    new_avg_sample = new_wavg[sample_current_indices]
+
+    def raw_sample_norms(samples):
+        raw = np.asarray(samples, dtype=np.float64) * np.asarray(stats["sigma_z"], dtype=np.float64) + \
+              np.asarray(stats["mu_z"], dtype=np.float64)
+        return {
+            "position_norm_mm": percentile_summary(np.linalg.norm(raw[:, :3], axis=1) * 1000.0),
+            "rotation_norm_deg": percentile_summary(np.linalg.norm(raw[:, 3:6], axis=1) * (180.0 / np.pi)),
+        }
+
+    diag_dir = root / "diag"
+    diag_dir.mkdir(parents=True, exist_ok=True)
+    np.save(diag_dir / "flow_sample_rows.npy", flow_row_ids, allow_pickle=False)
+    np.savez_compressed(diag_dir / "flow_samples.npz", row_ids=flow_row_ids,
+        old_100k=old_samples, current_150k=current_150_samples, current_300k=current_300_samples,
+        old_label_weighted_mean=old_avg_sample, current_label_weighted_mean=new_avg_sample)
+    old_report_text = old_report.read_text(encoding="utf-8")
+    old_100k_reference = "36/50 (0.72)" if "| flow 100k | 36 | 0.72 |" in old_report_text else None
+    summary = {
+        "stage": "DSQ_diag", "completed": True,
+        "input_paths": {key: str(path) for key, path in paths.items()},
+        "input_sha256": input_hashes,
+        "report_reference": {
+            "user_prompt_old_peak": "44/50 (88%), seed 1000–1049",
+            "v2_1gf_o_online_report_flow_100k_row": old_100k_reference,
+            "v2_1gf_o_report_path": str(old_report),
+            "old_flow_checkpoint": "flow/ema_100000.msgpack",
+        },
+        "old_label_rule": {
+            "code_location": "experiments/v21gf_o_run.py:108-167, relabel",
+            "candidate_set": "nearest 16 source rows with finite C(j+5); retain d<=tau_s; rows with empty E are omitted",
+            "energy": "5 + C(j+5) + kappa*d",
+            "temperature_steps": 1.0,
+            "zhat_term": False, "MAP_slot": False,
+            "perturbation_variants": ["original", "Gaussian perturbation 1", "Gaussian perturbation 2"],
+            "flow_condition_dim": 37,
+        },
+        "current_label_rule": {
+            "code_location": "experiments/v21pm_cs.py:316-453, _make_teacher_batch; labels",
+            "candidate_set": "nearest 16; E={d<=tau}; if E is empty, use nearest candidate",
+            "candidate_energy": "5 + C(j+5) + kappa*d + m*kappa_z*||z_j-zhat||",
+            "MAP_energy": "sum(lambda*(5+C)) + kappa*sqrt(lambda^T G_T lambda) + m*kappa_z*sqrt(lambda^T G_Z lambda)",
+            "temperature_steps": 1.0, "zhat_term": True,
+            "MAP_slot": True, "perturbation_variants": 3,
+            "flow_condition_dim": 46,
+        },
+        "label_comparison": label_comparison,
+        "flow_comparison": {
+            "sample_rows": int(len(flow_row_ids)),
+            "sample_seed": 0,
+            "decision_key": "fold_in(fold_in(PRNGKey(0), seed=0), row_id)",
+            "condition_dimensions": {"old_100k": 37, "current_150k": 46, "current_300k": 46},
+            "old_vs_current_300k_standardized_z_L2_p50_p90": percentile_summary(np.linalg.norm(old_samples-current_300_samples, axis=1)),
+            "old_vs_current_150k_standardized_z_L2_p50_p90": percentile_summary(np.linalg.norm(old_samples-current_150_samples, axis=1)),
+            "sample_to_weighted_mean_target_standardized_z_L2_p50_p90": {
+                "old_100k_to_old_label": percentile_summary(np.linalg.norm(old_samples-old_avg_sample, axis=1)),
+                "old_100k_to_current_label": percentile_summary(np.linalg.norm(old_samples-new_avg_sample, axis=1)),
+                "current_300k_to_current_label": percentile_summary(np.linalg.norm(current_300_samples-new_avg_sample, axis=1)),
+                "current_300k_to_old_label": percentile_summary(np.linalg.norm(current_300_samples-old_avg_sample, axis=1)),
+            },
+            "raw_goal_sample_norms": {
+                "old_100k": raw_sample_norms(old_samples),
+                "current_150k": raw_sample_norms(current_150_samples),
+                "current_300k": raw_sample_norms(current_300_samples),
+            },
+        },
+        "artifact_paths": {"flow_sample_rows": str(diag_dir/"flow_sample_rows.npy"),
+                           "flow_samples": str(diag_dir/"flow_samples.npz")},
+    }
+    _write_json(diag_dir / "summary.json", summary)
+    return summary
+
+
+def _sqwo_eval_old_one(stage):
+    import re
+    match = re.fullmatch(r"DSQ_eval_old_(s0|s1)", stage)
+    if match is None:
+        raise ValueError(f"invalid old-flow evaluation stage: {stage}")
+    seedset = match.group(1)
+    flow_dir = _cfg("sqwo")["source"] / "flow"
+    output = _full_e_dir("sqwo") / f"eval_old_{seedset}"
+    seed_ids = tuple(range(0, 50)) if seedset == "s0" else tuple(range(1000, 1050))
+    summary = _eval_dispatch("sqwo", 100_000, output, flow_override=(flow_dir, 100_000),
+        flow_condition_dim=37, flow_state_only=True, output_root=_full_e_dir("sqwo"),
+        constants_path=_full_e_constants_path("sqwo"))
+    summary.update({"stage": stage, "task": "sqwo", "flow_source": "v2.1gf-o",
+                    "flow_condition_dim": 37, "flow_state_only": True,
+                    "seed_range": [seed_ids[0], seed_ids[-1]], "completed": True})
+    _write_json(output / "summary.json", summary)
+    return summary
+
+
 def _append_full_progress(task, name, seeds, summary):
     successes = int(summary.get("successes", 0))
     length = summary.get("success_length_p50")
@@ -1467,10 +1856,13 @@ def _full_e_stage_plan():
                 stages.append(f"CSF_{task}_E_off_{step}_{seed_name}")
         add_online(task)
     stages.append("CSF_report")
+    stages.extend(("DSQ_diag", "DSQ_eval_old_s0", "DSQ_eval_old_s1"))
     return stages
 
 
 def _stage_root(stage):
+    if stage.startswith("DSQ_"):
+        return _full_e_dir("sqwo")
     if stage == "CSF_report":
         return BASE
     if stage.startswith("CSF_"):
@@ -1482,6 +1874,9 @@ def _stage_root(stage):
 
 
 def _stage_output(stage):
+    if stage == "DSQ_diag":return _full_e_dir("sqwo")/"diag/summary.json"
+    if stage in ("DSQ_eval_old_s0", "DSQ_eval_old_s1"):
+        return _full_e_dir("sqwo")/f"eval_old_{stage.rsplit('_',1)[1]}/summary.json"
     if stage == "CSF_report":return FULL_CAMPAIGN_REPORT
     if stage.startswith("CSF_"):
         import re
@@ -1602,6 +1997,8 @@ def _handle_memory_signal(_signum, _frame):
 
 
 def _dispatch(stage):
+    if stage == "DSQ_diag":return _sqwo_full_e_diagnostic()
+    if stage.startswith("DSQ_eval_old_"):return _sqwo_eval_old_one(stage)
     if stage == "CSF_canwo_labels":
         return labels("canwo", "full", output_dir=FULL_E_BASE/"labels",
             constants_path=BASE/"canwo/pf_constants.json", compare_short=True)

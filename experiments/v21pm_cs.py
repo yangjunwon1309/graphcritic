@@ -1459,7 +1459,7 @@ def _sqwo_full_e_diagnostic():
         selected_delta_t = np.asarray(table.cand_onew[positions[rows_ix, candidate_slot]], dtype=np.float64) - q[rows_ix].astype(np.float64)
         current_kd[lo:hi] = float(current_constants["kappa"]) * np.linalg.norm(selected_delta_t, axis=1)
         lin = 5.0 + np.asarray(table.cand_C_succ[positions], dtype=np.float64)
-        selected_z = new_goals[lo:hi, candidate_slot, :]
+        selected_z = new_goals[lo + rows_ix, candidate_slot, :]
         energy_cost[lo:hi] = lin[rows_ix, candidate_slot]
         energy_motion[lo:hi] = current_kd[lo:hi]
         energy_coherence[lo:hi] = new_mprev[lo:hi] * float(current_constants["kappa_z"]) * \

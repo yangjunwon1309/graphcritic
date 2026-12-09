@@ -30,6 +30,7 @@ OUT = ROOT / "outputs/kitchen/v21kp"
 DATA = OUT / "data"
 CANDIDATES = OUT / "candidates"
 INVERSE = OUT / "inverse"
+BOUNDARY = OUT / "boundary"
 LABELS = OUT / "labels_mix"
 FLOW = OUT / "flow"
 ONLINE = OUT / "online"
@@ -38,6 +39,7 @@ LOGS = OUT / "logs"
 RUN_LOGS = OUT / "run_logs"
 REPORT = ROOT / "docs/reports/v2.1kp_kitchen.md"
 SCREEN_REPORT = ROOT / "docs/reports/v2.1kp_screen.md"
+KB_REPORT = ROOT / "docs/reports/v2.1kb.md"
 PROGRESS = ROOT / "docs/reports/v2.1kp_progress.md"
 KITCHEN_PY = ROOT / "experiments/kitchen_env/.pixi/envs/default/bin/python"
 DATASET_ID = "D4RL/kitchen/partial-v2"
@@ -439,6 +441,135 @@ def _inverse_model():
     return InverseMLP()
 
 
+def _boundary_model():
+    from flax import linen as nn
+    class BoundaryMLP(nn.Module):
+        @nn.compact
+        def __call__(self, x):
+            for _ in range(3):
+                x=nn.Dense(512)(x)
+                x=nn.LayerNorm()(x)
+                x=nn.gelu(x)
+            return nn.Dense(1)(x)[...,0]
+    return BoundaryMLP()
+
+
+def _binary_auc(labels, scores):
+    labels=np.asarray(labels,dtype=bool);scores=np.asarray(scores,dtype=np.float64)
+    positives=int(np.count_nonzero(labels));negatives=len(labels)-positives
+    if positives==0 or negatives==0:return None
+    order=np.argsort(scores,kind="mergesort");sorted_scores=scores[order]
+    ranks=np.arange(1,len(scores)+1,dtype=np.float64)
+    lo=0
+    while lo<len(order):
+        hi=lo+1
+        while hi<len(order) and sorted_scores[hi]==sorted_scores[lo]:hi+=1
+        if hi-lo>1:ranks[lo:hi]=(lo+1+hi)/2.0
+        lo=hi
+    positive_rank_sum=float(np.sum(ranks[labels[order]],dtype=np.float64))
+    return (positive_rank_sum-positives*(positives+1)/2)/(positives*negatives)
+
+
+def _boundary_metrics(labels, logits, exit_mask=None):
+    labels=np.asarray(labels,dtype=bool);logits=np.asarray(logits,dtype=np.float64)
+    pred=logits>=0.0
+    pos=labels;neg=~labels
+    result={"bce":float(np.mean(np.logaddexp(0.0,logits)-labels*logits)),
+        "auc":_binary_auc(labels,logits),
+        "positive_accuracy":float(np.mean(pred[pos]==labels[pos])) if np.any(pos) else None,
+        "negative_accuracy":float(np.mean(pred[neg]==labels[neg])) if np.any(neg) else None,
+        "accuracy":float(np.mean(pred==labels)) if len(labels) else None,
+        "positive_count":int(np.count_nonzero(pos)),"negative_count":int(np.count_nonzero(neg))}
+    if exit_mask is not None:
+        exit_mask=np.asarray(exit_mask,dtype=bool)
+        result["exit_pair_accuracy"]=float(np.mean(pred[exit_mask]==labels[exit_mask])) if np.any(exit_mask) else None
+        result["exit_pair_count"]=int(np.count_nonzero(exit_mask))
+    return result
+
+
+def _kb_train():
+    import flax.serialization as serial
+    import jax
+    import jax.numpy as jnp
+    import optax
+    started=time.perf_counter()
+    pair_valid=np.load(DATA/"pair_valid.npy",mmap_mode="r",allow_pickle=False)
+    demo_ids=np.load(DATA/"demo_ids.npy",mmap_mode="r",allow_pickle=False)
+    offsets=np.load(DATA/"demo_offsets.npy",mmap_mode="r",allow_pickle=False)
+    states=np.load(DATA/"s_bar.npy",mmap_mode="r",allow_pickle=False)
+    goals=np.load(DATA/"z_bar.npy",mmap_mode="r",allow_pickle=False)
+    costs=np.load(TRAIN/"cost_steps.npy",mmap_mode="r",allow_pickle=False)
+    rows=np.flatnonzero(pair_valid)
+    labels=np.isfinite(costs[rows+WINDOW])
+    exit_mask=np.isfinite(costs[rows]) & ~labels
+    order=np.random.default_rng(0).permutation(len(offsets)-1)
+    val_demo_count=int(round(0.10*(len(offsets)-1)))
+    val_demos=np.zeros(len(offsets)-1,dtype=bool);val_demos[order[:val_demo_count]]=True
+    is_val=val_demos[np.asarray(demo_ids[rows],dtype=np.int64)]
+    train_rows=rows[~is_val];val_rows=rows[is_val]
+    train_labels=labels[~is_val];val_labels=labels[is_val]
+    val_exit=exit_mask[is_val]
+    positive_count=int(np.count_nonzero(train_labels));negative_count=len(train_labels)-positive_count
+    if positive_count==0 or negative_count==0:raise RuntimeError("boundary training requires positive and negative pairs")
+    class_weights=np.where(train_labels,len(train_labels)/(2.0*positive_count),
+                           len(train_labels)/(2.0*negative_count)).astype(np.float32)
+    model=_boundary_model();optimizer=optax.adamw(learning_rate=1e-3)
+    params=model.init(jax.random.PRNGKey(0),jnp.zeros((1,S_DIM+Z_DIM),jnp.float32))["params"]
+    opt_state=optimizer.init(params);rng=np.random.default_rng(0)
+    val_x=np.concatenate((np.asarray(states[val_rows],np.float32),np.asarray(goals[val_rows],np.float32)),axis=1)
+    val_y=np.asarray(val_labels,np.float32)
+    val_weight=np.where(val_labels,len(val_labels)/(2.0*max(1,int(np.count_nonzero(val_labels)))),
+        len(val_labels)/(2.0*max(1,int(np.count_nonzero(~val_labels))))).astype(np.float32)
+    val_x_device=jnp.asarray(val_x);val_y_device=jnp.asarray(val_y);val_weight_device=jnp.asarray(val_weight)
+    @jax.jit
+    def update(params,opt_state,xb,yb,wb):
+        def loss_fn(p):
+            logits=model.apply({"params":p},xb)
+            return jnp.mean(optax.sigmoid_binary_cross_entropy(logits,yb)*wb)
+        loss,grads=jax.value_and_grad(loss_fn)(params)
+        updates,opt_state=optimizer.update(grads,opt_state,params)
+        return optax.apply_updates(params,updates),opt_state,loss
+    @jax.jit
+    def predict(p,x):return model.apply({"params":p},x)
+    records=[];best_loss=math.inf;best_step=0;best_params=None;best_logits=None
+    for step in range(1,20_001):
+        selected=rng.integers(0,len(train_rows),size=256)
+        batch_rows=train_rows[selected]
+        xb=np.concatenate((np.asarray(states[batch_rows],np.float32),
+                           np.asarray(goals[batch_rows],np.float32)),axis=1)
+        params,opt_state,loss=update(params,opt_state,jnp.asarray(xb),
+                                     jnp.asarray(train_labels[selected],jnp.float32),
+                                     jnp.asarray(class_weights[selected]))
+        if step%1000:continue
+        logits=np.asarray(predict(params,val_x_device),np.float64)
+        per_example_bce=np.logaddexp(0.0,logits)-val_labels*logits
+        unweighted_bce=float(np.mean(per_example_bce))
+        balanced_bce=float(np.mean(per_example_bce*val_weight))
+        metrics=_boundary_metrics(val_labels,logits,val_exit)
+        records.append({"step":step,"train_weighted_bce":float(loss),"validation_bce":balanced_bce,
+                        "validation_bce_unweighted":unweighted_bce,
+                        "validation_auc":metrics["auc"]})
+        print(f"KB_train step={step}/20000 validation_bce={balanced_bce:.8g} auc={metrics['auc']}",flush=True)
+        if balanced_bce<best_loss:
+            best_loss=balanced_bce;best_step=step
+            best_params=jax.tree_util.tree_map(lambda x:x.copy(),params);best_logits=logits.copy()
+    if best_params is None:raise RuntimeError("boundary classifier produced no validation checkpoint")
+    BOUNDARY.mkdir(parents=True,exist_ok=True)
+    model_path=BOUNDARY/"b.msgpack";model_path.write_bytes(serial.to_bytes(jax.device_get(best_params)))
+    metrics=_boundary_metrics(val_labels,best_logits,val_exit)
+    result={"pairs":int(len(rows)),"positive_pairs":int(np.count_nonzero(labels)),
+        "negative_pairs":int(np.count_nonzero(~labels)),"boundary_exit_pairs":int(np.count_nonzero(exit_mask)),
+        "train_pairs":int(len(train_rows)),"validation_pairs":int(len(val_rows)),
+        "train_demos":int(np.count_nonzero(~val_demos)),"validation_demos":int(val_demo_count),
+        "best_step":int(best_step),"best_validation_bce":float(best_loss),
+        "validation":metrics,"class_weights":{"positive":float(len(train_labels)/(2*positive_count)),
+            "negative":float(len(train_labels)/(2*negative_count))},
+        "training_steps":20000,"batch_size":256,"seed":0,"seconds":time.perf_counter()-started,
+        "checkpoint_sha256":_sha(model_path),"history":records,"devices":[str(d) for d in jax.devices()]}
+    _write(BOUNDARY/"train.json",result)
+    return result
+
+
 def _inverse_input_array(rows):
     x = np.load(DATA / "s_bar.npy", mmap_mode="r", allow_pickle=False)
     z = np.load(DATA / "z_bar.npy", mmap_mode="r", allow_pickle=False)
@@ -837,19 +968,90 @@ def _flow_predictor(step: int, flow_dir: Path = FLOW):
     model, template = _flow_model()
     params = serial.from_bytes(template, (flow_dir / f"ema_{int(step)}.msgpack").read_bytes())
     @jax.jit
-    def sample(condition, key):
+    def sample(condition, key, noise_scale):
         noise_key = jax.random.split(key, 1)[0]
-        z0 = jax.random.normal(noise_key, (Z_DIM,), dtype=jnp.float32)
+        z0 = noise_scale * jax.random.normal(noise_key, (Z_DIM,), dtype=jnp.float32)
         def body(i, value):
             t = jnp.full((1, 1), i / FLOW_STEPS, dtype=jnp.float32)
             velocity = model.apply({"params": params}, condition[None, :],
                                    actions=value[None, :], times=t)[0]
             return value + velocity / FLOW_STEPS
         return jax.lax.fori_loop(0, FLOW_STEPS, body, z0)
-    def call(condition, seed, decision):
+    @jax.jit
+    def sample_all(condition, keys, noise_scale):
+        return jax.vmap(lambda key: sample(condition,key,noise_scale))(keys)
+    def call(condition, seed, decision, *, noise_scale=1.0, return_all=False):
         key = jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(0), int(seed)), int(decision))
-        return np.asarray(sample(jnp.asarray(condition, jnp.float32), key), dtype=np.float32)
+        condition_device=jnp.asarray(condition,jnp.float32)
+        if not return_all:
+            return np.asarray(sample(condition_device,key,jnp.asarray(noise_scale,jnp.float32)),dtype=np.float32)
+        count=int(return_all) if not isinstance(return_all,bool) else 16
+        if count<1:raise ValueError("return_all must be False or a positive candidate count")
+        keys=[key]+[jax.random.fold_in(key,1000+k) for k in range(1,count)]
+        return np.asarray(sample_all(condition_device,jnp.stack(keys),jnp.asarray(noise_scale,jnp.float32)),dtype=np.float32)
     return call
+
+
+def _boundary_predictor():
+    import flax.serialization as serial
+    import jax
+    import jax.numpy as jnp
+    model=_boundary_model()
+    template=model.init(jax.random.PRNGKey(0),jnp.zeros((1,S_DIM+Z_DIM),jnp.float32))["params"]
+    params=serial.from_bytes(template,(BOUNDARY/"b.msgpack").read_bytes())
+    @jax.jit
+    def predict(x):return jax.nn.sigmoid(model.apply({"params":params},x))
+    def call(sbar,z_candidates):
+        s=np.broadcast_to(np.asarray(sbar,np.float32),(len(z_candidates),S_DIM))
+        x=np.concatenate((s,np.asarray(z_candidates,np.float32)),axis=1)
+        return np.asarray(predict(jnp.asarray(x)),dtype=np.float64)
+    return call
+
+
+def _kb_select(current, zhat, has_previous, z_candidates, boundary_scores,
+               constants, table, graph_obs, *, use_B, seed, decision):
+    from v21gf_candidates import query_candidates
+    q=_normal(_xk(current),constants["mu_T"],constants["sigma_T"])
+    queried=query_candidates(q,table,constants["tau_K"],constants["kappa_K"])
+    raw_allowed=np.asarray(boundary_scores,dtype=np.float64)>=0.5
+    b_mask_empty=not bool(np.any(raw_allowed))
+    a_empty=bool(use_B and b_mask_empty)
+    if not use_B:
+        allowed=np.arange(len(z_candidates),dtype=np.int64)
+    elif b_mask_empty:
+        allowed=np.asarray([int(np.argmax(boundary_scores))],dtype=np.int64)
+    else:
+        allowed=np.flatnonzero(raw_allowed)
+    e_mask=np.asarray(queried.in_E[0],dtype=bool)
+    positions=np.asarray(queried.idx16[0,e_mask],dtype=np.int64)
+    if len(positions):
+        successors=table.cand_succ_index[positions]
+        target_obs=np.asarray(graph_obs[successors],dtype=np.float64)
+        z_raw=_z_raw(np.broadcast_to(np.asarray(current,np.float64),(len(successors),OBS_DIM)),target_obs)
+        z_nodes=_normal(z_raw,constants["mu_z"],constants["sigma_z"]).astype(np.float64)
+        ebar=np.asarray(queried.energy16[0,e_mask],dtype=np.float64)
+        if has_previous:
+            ebar+=float(constants["kappa_z"])*np.linalg.norm(z_nodes-np.asarray(zhat,np.float64)[None,:],axis=1)
+        distances=np.linalg.norm(np.asarray(z_candidates,np.float64)[:,None,:]-z_nodes[None,:,:],axis=2)
+        scores=np.min(ebar[None,:]+float(constants["kappa_z"])*distances,axis=1)
+        candidate_scores=scores[allowed]
+        shifted=candidate_scores-float(np.min(candidate_scores))
+        probabilities=np.exp(-shifted)
+        probabilities/=float(np.sum(probabilities))
+        uniform=float(np.random.default_rng([int(seed),int(decision)]).random())
+        local=min(int(np.searchsorted(np.cumsum(probabilities),uniform,side="right")),len(allowed)-1)
+        selected=int(allowed[local]);pmax=float(np.max(probabilities))
+    else:
+        selected=int(np.min(allowed));pmax=1.0
+        scores=np.full(len(z_candidates),np.nan,dtype=np.float64)
+    return selected,{"selected_index":int(selected),"B_k":np.asarray(boundary_scores,np.float64).tolist(),
+        "A_size":int(len(allowed)),"A_empty":bool(a_empty),"B_mask_empty":bool(b_mask_empty),
+        "k0_filtered_by_B":bool(not raw_allowed[0]),"selected_B":float(boundary_scores[selected]),
+        "E_size":int(np.count_nonzero(e_mask)),"nearest_distance":float(queried.nearest_dist[0]),"p_max":pmax,
+        "S_selected":float(scores[selected]) if np.isfinite(scores[selected]) else None,
+        "S_min":float(np.nanmin(scores)) if np.any(np.isfinite(scores)) else None,
+        "S_max":float(np.nanmax(scores)) if np.any(np.isfinite(scores)) else None,
+        "kb_mode":"full" if use_B else "noB"}
 
 
 def _typed_f64(value):
@@ -973,13 +1175,15 @@ def _query_diag(current, table, constants):
     return int(result.E_size[0]), float(result.nearest_dist[0])
 
 
-def _run_tasks(tasks, flow_step, *, flow_dir=FLOW, workers=None, probe=False):
+def _run_tasks(tasks, flow_step, *, flow_dir=FLOW, workers=None, probe=False, kb_mode=None):
     import psutil
     import jax
     import jax.numpy as jnp
     from v21gf_candidates import load_candidate_table
     constants = _load_constants(); table = load_candidate_table(CANDIDATES / "table.npz")
     flow = _flow_predictor(flow_step, flow_dir); inverse = _inverse_predictor()
+    boundary=_boundary_predictor() if kb_mode is not None else None
+    graph_obs=np.load(TRAIN/"observations.npy",mmap_mode="r",allow_pickle=False) if kb_mode is not None else None
     inverse_input = np.empty((1, S_DIM + Z_DIM), np.float32)
     _ = inverse(jnp.asarray(inverse_input))
     state_cache = {}
@@ -1048,11 +1252,22 @@ def _run_tasks(tasks, flow_step, *, flow_dir=FLOW, workers=None, probe=False):
                     x=_xk(now); vel=_velocity(now,prev_env); sbar=_normal(np.r_[x,vel],constants["mu_s"],constants["sigma_s"])
                     has=prev_dec is not None; zhat=np.zeros(Z_DIM,np.float32) if not has else _normal(_z_raw(prev_dec,now),constants["mu_z"],constants["sigma_z"])
                     cond=np.r_[sbar, zhat*float(has), float(has)].astype(np.float32)
-                    start=time.perf_counter(); zbar=flow(cond,int(seed),int(decision)); model_in=np.r_[sbar,zbar].astype(np.float32)[None,:]
+                    start=time.perf_counter()
+                    if kb_mode is None:
+                        zbar=flow(cond,int(seed),int(decision))
+                        kb_trace=None
+                    else:
+                        z_candidates=flow(cond,int(seed),int(decision),noise_scale=1.2,return_all=16)
+                        boundary_scores=boundary(sbar,z_candidates)
+                        selected,kb_trace=_kb_select(now,zhat,has,z_candidates,boundary_scores,
+                            constants,table,graph_obs,use_B=(kb_mode=="full"),seed=seed,decision=decision)
+                        zbar=z_candidates[selected]
+                    model_in=np.r_[sbar,zbar].astype(np.float32)[None,:]
                     # Ensemble output is one 45D vector per state; keep every predicted action step.
                     action=np.asarray(inverse(jnp.asarray(model_in)),np.float32).reshape(WINDOW,ACTION_DIM)
                     chunk=np.clip(action,-1.0,1.0).astype(np.float64)
-                    esize,near=_query_diag(now,table,constants)
+                    if kb_trace is None:esize,near=_query_diag(now,table,constants)
+                    else:esize,near=int(kb_trace["E_size"]),float(kb_trace["nearest_distance"])
                     coherence=float(np.linalg.norm(zbar-zhat)) if has else None
                     prev_action=state_cache.get((key,"finger_action"))
                     finger=chunk[0,7:9]
@@ -1061,6 +1276,7 @@ def _run_tasks(tasks, flow_step, *, flow_dir=FLOW, workers=None, probe=False):
                     trace={"frame":int(decision*WINDOW),"decision":int(decision),"zbar":zbar.tolist(),
                         "E_size":esize,"nearest_distance":near,"coherence":coherence,
                         "gripper_sign_change":sign_change}
+                    if kb_trace is not None:trace.update(kb_trace)
                     action_seconds+=time.perf_counter()-start
                     reply_qs[wid].put((request,"ok",_typed_f64(chunk),trace))
                 except BaseException as exc:
@@ -1130,7 +1346,7 @@ def _progress_line(name, seeds, results):
 
 
 def _run_evaluation(stage, seeds, flow_step, *, flow_dir=FLOW, collection_round=None,
-                    eval_output_directory=None, write_progress=True):
+                    eval_output_directory=None, write_progress=True, kb_mode=None):
     import psutil
     started=time.perf_counter()
     if eval_output_directory is not None:
@@ -1150,7 +1366,7 @@ def _run_evaluation(stage, seeds, flow_step, *, flow_dir=FLOW, collection_round=
     if not existing.issubset(expected): raise RuntimeError(f"unexpected seed in {jsonl}: {sorted(existing-expected)}")
     pending=sorted(expected-existing)
     if not (RUN_LOGS/"p0.json").is_file():
-        probe=_run_tasks([],flow_step,flow_dir=flow_dir,workers=None)
+        probe=_run_tasks([],flow_step,flow_dir=flow_dir,workers=None,kb_mode=kb_mode)
         p0={"P_main_bytes":probe["P_main"],"P_w_bytes":probe["P_w"],
             "W":probe["W"],"physical_cores":psutil.cpu_count(logical=False),
             "memory_cap_bytes":int(os.environ.get("V21K_MEMORY_CAP_BYTES","0")),
@@ -1163,7 +1379,7 @@ def _run_evaluation(stage, seeds, flow_step, *, flow_dir=FLOW, collection_round=
             tasks.append({"eval_id":stage,"seed":int(seed),"max_frames":MAX_STEPS,
                 "episode_npz":str(target/f"seed_{int(seed)}.npz"),"jsonl_path":str(jsonl),
                 "flow_step":int(flow_step),"collection_round":collection_round})
-        result=_run_tasks(tasks,flow_step,flow_dir=flow_dir,workers=-1)
+        result=_run_tasks(tasks,flow_step,flow_dir=flow_dir,workers=-1,kb_mode=kb_mode)
     else:
         result={"results":[],"worker_PSS":{},"worker_RSS_record_only":{},
             "P_main":int(psutil.Process().memory_full_info().pss),"P_w":0,
@@ -1197,6 +1413,7 @@ def _run_evaluation(stage, seeds, flow_step, *, flow_dir=FLOW, collection_round=
         "memory_cap_bytes":int(os.environ.get("V21K_MEMORY_CAP_BYTES","0")),
         "progress":progress,"diagnostics":diagnostics,"jsonl":str(jsonl),
         "flow_step":flow_step,"flow_sha256":_sha(Path(flow_dir)/f"ema_{flow_step}.msgpack"),
+        "kb_mode":kb_mode,
         "devices":result["jax_devices"]}
     _write(target/"resources.json",resources)
     if collection_round is not None:_write(target/"summary.json",resources)
@@ -1474,6 +1691,91 @@ def _decision_diagnostic_summary(path):
         "gripper_sign_change_rate":sign_changes/count if count else None}
 
 
+def _kb_decision_summary(path):
+    decisions=[d for episode in _read_jsonl(path) for d in episode.get("decisions",[])]
+    if not decisions:return {"decisions":0,"A_empty_fraction":None,"A_size_p50":None,
+        "k0_filtered_by_B_fraction":None,"selected_B_p10":None,"selected_B_p50":None,
+        "E_empty_fraction":None,"p_max_p50":None}
+    scores=np.asarray([float(d["selected_B"]) for d in decisions],np.float64)
+    return {"decisions":len(decisions),
+        "A_empty_fraction":float(np.mean([bool(d["A_empty"]) for d in decisions])),
+        "A_size_p50":float(np.percentile([int(d["A_size"]) for d in decisions],50)),
+        "k0_filtered_by_B_fraction":float(np.mean([bool(d["k0_filtered_by_B"]) for d in decisions])),
+        "selected_B_p10":float(np.percentile(scores,10)),
+        "selected_B_p50":float(np.percentile(scores,50)),
+        "E_empty_fraction":float(np.mean([int(d["E_size"])==0 for d in decisions])),
+        "p_max_p50":float(np.percentile([float(d["p_max"]) for d in decisions],50))}
+
+
+def _report_kb():
+    rows=[]
+    for mode in ("full","noB"):
+        s0=_evaluation_summary(EVAL/f"KB_{mode}_s0"/"episodes.jsonl",tuple(range(0,50)))
+        s1=_evaluation_summary(EVAL/f"KB_{mode}_s1"/"episodes.jsonl",SEEDS_S1)
+        if s0 is None or s1 is None:raise RuntimeError(f"KB evaluation is incomplete: {mode}")
+        combined_goals={goal:(s0["goals"][goal]+s1["goals"][goal])/2 for goal in TARGET_TASKS}
+        rows.append({"mode":mode,"s0":s0,"s1":s1,
+            "combined_score":(s0["score"]+s1["score"])/2,
+            "combined_success":s0["success"]+s1["success"],"goals":combined_goals})
+    b=json.loads((BOUNDARY/"train.json").read_text())
+    lines=["# Graph Critic v2.1kb — Kitchen partial", "", "## 1. 평가", "",
+        "| 구성 | seed 0–49 점수 / 성공 / 280 점수 | seed 1000–1049 점수 / 성공 / 280 점수 | 합산 100 에피소드 점수 / 성공 | 목표별 완료율 (합산) |",
+        "|---|---:|---:|---:|---|"]
+    for row in rows:
+        a,c=row["s0"],row["s1"]
+        goals=json.dumps(row["goals"],sort_keys=True,separators=(",",":"))
+        lines.append(f"| KB_{row['mode']} | {a['score']:.4f} / {a['success']}/50 / {a['score280']:.4f} | "
+            f"{c['score']:.4f} / {c['success']}/50 / {c['score280']:.4f} | "
+            f"{row['combined_score']:.4f} / {row['combined_success']}/100 | {goals} |")
+    lines.extend(["", "| 참고 구성 | seed 0–49 점수 / 성공 | seed 1000–1049 점수 / 성공 | 합산 점수 / 성공 |",
+        "|---|---:|---:|---:|",
+        "| v2.1kp offline 300k (K=1) | 58.0 / 11 | 68.0 / 21 | 63.0 / 32 |",
+        "| 이전 GC N=32 300k | 78.5 / 31 | 69.5 / 25 | 74.0 / 56 |",
+        "", "## 2. B 학습 기록", "",
+        "| 쌍 수 | 양성 | 음성 | 이탈 쌍 | train 쌍 | 검증 쌍 | best step | 검증 BCE | AUC | 양성 정확도 | 음성 정확도 | 이탈 쌍 정확도 |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"])
+    val=b["validation"]
+    def fmt(v):return "—" if v is None else f"{float(v):.6f}"
+    lines.append(f"| {b['pairs']} | {b['positive_pairs']} | {b['negative_pairs']} | {b['boundary_exit_pairs']} | "
+        f"{b['train_pairs']} | {b['validation_pairs']} | {b['best_step']} | {fmt(b['best_validation_bce'])} | "
+        f"{fmt(val['auc'])} | {fmt(val['positive_accuracy'])} | {fmt(val['negative_accuracy'])} | "
+        f"{fmt(val['exit_pair_accuracy'])} |")
+
+    lines.extend(["", "## 3. 결정 진단", "",
+        "| 구성 | seed | 결정 수 | A 빈 비율 | |A| p50 | k=0 B 제외 비율 | 선택 B p10 | 선택 B p50 | E 빈 비율 | p_max p50 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"])
+    for mode in ("full","noB"):
+        for suffix,seeds in (("s0",tuple(range(0,50))),("s1",SEEDS_S1)):
+            path=EVAL/f"KB_{mode}_{suffix}"/"episodes.jsonl"
+            d=_kb_decision_summary(path)
+            lines.append(f"| KB_{mode} | {suffix} | {d['decisions']} | {fmt(d['A_empty_fraction'])} | "
+                f"{fmt(d['A_size_p50'])} | {fmt(d['k0_filtered_by_B_fraction'])} | "
+                f"{fmt(d['selected_B_p10'])} | {fmt(d['selected_B_p50'])} | "
+                f"{fmt(d['E_empty_fraction'])} | {fmt(d['p_max_p50'])} |")
+
+    stages=["KB_train","KB_E_full_s0","KB_E_full_s1","KB_E_noB_s0","KB_E_noB_s1"]
+    lines.extend(["", "## 4. 단계별 시간·메모리", "",
+        "| 단계 | W | episodes/s | wall s | MemoryMax bytes | 최대 PSS bytes | 최대 RSS bytes (기록) | 종료 코드 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|"])
+    for stage in stages:
+        rec=json.loads((RUN_LOGS/f"{stage}.stage.json").read_text())
+        watch=json.loads((RUN_LOGS/f"{stage}.watch.json").read_text())
+        result=rec.get("result",{});exit_path=OUT/"logs"/f"{stage}.exit-code"
+        exit_code=int(exit_path.read_text().strip()) if exit_path.exists() else watch.get("exit_code","—")
+        lines.append(f"| {stage} | {result.get('W','—')} | {fmt(result.get('episodes_per_second'))} | "
+            f"{float(rec.get('wall_seconds',0)):.3f} | {watch.get('memory_cap_bytes','—')} | "
+            f"{watch.get('max_process_tree_pss_bytes','—')} | "
+            f"{watch.get('max_process_tree_rss_bytes_record_only','—')} | {exit_code} |")
+    commits=subprocess.run(["git","log","--oneline","origin/v2.1oc..HEAD"],cwd=ROOT,
+        check=False,text=True,capture_output=True).stdout.strip()
+    lines.extend(["", "## 5. 커밋 목록 (보고서 커밋 전)", "", commits or "변경 없음", "",
+        "## push 명령", "", "```bash",
+        "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc",
+        "```",""])
+    KB_REPORT.parent.mkdir(parents=True,exist_ok=True);KB_REPORT.write_text("\n".join(lines),encoding="utf-8")
+    return {"report":str(KB_REPORT),"bytes":KB_REPORT.stat().st_size,"evaluations":len(rows)}
+
+
 def _report():
     policies=[]
     for step in FLOW_CHECKPOINTS:
@@ -1675,7 +1977,8 @@ STAGE_ORDER=(
     ["KP_E_off_300k_s2","KP_collect_1","KP_CX_L_1","KP_F_1","KP_E_r1_s1","KP_E_r1_s2",
      "KP_collect_2","KP_CX_L_2","KP_F_2","KP_E_r2_s1","KP_E_r2_s2","KP_report"]+
     [f"KP_E_screen_off_{FLOW_LABELS[step]}" for step in FLOW_CHECKPOINTS]+
-    ["KP_E_screen_r1","KP_E_screen_r2","KP_screen_report"])
+    ["KP_E_screen_r1","KP_E_screen_r2","KP_screen_report","KB_train",
+     "KB_E_full_s0","KB_E_full_s1","KB_E_noB_s0","KB_E_noB_s1","KB_report"])
 
 
 def _stage_artifact(stage):
@@ -1698,6 +2001,11 @@ def _stage_artifact(stage):
         r=int(stage.rsplit("_",1)[1]);return ONLINE/f"round_{r}"/"flow"/"summary.json"
     if stage=="KP_report":return REPORT
     if stage=="KP_screen_report":return SCREEN_REPORT
+    if stage=="KB_train":return BOUNDARY/"train.json"
+    if stage.startswith("KB_E_"):
+        name=stage.removeprefix("KB_E_")
+        return EVAL/f"KB_{name}"/"resources.json"
+    if stage=="KB_report":return KB_REPORT
     raise ValueError(stage)
 
 
@@ -1731,6 +2039,15 @@ def _execute_stage(stage):
             eval_output_directory=EVAL/f"screen_r{r}",write_progress=False)
     elif stage=="KP_report":result=_report()
     elif stage=="KP_screen_report":result=_report_screen()
+    elif stage=="KB_train":result=_kb_train()
+    elif stage.startswith("KB_E_"):
+        name=stage.removeprefix("KB_E_");mode,seed_name=name.rsplit("_",1)
+        if mode not in ("full","noB") or seed_name not in ("s0","s1"):
+            raise ValueError(f"unsupported KB evaluation stage {stage}")
+        seeds=tuple(range(0,50)) if seed_name=="s0" else SEEDS_S1
+        result=_run_evaluation(stage,seeds,300000,kb_mode=mode,
+            eval_output_directory=EVAL/f"KB_{name}",write_progress=False)
+    elif stage=="KB_report":result=_report_kb()
     else:raise ValueError(stage)
     artifact=_stage_artifact(stage)
     record={"stage":stage,"status":"completed","artifact":str(artifact),

@@ -1506,7 +1506,7 @@ def _sqwo_full_e_diagnostic():
     new_distribution = distribution(new_weights, new_goals, candidate_counts)
     label_comparison = {
         "old_v21gf_o": {
-            "valid_fraction_over_all_pair_rows": float(old_count / max(1, len(data.pair_rows(offsets)))),
+            "valid_fraction_on_common_rows": float(np.mean(old_valid)),
             **{k: v for k, v in old_distribution.items() if k != "weighted_mean_target_standardized"},
             "max_weight_goal_kappa_d_p50_p90": percentile_summary(old_kd),
             "C_gain_p50_p90": percentile_summary(old_cgain),
@@ -1514,7 +1514,7 @@ def _sqwo_full_e_diagnostic():
             "other_demo_fraction": float(np.mean(old_other_demo)),
         },
         "current_full_E": {
-            "valid_fraction_over_all_pair_rows": float(len(new_storage_rows) / max(1, len(data.pair_rows(offsets)))),
+            "valid_fraction_on_common_rows": float(np.mean(new_valid)),
             **{k: v for k, v in new_distribution.items() if k != "weighted_mean_target_standardized"},
             "max_weight_goal_kappa_d_p50_p90": percentile_summary(current_kd),
             "C_gain_p50_p90": percentile_summary(new_cgain),
@@ -1534,6 +1534,8 @@ def _sqwo_full_e_diagnostic():
             "old_variant0_rows": old_count,
             "current_variant0_valid_rows": int(len(new_storage_rows)),
             "common_exact_state_rows": int(n_common),
+            "paired_rows_valid_old": int(np.count_nonzero(old_valid)),
+            "paired_rows_valid_current": int(np.count_nonzero(new_valid)),
             "old_rows_unmatched": int(old_count - n_common),
             "current_rows_unmatched": int(len(new_storage_rows) - n_common),
             "same_max_weight_goal_node_fraction": float(np.mean(old_top_node == current_top_node)),

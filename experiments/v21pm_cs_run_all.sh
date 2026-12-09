@@ -31,8 +31,12 @@ for stage in "${STAGES[@]}"; do
         continue
     fi
 
-    if [[ "$stage" == CSF_* ]]; then
-        log_dir="$BASE/canwo_fullE/logs"
+    if [[ "$stage" == "CSF_report" ]]; then
+        log_dir="$BASE/logs"
+    elif [[ "$stage" == CSF_* ]]; then
+        task="${stage#CSF_}"
+        task="${task%%_*}"
+        log_dir="$BASE/${task}_fullE/logs"
     else
         task="${stage#CS_}"
         task="${task%%_*}"

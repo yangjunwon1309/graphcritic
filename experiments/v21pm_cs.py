@@ -55,6 +55,7 @@ TASK_CONFIG = {
 BASE = ROOT / "outputs/robomimic/v21pm_cs"
 FULL_E_BASE = ROOT / "outputs/robomimic/v21pm_cs/canwo_fullE"
 FULL_E_REPORT = ROOT / "docs/reports/v2.1pm_cs_fullE.md"
+FULL_CAMPAIGN_REPORT = ROOT / "docs/reports/v2.1pm_cs_full.md"
 PROGRESS = ROOT / "docs/reports/v2.1pm_cs_progress.md"
 REPORT = ROOT / "docs/reports/v2.1pm_cs.md"
 LEGACY_FLOW_STAGE = "CS_canwo_E_previous_flow_s1"
@@ -94,6 +95,15 @@ def _read_json(path: Path):
 
 def _task_dir(task: str) -> Path:
     return BASE / task
+
+
+def _full_e_dir(task: str) -> Path:
+    return BASE / f"{task}_fullE"
+
+
+def _full_e_constants_path(task: str) -> Path:
+    # Can WO full-E reused the already-created CS constants; its setup was not rerun.
+    return _task_dir(task) / "pf_constants.json" if task == "canwo" else _full_e_dir(task) / "pf_constants.json"
 
 
 def _cfg(task: str):
@@ -257,7 +267,7 @@ def _calibrate_perturb_scale(task, data, stats, table, graph_obs, offsets, actio
     return float(scale), history
 
 
-def setup(task):
+def setup(task, *, output_dir=None):
     import numpy as np
     import v21gf_data as data
     import v21pf_flow as pf
@@ -293,7 +303,7 @@ def setup(task):
                  "reported_source": str(cfg["reported_source"]), "candidate_rows": len(table),
                  "data_rows": len(states), "demo_count": len(offsets)-1,
                  "phase_rule": cfg["phase"], "horizon": cfg["horizon"]}
-    out = _task_dir(task)
+    out = Path(output_dir) if output_dir is not None else _task_dir(task)
     out.mkdir(parents=True, exist_ok=True)
     _write_json(out / "pf_constants.json", constants)
     summary = {"task": task, "source_hashes": hashes, "constants": constants,
@@ -451,7 +461,7 @@ def data_goal(task, current, target, phase):
 
 
 def labels(task, candidate_radius="short", *, output_dir=None, constants_path=None,
-           compare_short=False):
+           compare_short=False, include_full_diagnostics=False):
     import numpy as np
     import v21gf_data as data
     data, _learning, cfg, stats = _configure(task)
@@ -512,11 +522,12 @@ def labels(task, candidate_radius="short", *, output_dir=None, constants_path=No
             pair_index = np.arange(lo, hi)
             zhat_batch, m_batch = zhat[lo:hi], m[lo:hi]
             phase_batch = None if phases_all is None else phases_all[ids]
+            need_radius_diag = variant == 0 and (compare_short or include_full_diagnostics)
             teacher = _make_teacher_batch(task, x, ids, stats=stats, constants=constants,
                 table=table, graph_obs=raw, phases=phase_batch, zhat=zhat_batch, mprev=m_batch,
                 allow_replacement=True, use_full_E=(candidate_radius == "full"),
                 candidate_radius=candidate_radius,
-                diagnostic_rows=ids if variant == 0 and compare_short else None)
+                diagnostic_rows=ids if need_radius_diag else None)
             if compare_short and variant == 0:
                 short_teacher = _make_teacher_batch(task, x, ids, stats=stats, constants=constants,
                     table=table, graph_obs=raw, phases=phase_batch, zhat=zhat_batch, mprev=m_batch,
@@ -525,6 +536,10 @@ def labels(task, candidate_radius="short", *, output_dir=None, constants_path=No
                     diag = source_teacher["radius_diagnostics"]
                     for key, value in diag.items():
                         radius_stats[name][key].append(np.asarray(value))
+            elif include_full_diagnostics and variant == 0:
+                diag = teacher["radius_diagnostics"]
+                for key, value in diag.items():
+                    radius_stats["full"][key].append(np.asarray(value))
             target_index = variant*n + ids
             arrays["states"][target_index] = x
             arrays["zhat"][target_index] = zhat_batch
@@ -559,7 +574,7 @@ def labels(task, candidate_radius="short", *, output_dir=None, constants_path=No
     summary = {"task": task, "rows_per_variant": len(pair_rows), "variants": metrics,
                "valid_total": int(np.count_nonzero(arrays["valid"])), "arrays": {k: str(out/f"{k}.npy") for k in arrays},
                "completed": True}
-    if compare_short:
+    if compare_short or include_full_diagnostics:
         def radius_summary(values):
             import numpy as np
             joined = {key: np.concatenate(parts) if parts else np.zeros((0,)) for key, parts in values.items()}
@@ -569,11 +584,15 @@ def labels(task, candidate_radius="short", *, output_dir=None, constants_path=No
             else:
                 gain_p50 = float(np.percentile(finite_gain, 50))
                 gain_p90 = float(np.percentile(finite_gain, 90))
+            candidate_rows = joined["candidate_count"]
+            valid_count = len(joined["valid_rows"])
+            valid_fraction = (float(metrics[0]["valid_fraction"]) if values is radius_stats["full"] else
+                float(_read_json(BASE / task / "labels/summary.json")["variants"][0]["valid_fraction"]))
             return {"rows": int(len(joined["candidate_count"])),
-                "valid_fraction": float(metrics[0]["valid_fraction"] if values is radius_stats["full"] else
-                                          _read_json(BASE / task / "labels/summary.json")["variants"][0]["valid_fraction"]),
+                "valid_fraction": valid_fraction,
+                "valid_rows": valid_count,
                 "nearest_replacement_fraction": float(np.mean(joined["nearest_replacement_rows"])),
-                "candidate_count_p50": float(np.percentile(joined["candidate_count"], 50)),
+                "candidate_count_p50": float(np.percentile(candidate_rows, 50)),
                 "MAP_slot_fraction": float(np.mean(joined["map_slot"])),
                 "w_MAP_p50": float(np.percentile(joined["weight_map"], 50)),
                 "max_weight_goal_kappa_d_p50_p90": [float(np.percentile(joined["best_kappa_d"], 50)),
@@ -581,7 +600,10 @@ def labels(task, candidate_radius="short", *, output_dir=None, constants_path=No
                 "C_gain_p50_p90": [gain_p50, gain_p90],
                 "C_gain_positive_fraction": float(np.mean(finite_gain > 0)),
                 "max_weight_goal_other_demo_fraction": float(np.mean(joined["other_demo"]))}
-        summary["radius_comparison"] = {name: radius_summary(values) for name, values in radius_stats.items()}
+        if compare_short:
+            summary["radius_comparison"] = {name: radius_summary(values) for name, values in radius_stats.items()}
+        if include_full_diagnostics:
+            summary["candidate_radius_diagnostics"] = radius_summary(radius_stats["full"])
     _write_json(out / "summary.json", summary)
     return summary
 
@@ -786,13 +808,14 @@ def _online_choose(task, previous_cache, phase_cache, flow_predictor, inverse, s
 
 
 def _eval_dispatch(task, step, seed_name, collect_round=None, *, flow_override=None,
-                   flow_condition_dim=46, flow_state_only=False, output_root=None):
+                   flow_condition_dim=46, flow_state_only=False, output_root=None,
+                   constants_path=None):
     import numpy as np
     import v21gf_data as data
     import v21gf_learning as learning
     import v21oc_oracle_continuous_adv as oc
     data, learning, cfg, stats = _configure(task)
-    constants = _read_json(_task_dir(task) / "pf_constants.json")
+    constants = _read_json(constants_path or (_task_dir(task) / "pf_constants.json"))
     table = _candidate_table(task, data, stats)
     data.Neighborhood = _runtime_neighborhood(task, data, stats, constants, table)
     neighborhood = data.Neighborhood(0)
@@ -892,6 +915,23 @@ def collect(task, round_id):
     out = _task_dir(task) / f"online/round_{round_id}/collection"
     result = _eval_dispatch(task, 300_000 + (round_id-1)*20_000, out, collect_round=round_id)
     return result
+
+
+def _collect_full_e(stage):
+    import re
+    match = re.fullmatch(r"CSF_(canwo|canwb|sqwo|sqwb)_collect_([12])", stage)
+    if match is None:
+        raise ValueError(f"invalid full-E collection stage: {stage}")
+    task, round_text = match.group(1), match.group(2)
+    round_id = int(round_text)
+    out = _full_e_dir(task) / f"online/round_{round_id}/collection"
+    if round_id == 1:
+        flow_override = (_full_e_dir(task) / "flow", 300_000)
+    else:
+        flow_override = (_full_e_dir(task) / "online/round_1/flow", 320_000)
+    return _eval_dispatch(task, 300_000 + (round_id-1)*20_000, out,
+        collect_round=round_id, flow_override=flow_override,
+        output_root=_full_e_dir(task), constants_path=_full_e_constants_path(task))
 
 
 def _collection_decision_records(task, episode_dir, table, stats, constants):
@@ -1007,15 +1047,16 @@ def _clip_labeled_goals(labeled, stats, pmax, rmax):
     return result
 
 
-def crossing_labels(task, round_id):
+def crossing_labels(task, round_id, *, output_dir=None, constants_path=None):
     import numpy as np
     import v21gf_data as data
     data, _learning, cfg, stats = _configure(task)
-    constants = _read_json(_task_dir(task)/"pf_constants.json")
+    constants = _read_json(constants_path or (_task_dir(task)/"pf_constants.json"))
     source, graph = cfg["source"], cfg["source"] / "graph"
     table = _candidate_table(task,data,stats)
     raw = np_load(graph/"states.npy")
-    collect_dir = _task_dir(task)/f"online/round_{round_id}/collection"
+    root = Path(output_dir) if output_dir is not None else _task_dir(task)
+    collect_dir = root/f"online/round_{round_id}/collection"
     started=time.perf_counter()
     records, summary = _collection_decision_records(task,collect_dir,table,stats,constants)
     base = _record_teacher_batch(task,records,stats,constants,table,raw,allow_replacement=False,use_full_E=True)
@@ -1037,8 +1078,8 @@ def crossing_labels(task, round_id):
     mean_cos=np.mean(np.stack(cosine_rows),axis=0) if records else np.empty(0)
     accepted=np.asarray(base["valid"],bool)&np.logical_and.reduce([np.asarray(x[1]["valid"],bool) for x in perturbed])&(mean_cos>=0.8)
     idx=np.flatnonzero(accepted)
-    output_dir=_task_dir(task)/f"online/round_{round_id}/labels"
-    output_dir.mkdir(parents=True,exist_ok=True)
+    output_path=root/f"online/round_{round_id}/labels"
+    output_path.mkdir(parents=True,exist_ok=True)
     output={key:[] for key in ("states","zhat","mprev","goals","weights","energy","source_ids","rho")}
     map_weight=[]
     map_slot_rows=[]
@@ -1071,26 +1112,26 @@ def crossing_labels(task, round_id):
         "source_ids":np.asarray(output["source_ids"],np.int32).reshape((-1,4)),
         "rho":np.asarray(output["rho"],np.float32).reshape((-1,)),
     }
-    for key,value in arrays.items(): np.save(output_dir/f"{key}.npy",value,allow_pickle=False)
+    for key,value in arrays.items(): np.save(output_path/f"{key}.npy",value,allow_pickle=False)
     summary.update({"crossing_states":len(records),"accepted_states":int(accepted.sum()),"training_rows":count,
         "valid_count":int(base["valid"].sum()),"empty_E":int(np.count_nonzero(base["E_size"]==0)),
         "empty_short":int(np.count_nonzero((base["E_size"]>0)&(base["short_size"]==0))),
         "perturbation_cosine_p10_p50_p90":np.percentile(mean_cos,[10,50,90]).tolist() if len(mean_cos) else None,
         "perturbation_accepted":int(accepted.sum()),"P_max":pmax,"R_max":rmax,
         "map_slot_fraction":float(np.mean(map_slot_rows)) if map_slot_rows else None,
-        "seconds":time.perf_counter()-started,"arrays":{k:str(output_dir/f"{k}.npy") for k in arrays},"completed":True})
-    _write_json(output_dir/"summary.json",summary)
+        "seconds":time.perf_counter()-started,"arrays":{k:str(output_path/f"{k}.npy") for k in arrays},"completed":True})
+    _write_json(output_path/"summary.json",summary)
     return summary
 
 
-def finetune(task, round_id):
+def finetune(task, round_id, *, output_dir=None):
     import numpy as np
     import jax
     import jax.numpy as jnp
     import optax
     import flax.serialization as serial
     from agents.dqc import DQCAgent, actor_warmup_cosine_lr
-    task_out=_task_dir(task)
+    task_out=Path(output_dir) if output_dir is not None else _task_dir(task)
     offline_dir=task_out/"labels"
     online_dirs=[task_out/f"online/round_{r}/labels" for r in range(1,round_id+1)]
     off={k:np_load(offline_dir/f"{k}.npy") for k in ("states","zhat","mprev","goals","weights","valid")}
@@ -1189,19 +1230,55 @@ def _eval_one(task, stage):
 
 def _eval_full_e_one(stage):
     import re
-    match = re.fullmatch(r"CSF_canwo_E_off_(\d+)_(s0|s1)", stage)
+    match = re.fullmatch(r"CSF_(canwo|canwb|sqwo|sqwb)_E_off_(\d+)_(s0|s1)", stage)
     if match is None:
         raise ValueError(f"invalid full-E evaluation stage: {stage}")
-    step, seedset = int(match.group(1)), match.group(2)
+    task, step, seedset = match.group(1), int(match.group(2)), match.group(3)
     seed_ids = tuple(range(0, 50)) if seedset == "s0" else tuple(range(1000, 1050))
-    directory = FULL_E_BASE / f"eval/off_{step}_{seedset}"
-    summary = _eval_dispatch("canwo", step, directory, collect_round=None,
-        flow_override=(FULL_E_BASE / "flow", step), flow_condition_dim=46,
-        flow_state_only=False, output_root=FULL_E_BASE)
-    summary.update({"task": "canwo", "candidate_radius": "full", "seed_range": [seed_ids[0], seed_ids[-1]],
+    root = _full_e_dir(task)
+    directory = root / f"eval/off_{step}_{seedset}"
+    summary = _eval_dispatch(task, step, directory, collect_round=None,
+        flow_override=(root / "flow", step), flow_condition_dim=46,
+        flow_state_only=False, output_root=root, constants_path=_full_e_constants_path(task))
+    summary.update({"task": task, "candidate_radius": "full", "seed_range": [seed_ids[0], seed_ids[-1]],
                     "completed": True})
     _write_json(directory / "summary.json", summary)
+    _append_full_progress(task, stage, seed_ids, summary)
     return summary
+
+
+def _eval_full_e_online_one(stage):
+    import re
+    match = re.fullmatch(r"CSF_(canwo|canwb|sqwo|sqwb)_E_r([12])_(s0|s1)", stage)
+    if match is None:
+        raise ValueError(f"invalid full-E online evaluation stage: {stage}")
+    task, round_text, seedset = match.groups()
+    round_id = int(round_text)
+    flow_step = 300_000 + 20_000 * round_id
+    seed_ids = tuple(range(0, 50)) if seedset == "s0" else tuple(range(1000, 1050))
+    root = _full_e_dir(task)
+    directory = root / f"online/round_{round_id}/eval_{seedset}"
+    summary = _eval_dispatch(task, flow_step, directory, collect_round=None,
+        flow_override=(root / f"online/round_{round_id}/flow", flow_step),
+        flow_condition_dim=46, flow_state_only=False, output_root=root,
+        constants_path=_full_e_constants_path(task))
+    summary.update({"task": task, "round": round_id, "seed_range": [seed_ids[0], seed_ids[-1]],
+                    "completed": True})
+    _write_json(directory / "summary.json", summary)
+    _append_full_progress(task, stage, seed_ids, summary)
+    return summary
+
+
+def _append_full_progress(task, name, seeds, summary):
+    successes = int(summary.get("successes", 0))
+    length = summary.get("success_length_p50")
+    line = f"[{task}, {name}, seed {seeds[0]}–{seeds[-1]}] 성공 {successes}/50 (성공 길이 p50 {length})"
+    progress = ROOT / "docs/reports/v2.1pm_cs_full_progress.md"
+    progress.parent.mkdir(parents=True, exist_ok=True)
+    with progress.open("a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+    print(line, flush=True)
+    return line
 
 
 def _eval_previous_canwo_flow():
@@ -1375,26 +1452,57 @@ def _full_e_stage_plan():
     for step in FLOW_CHECKPOINTS:
         for seed_name in ("s0", "s1"):
             stages.append(f"CSF_canwo_E_off_{step}_{seed_name}")
+    def add_online(task):
+        for round_id in (1, 2):
+            stages.append(f"CSF_{task}_collect_{round_id}")
+            stages.append(f"CSF_{task}_CX_L_{round_id}")
+            stages.append(f"CSF_{task}_F_{round_id}")
+            for seed_name in ("s0", "s1"):
+                stages.append(f"CSF_{task}_E_r{round_id}_{seed_name}")
+    add_online("canwo")
+    for task in ("canwb", "sqwo", "sqwb"):
+        stages.extend((f"CSF_{task}_setup", f"CSF_{task}_labels", f"CSF_{task}_flow"))
+        for step in FLOW_CHECKPOINTS:
+            for seed_name in ("s0", "s1"):
+                stages.append(f"CSF_{task}_E_off_{step}_{seed_name}")
+        add_online(task)
     stages.append("CSF_report")
     return stages
 
 
 def _stage_root(stage):
+    if stage == "CSF_report":
+        return BASE
     if stage.startswith("CSF_"):
-        return FULL_E_BASE
+        task = stage.split("_")[1]
+        return _full_e_dir(task)
     if stage == "CS_report":
         return BASE
     return _task_dir(stage.split("_")[1])
 
 
 def _stage_output(stage):
-    if stage == "CSF_report":return FULL_E_REPORT
-    if stage == "CSF_canwo_labels":return FULL_E_BASE/"labels/summary.json"
-    if stage == "CSF_canwo_flow":return FULL_E_BASE/"flow/summary.json"
-    if stage.startswith("CSF_canwo_E_off_"):
+    if stage == "CSF_report":return FULL_CAMPAIGN_REPORT
+    if stage.startswith("CSF_"):
         import re
-        m=re.fullmatch(r"CSF_canwo_E_off_(\d+)_(s\d)",stage)
-        return FULL_E_BASE/f"eval/off_{m.group(1)}_{m.group(2)}/summary.json"
+        match = re.fullmatch(r"CSF_(canwo|canwb|sqwo|sqwb)_(.+)", stage)
+        if match is None: raise ValueError(stage)
+        task, suffix = match.groups()
+        root = _full_e_dir(task)
+        if suffix == "setup": return root/"setup.json"
+        if suffix == "labels": return root/"labels/summary.json"
+        if suffix == "flow": return root/"flow/summary.json"
+        m=re.fullmatch(r"E_off_(\d+)_(s[01])",suffix)
+        if m: return root/f"eval/off_{m.group(1)}_{m.group(2)}/summary.json"
+        m=re.fullmatch(r"collect_([12])",suffix)
+        if m: return root/f"online/round_{m.group(1)}/collection/summary.json"
+        m=re.fullmatch(r"CX_L_([12])",suffix)
+        if m: return root/f"online/round_{m.group(1)}/labels/summary.json"
+        m=re.fullmatch(r"F_([12])",suffix)
+        if m: return root/f"online/round_{m.group(1)}/flow/summary.json"
+        m=re.fullmatch(r"E_r([12])_(s[01])",suffix)
+        if m: return root/f"online/round_{m.group(1)}/eval_{m.group(2)}/summary.json"
+        raise ValueError(stage)
     if stage=="CS_report":return REPORT
     if stage == LEGACY_FLOW_STAGE:
         return _task_dir("canwo") / "diagnostics/previous_flow_s1/summary.json"
@@ -1499,10 +1607,33 @@ def _dispatch(stage):
             constants_path=BASE/"canwo/pf_constants.json", compare_short=True)
     if stage == "CSF_canwo_flow":
         return _fit_flow("canwo", 0, output_dir=FULL_E_BASE)
-    if stage.startswith("CSF_canwo_E_off_"):
-        return _eval_full_e_one(stage)
     if stage == "CSF_report":
-        return create_full_e_report()
+        return create_full_campaign_report()
+    if stage.startswith("CSF_"):
+        parts = stage.split("_", 2)
+        task, suffix = parts[1], parts[2]
+        root = _full_e_dir(task)
+        if suffix == "setup":
+            return setup(task, output_dir=root)
+        if suffix == "labels":
+            return labels(task, "full", output_dir=root/"labels",
+                constants_path=_full_e_constants_path(task), include_full_diagnostics=True)
+        if suffix == "flow":
+            return _fit_flow(task, 0, output_dir=root)
+        if "_E_off_" in suffix:
+            return _eval_full_e_one(stage)
+        if "_collect_" in suffix:
+            return _collect_full_e(stage)
+        if "_CX_L_" in suffix:
+            round_id=int(suffix.rsplit("_",1)[1])
+            return crossing_labels(task, round_id, output_dir=root,
+                constants_path=_full_e_constants_path(task))
+        if "_F_" in suffix:
+            round_id=int(suffix.rsplit("_",1)[1])
+            return finetune(task, round_id, output_dir=root)
+        if "_E_r" in suffix:
+            return _eval_full_e_online_one(stage)
+        raise ValueError(f"unknown full-E stage: {stage}")
     if stage=="CS_report":return create_report()
     if stage == LEGACY_FLOW_STAGE:return _eval_previous_canwo_flow()
     if stage == PATH_DIAG_STAGE:return _compare_canwo_paths()
@@ -1547,7 +1678,7 @@ def _run_stage(stage):
         if stage == "CS_report":
             _finalize_report_resource_table()
         elif stage == "CSF_report":
-            _finalize_full_e_report_resource_table()
+            _finalize_campaign_report_resource_table()
         print(json.dumps({"stage":stage,"status":"completed","wall_seconds":result["wall_seconds"]},ensure_ascii=False),flush=True)
         return 0
     except BaseException as exc:
@@ -1612,6 +1743,44 @@ def _finalize_full_e_report_resource_table():
     if marker in text:
         text=text.replace(marker,"\n".join(_full_e_resource_table_markdown()))
         FULL_E_REPORT.write_text(text,encoding="utf-8")
+
+
+def _campaign_resource_table_markdown():
+    lines=["| 단계 | MemoryMax (bytes) | W | wall (s) | episode/s | max PSS (bytes) | max RSS (bytes) | 종료 코드 |",
+           "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    entries=[]
+    for task in TASKS:
+        log_dir=_full_e_dir(task)/"logs"
+        if not log_dir.is_dir(): continue
+        for p in sorted(log_dir.glob("*.resources.json")):
+            try: item=_read_json(p)
+            except Exception: continue
+            if item.get("status") not in ("completed","failed"): continue
+            stage=item.get("stage",p.name.removesuffix(".resources.json"))
+            result_path=log_dir/f"{stage}.result.json"
+            result=_read_json(result_path) if result_path.is_file() else {}
+            value=result.get("value",{}) if isinstance(result.get("value",{}),dict) else {}
+            lines.append(f"| {stage} | {item.get('MemoryMax_bytes','—')} | {item.get('workers','—')} | {item.get('wall_seconds','—')} | {value.get('episodes_per_second','—')} | {item.get('maximum_pss_bytes','—')} | {item.get('maximum_rss_bytes','—')} | {0 if item.get('status')=='completed' else 1} |")
+            entries.append(stage)
+    report_logs=BASE/"logs"
+    if report_logs.is_dir():
+        for p in sorted(report_logs.glob("CSF_report*.resources.json")):
+            try: item=_read_json(p)
+            except Exception: continue
+            if item.get("status") not in ("completed","failed"): continue
+            stage=item.get("stage",p.name.removesuffix(".resources.json"))
+            lines.append(f"| {stage} | {item.get('MemoryMax_bytes','—')} | {item.get('workers','—')} | {item.get('wall_seconds','—')} | — | {item.get('maximum_pss_bytes','—')} | {item.get('maximum_rss_bytes','—')} | {0 if item.get('status')=='completed' else 1} |")
+            entries.append(stage)
+    if not entries: lines.append("| — | — | — | — | — | — | — | — |")
+    return lines
+
+
+def _finalize_campaign_report_resource_table():
+    text=FULL_CAMPAIGN_REPORT.read_text(encoding="utf-8")
+    marker="<!-- CSF_CAMPAIGN_RESOURCE_TABLE -->"
+    if marker in text:
+        text=text.replace(marker,"\n".join(_campaign_resource_table_markdown()))
+        FULL_CAMPAIGN_REPORT.write_text(text,encoding="utf-8")
 
 
 def _finalize_report_resource_table():
@@ -1750,6 +1919,110 @@ def create_full_e_report():
     return {"report":str(FULL_E_REPORT),"completed":True}
 
 
+def create_full_campaign_report():
+    import json as json_module
+    import subprocess
+    import numpy as np
+    FULL_CAMPAIGN_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    def read_summary(path):
+        return _read_json(path) if Path(path).is_file() else {}
+    def pct_count(count, denom=100):
+        return "—" if count is None else f"{count}/{denom} ({100.0*count/denom:.1f}%)"
+    def full_root(task):
+        return _full_e_dir(task)
+    source_refs={
+        "canwo":{"offline":"46/50 (92%)","online":"42/50 (84%)",
+            "files":"docs/reports/v2.1gf_can_online.md; docs/reports/v2.1gf_can2_online.md"},
+        "canwb":{"offline":"38/50 (76%)","online":"48/50 (96%)",
+            "files":"docs/reports/v2.1gf_can_online.md; docs/reports/v2.1gf_can4_wb20_online.md"},
+        "sqwo":{"offline":"44/50 (88%)","online":"42/50 (84%)",
+            "files":"docs/reports/v2.1gf_o_online.md"},
+        "sqwb":{"offline":"45/50 (90%)","online":"49/50 (98%)",
+            "files":"docs/reports/v2.1gf_wb_online.md"},
+    }
+    lines=["# Graph Critic v2.1pm-cs full-E — Can WO/ WB, Square WO/WB", "",
+      "## 1. 요약", "",
+      "| 데이터 | 오프라인 100k–300k 평균 | 오프라인 최고 (step) | 온라인 π₁ /100 | 온라인 π₂ /100 | 기존 v2.1gf 오프라인 최고 | 기존 온라인 마지막 | 기존 출처 |",
+      "|---|---:|---:|---:|---:|---:|---:|---|"]
+    for task in TASKS:
+        root=full_root(task)
+        offline=[]
+        for step in FLOW_CHECKPOINTS[1:]:
+            s0=read_summary(root/f"eval/off_{step}_s0/summary.json")
+            s1=read_summary(root/f"eval/off_{step}_s1/summary.json")
+            if s0 and s1: offline.append((step,int(s0.get("successes",0))+int(s1.get("successes",0))))
+        off_avg=float(np.mean([v for _,v in offline])) if len(offline)==5 else None
+        off_best=max(offline,key=lambda x:(x[1],x[0])) if offline else (None,None)
+        online=[]
+        for round_id in (1,2):
+            s0=read_summary(root/f"online/round_{round_id}/eval_s0/summary.json")
+            s1=read_summary(root/f"online/round_{round_id}/eval_s1/summary.json")
+            online.append(int(s0.get("successes",0))+int(s1.get("successes",0)) if s0 and s1 else None)
+        ref=source_refs[task]
+        lines.append(f"| {task} | {off_avg:.1f}% | {pct_count(off_best[1])} ({off_best[0]}) | {pct_count(online[0])} | {pct_count(online[1])} | {ref['offline']} | {ref['online']} | {ref['files']} |"
+            if off_avg is not None else
+            f"| {task} | — | — | {pct_count(online[0])} | {pct_count(online[1])} | {ref['offline']} | {ref['online']} | {ref['files']} |")
+    for task in TASKS:
+        root=full_root(task)
+        lines += ["",f"## 2. {task}: checkpoint별 평가", "",
+            "| checkpoint | s0 /50 (p50) | s1 /50 (p50) | 합산 /100 |",
+            "|---:|---:|---:|---:|"]
+        for step in FLOW_CHECKPOINTS:
+            s0=read_summary(root/f"eval/off_{step}_s0/summary.json")
+            s1=read_summary(root/f"eval/off_{step}_s1/summary.json")
+            total=int(s0.get("successes",0))+int(s1.get("successes",0)) if s0 and s1 else None
+            lines.append(f"| {step} | {s0.get('successes','—')}/50 ({s0.get('success_length_p50','—')}) | {s1.get('successes','—')}/50 ({s1.get('success_length_p50','—')}) | {pct_count(total)} |")
+        setup_path=(_task_dir(task)/"setup.json") if task=="canwo" else root/"setup.json"
+        setup=read_summary(setup_path); constants=setup.get("constants",{})
+        label_summary=read_summary(root/"labels/summary.json")
+        if task=="canwo":
+            label_metrics=label_summary.get("radius_comparison",{}).get("full",{})
+        else:
+            label_metrics=label_summary.get("candidate_radius_diagnostics",{})
+        kappa_d=label_metrics.get("max_weight_goal_kappa_d_p50_p90",[None,None])
+        gain=label_metrics.get("C_gain_p50_p90",[None,None])
+        lines += ["",f"### {task}: 상수와 라벨", "",
+            f"τ={constants.get('tau')}; κ={constants.get('kappa')}; κ_z={constants.get('kappa_z')}; perturb_scale={constants.get('perturb_scale')}; perturb_calibration={json_module.dumps(constants.get('perturb_calibration'),ensure_ascii=False)}.",
+            "",
+            "| valid 비율 | 최근접 대체 비율 | 후보 수 p50 | MAP 슬롯 비율 | w_MAP p50 | 최대 가중 목표 κd p50 | C 이득 p50 | 다른 시연 행 비율 |",
+            "|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        lines.append(f"| {label_metrics.get('valid_fraction','—')} | {label_metrics.get('nearest_replacement_fraction','—')} | {label_metrics.get('candidate_count_p50','—')} | {label_metrics.get('MAP_slot_fraction','—')} | {label_metrics.get('w_MAP_p50','—')} | {kappa_d[0] if kappa_d else '—'} | {gain[0] if gain else '—'} | {label_metrics.get('max_weight_goal_other_demo_fraction','—')} |")
+        flow=read_summary(root/"flow/summary.json")
+        lines += ["",f"Flow devices={json_module.dumps(flow.get('devices',[]))}; checkpoint sha256={json_module.dumps(flow.get('checkpoints',{}),sort_keys=True)}.",
+            "Flow MSE(step:value): `"+json_module.dumps(flow.get("mse_every_10000",[]),separators=(",",":"))+"`.",
+            "",f"### {task}: 온라인 라운드", "",
+            "| round | 수집 성공/50 | 실패 에피소드 | 이탈 지점 | 교차 상태 | 통과 | 학습 행 | N_on | f | 실제 온라인 비율 | 평균 반복 | P_max | R_max | 평가 /100 |",
+            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        for round_id in (1,2):
+            collection=read_summary(root/f"online/round_{round_id}/collection/summary.json")
+            crossing=read_summary(root/f"online/round_{round_id}/labels/summary.json")
+            finetune=read_summary(root/f"online/round_{round_id}/flow/summary.json")
+            s0=read_summary(root/f"online/round_{round_id}/eval_s0/summary.json")
+            s1=read_summary(root/f"online/round_{round_id}/eval_s1/summary.json")
+            total=int(s0.get("successes",0))+int(s1.get("successes",0)) if s0 and s1 else None
+            lines.append(f"| {round_id} | {collection.get('successes','—')}/50 | {crossing.get('failed_episodes','—')} | {crossing.get('departure_points','—')} | {crossing.get('crossing_states','—')} | {crossing.get('accepted_states','—')} | {crossing.get('training_rows','—')} | {finetune.get('N_on','—')} | {finetune.get('f','—')} | {finetune.get('actual_online_fraction','—')} | {finetune.get('mean_online_row_repetitions','—')} | {crossing.get('P_max','—')} | {crossing.get('R_max','—')} | {pct_count(total)} |")
+        lines += ["",f"### {task}: 결정 진단", "",
+            "| stage | empty E 비율 | |E| p50 | coherence p50 | gripper sign change | episodes/s |",
+            "|---|---:|---:|---:|---:|---:|"]
+        for step in FLOW_CHECKPOINTS:
+            for seedset in ("s0","s1"):
+                sm=read_summary(root/f"eval/off_{step}_{seedset}/summary.json")
+                if sm: lines.append(f"| offline {step} {seedset} | {sm.get('empty_rate','—')} | {sm.get('eligible_p50','—')} | {sm.get('coherence_p50','—')} | {sm.get('gripper_sign_change_fraction','—')} | {sm.get('episodes_per_second','—')} |")
+        for round_id in (1,2):
+            for kind,seedset in (("collection","collect"),("eval_s0","s0"),("eval_s1","s1")):
+                sm=read_summary(root/f"online/round_{round_id}/{kind}/summary.json")
+                if sm: lines.append(f"| round {round_id} {seedset} | {sm.get('empty_rate','—')} | {sm.get('eligible_p50','—')} | {sm.get('coherence_p50','—')} | {sm.get('gripper_sign_change_fraction','—')} | {sm.get('episodes_per_second','—')} |")
+    commits=subprocess.run(["git","log","--format=%h %s","origin/v2.1oc..HEAD"],cwd=ROOT,text=True,capture_output=True,check=False).stdout.splitlines()
+    lines += ["", "## 3. 단계별 자원", "", "<!-- CSF_CAMPAIGN_RESOURCE_TABLE -->", "",
+        "## 4. 커밋 목록", ""]
+    lines.extend([f"- `{line}`" for line in commits] or ["- 코드 변경 없음"])
+    lines.append("- 보고서 커밋: 이 보고서를 포함하는 커밋.")
+    lines += ["", "## push 명령", "", "push는 실행하지 않았다.",
+        "```bash", "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc", "```", ""]
+    FULL_CAMPAIGN_REPORT.write_text("\n".join(lines),encoding="utf-8")
+    return {"report":str(FULL_CAMPAIGN_REPORT),"completed":True}
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("stage",nargs="?")
@@ -1765,8 +2038,12 @@ def main():
         return 0
     if args.dry_run_full_e:
         for stage in _stage_plan():
-            if stage.startswith("CS_canwo_") and _completed(stage):
+            if stage == "CS_report":
+                continue
+            if _completed(stage):
                 print(f"{stage}: 완료(건너뜀)")
+            else:
+                print(f"{stage}: 건너뜀(대체됨: full)")
         for stage in _full_e_stage_plan():
             status="완료(건너뜀)" if _completed(stage) else "실행"
             print(f"{stage}: {status}")

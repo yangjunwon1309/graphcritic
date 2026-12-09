@@ -55,6 +55,10 @@ TASK_CONFIG = {
 BASE = ROOT / "outputs/robomimic/v21pm_cs"
 PROGRESS = ROOT / "docs/reports/v2.1pm_cs_progress.md"
 REPORT = ROOT / "docs/reports/v2.1pm_cs.md"
+LEGACY_FLOW_STAGE = "CS_canwo_E_previous_flow_s1"
+PATH_DIAG_STAGE = "CS_canwo_compare_paths"
+LEGACY_CANWO_FLOW = ROOT / "outputs/robomimic/can_mh/v21gf_can/wo20/flow/ema_100000.msgpack"
+LEGACY_CANWO_FLOW_SHA = "f10fe428cbefc5ad958010d6bd14e79ffabce7836519676a99a405e56ddd67a8"
 NVAR = 3
 K = 16
 SOLVE_K = 60
@@ -502,12 +506,12 @@ def labels(task):
     return summary
 
 
-def _flow_model():
+def _flow_model(condition_dim: int = 46):
     import jax
     import jax.numpy as jnp
     from utils.networks import ActorAdaLNZeroVectorField
     model = ActorAdaLNZeroVectorField(hidden_dim=512, action_dim=8)
-    template = model.init(jax.random.PRNGKey(0), jnp.zeros((1, 46), jnp.float32),
+    template = model.init(jax.random.PRNGKey(0), jnp.zeros((1, condition_dim), jnp.float32),
                           actions=jnp.zeros((1, 8), jnp.float32),
                           times=jnp.zeros((1, 1), jnp.float32))["params"]
     return model, template
@@ -596,12 +600,12 @@ def _fit_flow(task, round_id=0):
     return summary
 
 
-def _flow_predictor(flow_dir: Path, step: int):
+def _flow_predictor(flow_dir: Path, step: int, condition_dim: int = 46):
     import numpy as np
     import flax.serialization as serial
     import jax
     import jax.numpy as jnp
-    model, template = _flow_model()
+    model, template = _flow_model(condition_dim)
     params = serial.from_bytes(template, (flow_dir / f"ema_{step}.msgpack").read_bytes())
     @jax.jit
     def sample(condition, key):
@@ -649,7 +653,8 @@ def _runtime_neighborhood(task, data, stats, constants, table):
     return Neighborhood
 
 
-def _online_choose(task, previous_cache, phase_cache, flow_predictor, inverse, stats, constants, table):
+def _online_choose(task, previous_cache, phase_cache, flow_predictor, inverse, stats, constants, table,
+                   flow_state_only: bool = False):
     import numpy as np
     import v21gf_data as data
     from v21gf_phase import phase_sequence
@@ -683,7 +688,8 @@ def _online_choose(task, previous_cache, phase_cache, flow_predictor, inverse, s
         else:
             zhat = np.zeros(8, dtype=np.float32)
         cond = np.concatenate((state_norm, m * zhat, np.asarray([m], np.float32))).astype(np.float32)
-        zbar = flow_predictor(cond, seed, int(decision))[0]
+        flow_cond = state_norm if flow_state_only else cond
+        zbar = flow_predictor(flow_cond, seed, int(decision))[0]
         action = np.asarray(inverse(np.r_[state_norm, zbar][None, :])[0], dtype=np.float32)
         action = np.clip(action, -1.0, 1.0)
         if tracker is not None:
@@ -699,7 +705,8 @@ def _online_choose(task, previous_cache, phase_cache, flow_predictor, inverse, s
     return choose
 
 
-def _eval_dispatch(task, step, seed_name, collect_round=None):
+def _eval_dispatch(task, step, seed_name, collect_round=None, *, flow_override=None,
+                   flow_condition_dim=46, flow_state_only=False):
     import numpy as np
     import v21gf_data as data
     import v21gf_learning as learning
@@ -719,9 +726,12 @@ def _eval_dispatch(task, step, seed_name, collect_round=None):
     else:
         flow_dir = _task_dir(task) / "flow"
         flow_step = int(step)
-    flow = _flow_predictor(flow_dir, flow_step)
+    if flow_override is not None:
+        flow_dir, flow_step = flow_override
+    flow = _flow_predictor(flow_dir, flow_step, condition_dim=flow_condition_dim)
     inverse = learning.inverse_predictor(0, clip=True)
-    choose = _online_choose(task, prev_cache, phase_cache, flow, inverse, stats, constants, table)
+    choose = _online_choose(task, prev_cache, phase_cache, flow, inverse, stats, constants, table,
+                            flow_state_only=flow_state_only)
     workers = 10
     os.environ["V21GF_CAN_DATA_PATH"] = str(cfg["subset"])
     os.environ["V21GF_CAN_DATASET"] = "wo20" if task == "canwo" else "wb20"
@@ -1096,6 +1106,132 @@ def _eval_one(task, stage):
     return summary
 
 
+def _eval_previous_canwo_flow():
+    import numpy as np
+    task = "canwo"
+    if not LEGACY_CANWO_FLOW.is_file():
+        raise FileNotFoundError(LEGACY_CANWO_FLOW)
+    digest = _sha(LEGACY_CANWO_FLOW)
+    if digest != LEGACY_CANWO_FLOW_SHA:
+        raise RuntimeError(f"legacy flow sha256 mismatch: {digest}")
+    output = _task_dir(task) / "diagnostics/previous_flow_s1"
+    summary = _eval_dispatch(task, 100_000, output, collect_round=None,
+        flow_override=(LEGACY_CANWO_FLOW.parent, 100_000), flow_condition_dim=37,
+        flow_state_only=True)
+    summary.update({"task": task, "checkpoint_step": 100_000,
+        "flow_path": str(LEGACY_CANWO_FLOW), "flow_sha256": digest,
+        "flow_input": "sbar only", "flow_input_dim": 37,
+        "evaluation_seeds": [1000, 1049], "episodes": 50,
+        "completed": True})
+    _write_json(output / "summary.json", summary)
+    _append_progress(task, LEGACY_FLOW_STAGE, tuple(range(1000, 1050)), summary)
+    return summary
+
+
+def _compare_canwo_paths():
+    import numpy as np
+    import v21gf_data as data
+    from v21gf_can2_geometry import raw_new
+
+    _configure("canwo")
+    old_source = TASK_CONFIG["canwo"]["reported_source"]
+    new_source = TASK_CONFIG["canwo"]["source"]
+    old_constants_path = old_source / "constants.json"
+    new_constants_path = new_source / "constants.json"
+    old_constants, new_constants = _read_json(old_constants_path), _read_json(new_constants_path)
+    old_graph, new_graph = old_source / "graph", new_source / "graph"
+    old_states, new_states = np_load(old_graph / "states.npy"), np_load(new_graph / "states.npy")
+    old_offsets, new_offsets = np_load(old_graph / "offsets.npy"), np_load(new_graph / "offsets.npy")
+    old_actions, new_actions = np_load(old_graph / "actions.npy"), np_load(new_graph / "actions.npy")
+    if old_states.shape != new_states.shape or not np.array_equal(old_offsets, new_offsets):
+        raise RuntimeError("legacy and CS Can WO graph row layouts differ")
+
+    data.TASK = "can"
+    pair_rows = data.pair_rows(new_offsets)[:1000]
+    demos = np.searchsorted(new_offsets, pair_rows, side="right") - 1
+    prior_rows = np.maximum(pair_rows - 1, new_offsets[demos])
+    old_state_raw = data.state(np.asarray(old_states[pair_rows, :23]),
+                               np.asarray(old_states[prior_rows, :23]))
+    new_state_raw = data.state(np.asarray(new_states[pair_rows, :23]),
+                               np.asarray(new_states[prior_rows, :23]))
+    old_sbar = (old_state_raw - np.asarray(old_constants["mu_s"])) / np.asarray(old_constants["sigma_s"])
+    new_sbar = (new_state_raw - np.asarray(new_constants["mu_s"])) / np.asarray(new_constants["sigma_s"])
+
+    old_phase = data.phase_closed_for_rows(pair_rows, old_offsets, old_actions)
+    new_phase = data.phase_closed_for_rows(pair_rows, new_offsets, new_actions)
+    old_raw_z = data.goal(np.asarray(old_states[pair_rows, :23]),
+                          np.asarray(old_states[pair_rows + 5, :23]), phase_closed=old_phase)
+    new_raw_z = data.goal(np.asarray(new_states[pair_rows, :23]),
+                          np.asarray(new_states[pair_rows + 5, :23]), phase_closed=new_phase)
+    old_zbar = (old_raw_z - np.asarray(old_constants["mu_z"])) / np.asarray(old_constants["sigma_z"])
+    new_zbar = (new_raw_z - np.asarray(new_constants["mu_z"])) / np.asarray(new_constants["sigma_z"])
+
+    offsets = new_offsets
+    demos = np.searchsorted(offsets, pair_rows, side="right") - 1
+    has_previous = pair_rows - 5 >= offsets[demos]
+    previous_rows = np.maximum(pair_rows - 5, offsets[demos])
+    prior_phase = data.phase_closed_for_rows(previous_rows, offsets, new_actions)
+    zhat_raw = data.goal(np.asarray(new_states[previous_rows, :23]),
+                         np.asarray(new_states[pair_rows, :23]), phase_closed=prior_phase)
+    zhat = (zhat_raw - np.asarray(new_constants["mu_z"])) / np.asarray(new_constants["sigma_z"])
+    zhat[~has_previous] = 0.0
+    current_condition = np.concatenate((new_sbar.astype(np.float32),
+        (zhat * has_previous[:, None]).astype(np.float32),
+        has_previous[:, None].astype(np.float32)), axis=1)
+
+    old_flow = _flow_predictor(LEGACY_CANWO_FLOW.parent, 100_000, condition_dim=37)
+    current_flow_path = _task_dir("canwo") / "flow/ema_300000.msgpack"
+    current_flow = _flow_predictor(current_flow_path.parent, 300_000, condition_dim=46)
+    old_predictions, current_predictions = [], []
+    for ix in range(len(pair_rows)):
+        old_predictions.append(old_flow(new_sbar[ix].astype(np.float32), 0, ix)[0])
+        current_predictions.append(current_flow(current_condition[ix], 0, ix)[0])
+    old_predictions = np.asarray(old_predictions, dtype=np.float64)
+    current_predictions = np.asarray(current_predictions, dtype=np.float64)
+    row_diffs = np.linalg.norm(old_predictions - current_predictions, axis=1)
+
+    inverse_hashes = {}
+    for seed in range(5):
+        old_path = old_source / f"inverse/seed_{seed}.msgpack"
+        new_path = new_source / f"inverse/seed_{seed}.msgpack"
+        old_hash, new_hash = _sha(old_path), _sha(new_path)
+        inverse_hashes[str(seed)] = {"old_path": str(old_path), "old_sha256": old_hash,
+            "current_path": str(new_path), "current_sha256": new_hash,
+            "match": old_hash == new_hash}
+    old_constants_sha, new_constants_sha = _sha(old_constants_path), _sha(new_constants_path)
+    current_flow_sha = _sha(current_flow_path)
+    result = {
+        "completed": True, "task": "canwo", "rows_compared": int(len(pair_rows)),
+        "constants": {"previous_report_path": str(old_constants_path),
+            "previous_report_sha256": "4ab6cd383c5a9c29b00560fde87f4ddea86a92d2589ecc8dae74cf81fe950032",
+            "current_path": str(new_constants_path), "current_sha256": new_constants_sha,
+            "matches_sha256": old_constants_sha == new_constants_sha,
+            "mu_s_sigma_s_mu_z_sigma_z_max_abs_diff": {
+                key: float(np.max(np.abs(np.asarray(old_constants[key]) - np.asarray(new_constants[key]))))
+                for key in ("mu_s", "sigma_s", "mu_z", "sigma_z")}},
+        "inverse_g_theta": inverse_hashes,
+        "definitions": {"sbar": "v21gf_data.state(current_obs, previous_env_frame_obs), then (s-mu_s)/sigma_s; 37 dims; velocity is 1-step",
+            "observation_feature": "v21gf_can2_geometry.raw_new(raw_obs[:23]); 23 dims",
+            "goal_function": "v21gf_data.goal", "offline_phase_function": "v21gf_data.phase_closed_for_rows",
+            "runtime_phase": "_online_choose: previous_action[6] > 0", "phase_rule": "previous_action"},
+        "state_goal_max_abs_diff": {"sbar": float(np.max(np.abs(old_sbar-new_sbar))),
+            "zbar": float(np.max(np.abs(old_zbar-new_zbar)))},
+        "flow_prediction_comparison": {"old_path": str(LEGACY_CANWO_FLOW),
+            "old_sha256": _sha(LEGACY_CANWO_FLOW), "old_condition_dim": 37,
+            "current_path": str(current_flow_path), "current_sha256": current_flow_sha,
+            "current_condition_dim": 46,
+            "mean_row_l2_zbar_difference": float(np.mean(row_diffs)),
+            "mean_absolute_component_difference": float(np.mean(np.abs(old_predictions-current_predictions)))},
+        "current_sbar_shape": list(new_sbar.shape), "current_zbar_shape": list(new_zbar.shape),
+        "current_ō_new_shape": list(np.asarray(raw_new(np.asarray(new_states[pair_rows, :23]))).shape),
+        "source_code": {"previous_v21gf_data_sha256": "0c7767c55e179921f7cffadadd97f0673953c3e1fc2f2cc251eb3682468359cd",
+            "current_v21gf_data_sha256": _sha(ROOT / "experiments/v21gf_data.py"),
+            "relevant_state_goal_functions_unchanged_since_b769ee3": True}}
+    out = _task_dir("canwo") / "diagnostics/path_comparison.json"
+    _write_json(out, result)
+    return result
+
+
 def _append_progress(task, name, seeds, summary):
     successes=int(summary.get("successes",0));length=summary.get("success_length_p50")
     line=f"[{task}, {name}, seed {seeds[0]}–{seeds[-1]}] 성공 {successes}/50 (성공 길이 p50 {length})"
@@ -1138,6 +1274,10 @@ def _stage_plan():
 
 def _stage_output(stage):
     if stage=="CS_report":return REPORT
+    if stage == LEGACY_FLOW_STAGE:
+        return _task_dir("canwo") / "diagnostics/previous_flow_s1/summary.json"
+    if stage == PATH_DIAG_STAGE:
+        return _task_dir("canwo") / "diagnostics/path_comparison.json"
     parts=stage.split("_")
     task=parts[1]
     root=_task_dir(task)
@@ -1233,6 +1373,8 @@ def _handle_memory_signal(_signum, _frame):
 
 def _dispatch(stage):
     if stage=="CS_report":return create_report()
+    if stage == LEGACY_FLOW_STAGE:return _eval_previous_canwo_flow()
+    if stage == PATH_DIAG_STAGE:return _compare_canwo_paths()
     task=stage.split("_")[1]
     if stage.endswith("_setup"):return setup(task)
     if stage.endswith("_labels"):return labels(task)
@@ -1411,7 +1553,8 @@ def main():
         if not args.stage: parser.error("--is-completed requires a stage")
         return 0 if _completed(args.stage) else 1
     if not args.stage: parser.error("stage is required")
-    if args.stage not in _stage_plan():raise SystemExit(f"unknown stage {args.stage}")
+    if args.stage not in _stage_plan() and args.stage not in (LEGACY_FLOW_STAGE, PATH_DIAG_STAGE):
+        raise SystemExit(f"unknown stage {args.stage}")
     return _run_stage(args.stage)
 
 

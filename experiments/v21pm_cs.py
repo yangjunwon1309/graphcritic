@@ -1483,7 +1483,7 @@ def _sqwo_full_e_diagnostic():
                 g_t, g_z, local_lin, new_mprev[lo + map_local], local_mask,
                 kappa_t=float(current_constants["kappa"]),
                 kappa_z=float(current_constants["kappa_z"]), rho=float(pf.RHO),
-                eps=float(pf.EPS), sigma=float(pf.SOLVE_SIGMA), K_use=int(pf.SOLVE_K),
+                eps=float(pf.EPS), sigma=float(pf.PD_SIGMA), K_use=int(pf.SOLVE_K),
                 batch_size=int(pf.SOLVE_BATCH))
             lam = np.asarray(lam, dtype=np.float64)
             solver_fallbacks += int(np.count_nonzero(fallback))

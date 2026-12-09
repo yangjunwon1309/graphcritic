@@ -786,7 +786,7 @@ def _online_choose(task, previous_cache, phase_cache, flow_predictor, inverse, s
 
 
 def _eval_dispatch(task, step, seed_name, collect_round=None, *, flow_override=None,
-                   flow_condition_dim=46, flow_state_only=False):
+                   flow_condition_dim=46, flow_state_only=False, output_root=None):
     import numpy as np
     import v21gf_data as data
     import v21gf_learning as learning
@@ -825,7 +825,8 @@ def _eval_dispatch(task, step, seed_name, collect_round=None, *, flow_override=N
     if any(int(ep.get("seed",-1)) not in seed_ids for ep in episodes):
         raise RuntimeError(f"unexpected seed in {episodes_path}")
     done={int(ep["seed"]) for ep in episodes}
-    tasks=[{"kind":"eval","eval_id":out.relative_to(_task_dir(task)).as_posix(),"seed":seed,
+    relative_root = Path(output_root) if output_root is not None else _task_dir(task)
+    tasks=[{"kind":"eval","eval_id":out.relative_to(relative_root).as_posix(),"seed":seed,
             "max_frames":400,"capture_trajectory":True,"raw_observation":True,
             "include_last_action":cfg["task"]=="can"} for seed in seed_ids if seed not in done]
     pool=oc.WorkerPool(workers) if tasks else None
@@ -1196,7 +1197,7 @@ def _eval_full_e_one(stage):
     directory = FULL_E_BASE / f"eval/off_{step}_{seedset}"
     summary = _eval_dispatch("canwo", step, directory, collect_round=None,
         flow_override=(FULL_E_BASE / "flow", step), flow_condition_dim=46,
-        flow_state_only=False)
+        flow_state_only=False, output_root=FULL_E_BASE)
     summary.update({"task": "canwo", "candidate_radius": "full", "seed_range": [seed_ids[0], seed_ids[-1]],
                     "completed": True})
     _write_json(directory / "summary.json", summary)

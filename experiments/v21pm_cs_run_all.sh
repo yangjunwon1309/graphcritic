@@ -7,25 +7,38 @@ DRIVER="$ROOT/experiments/v21pm_cs.py"
 BASE="$ROOT/outputs/robomimic/v21pm_cs"
 cd "$ROOT"
 
-if [[ "${1:-}" == "--dry-run" ]]; then
+FULL_E=0
+if [[ "${1:-}" == "--full-e" ]]; then FULL_E=1; shift; fi
+if [[ "$FULL_E" == "1" && "${1:-}" == "--dry-run" ]]; then
+    exec "$PY" "$DRIVER" --dry-run-full-e
+fi
+if [[ "$FULL_E" == "0" && "${1:-}" == "--dry-run" ]]; then
     exec "$PY" "$DRIVER" --dry-run
 fi
 if (($#)); then
-    echo "usage: $0 [--dry-run]" >&2
+    echo "usage: $0 [--dry-run] [--full-e [--dry-run]]" >&2
     exit 2
 fi
 
-mapfile -t STAGES < <("$PY" "$DRIVER" --list-stages)
+if [[ "$FULL_E" == "1" ]]; then
+    mapfile -t STAGES < <("$PY" "$DRIVER" --list-full-e-stages)
+else
+    mapfile -t STAGES < <("$PY" "$DRIVER" --list-stages)
+fi
 for stage in "${STAGES[@]}"; do
     if "$PY" "$DRIVER" --is-completed "$stage"; then
         echo "$stage: 완료(건너뜀)"
         continue
     fi
 
-    task="${stage#CS_}"
-    task="${task%%_*}"
-    log_dir="$BASE/$task/logs"
-    [[ "$stage" == "CS_report" ]] && log_dir="$BASE/logs"
+    if [[ "$stage" == CSF_* ]]; then
+        log_dir="$BASE/canwo_fullE/logs"
+    else
+        task="${stage#CS_}"
+        task="${task%%_*}"
+        log_dir="$BASE/$task/logs"
+        [[ "$stage" == "CS_report" ]] && log_dir="$BASE/logs"
+    fi
     mkdir -p "$log_dir"
     timestamp="$(date +%Y%m%d%H%M%S)"
     log="$log_dir/${stage}.attempt.${timestamp}.log"
@@ -35,7 +48,7 @@ for stage in "${STAGES[@]}"; do
     workers=1
     if [[ "$stage" == *_E_* || "$stage" == *_collect_* ]]; then workers=10; fi
 
-    if [[ "$stage" != "CS_report" ]]; then
+    if [[ "$stage" != "CS_report" && "$stage" != "CSF_report" ]]; then
         {
             echo "[$stage] GPU preflight: nvidia-smi"
             nvidia-smi

@@ -53,6 +53,8 @@ TASK_CONFIG = {
     },
 }
 BASE = ROOT / "outputs/robomimic/v21pm_cs"
+FULL_E_BASE = ROOT / "outputs/robomimic/v21pm_cs/canwo_fullE"
+FULL_E_REPORT = ROOT / "docs/reports/v2.1pm_cs_fullE.md"
 PROGRESS = ROOT / "docs/reports/v2.1pm_cs_progress.md"
 REPORT = ROOT / "docs/reports/v2.1pm_cs.md"
 LEGACY_FLOW_STAGE = "CS_canwo_E_previous_flow_s1"
@@ -302,13 +304,18 @@ def setup(task):
 
 
 def _make_teacher_batch(task, states_norm, rows, *, stats, constants, table, graph_obs,
-                        phases, zhat, mprev, allow_replacement, use_full_E, rng=None):
+                        phases, zhat, mprev, allow_replacement, use_full_E, rng=None,
+                        candidate_radius=None, diagnostic_rows=None):
     import numpy as np
     import v21pf_flow as pf
     from v21gf_candidates import query_candidates
     source = _cfg(task)["source"]
     graph = source / "graph"
     offsets = np_load(graph / "offsets.npy")
+    if candidate_radius is not None:
+        if candidate_radius not in ("short", "full"):
+            raise ValueError(f"unknown candidate_radius: {candidate_radius}")
+        use_full_E = candidate_radius == "full"
     s = np.asarray(states_norm, dtype=np.float32)
     n = len(s)
     q = np.stack([_query_feature(task, source, stats, row) for row in s]).astype(np.float32)
@@ -318,7 +325,11 @@ def _make_teacher_batch(task, states_norm, rows, *, stats, constants, table, gra
     short = E & (constants["kappa"] * queried.dist16 <= 5.0)
     source_mask = E if use_full_E else short
     selected_count = source_mask.sum(axis=1)
-    eligible = E_size if (allow_replacement and not use_full_E) else selected_count
+    if allow_replacement and candidate_radius == "full":
+        # Full-E uses the nearest N16 candidate when E is empty, as specified.
+        eligible = np.ones(n, dtype=np.int16)
+    else:
+        eligible = E_size if (allow_replacement and not use_full_E) else selected_count
     valid = eligible > 0
     result = {"states": s.astype(np.float32), "zhat": np.asarray(zhat, np.float32),
               "mprev": np.asarray(mprev, np.uint8), "valid": valid,
@@ -399,6 +410,37 @@ def _make_teacher_batch(task, states_norm, rows, *, stats, constants, table, gra
     result["weight_map"][local] = weights[:, 16]
     result["solver_fallback"][local] = fallback
     result["best_motion"][local] = goals[np.arange(len(local)), best]
+    if diagnostic_rows is not None:
+        diag_rows = np.asarray(diagnostic_rows, dtype=np.int64).reshape(-1)
+        if len(diag_rows) != n:
+            raise ValueError(f"diagnostic row count {len(diag_rows)} != batch {n}")
+        row_demo = np.searchsorted(offsets, diag_rows, side="right") - 1
+        successor_demo = np.searchsorted(offsets, successor, side="right") - 1
+        local_best = best
+        best_candidate = np.minimum(local_best, K - 1)
+        batch_ix = np.arange(len(local))
+        candidate_C = np.asarray(table.cand_C_succ[positions], dtype=np.float64)
+        best_kappa_d = float(constants["kappa"]) * np.asarray(queried.dist16[local, best_candidate], dtype=np.float64)
+        best_target_C = candidate_C[batch_ix, best_candidate]
+        chosen_demo = successor_demo[batch_ix, best_candidate]
+        map_chosen = local_best == K
+        if map_chosen.any():
+            best_kappa_d[map_chosen] = float(constants["kappa"]) * np.sqrt(mix_t[map_chosen])
+            best_target_C[map_chosen] = np.einsum("bi,bi->b", lam[map_chosen], candidate_C[map_chosen])
+            dominant = np.argmax(lam[map_chosen], axis=1)
+            chosen_demo[map_chosen] = successor_demo[map_chosen, dominant]
+        all_cost = np_load(graph / "cost_steps_v.npy")
+        self_cost = np.asarray(all_cost[diag_rows[local] + 5], dtype=np.float64)
+        result["radius_diagnostics"] = {
+            "candidate_count": selected_count.astype(np.int16),
+            "valid_rows": local.astype(np.int64),
+            "nearest_replacement_rows": nearest_only.astype(bool),
+            "map_slot": map_slot.astype(bool),
+            "weight_map": weights[:, 16].astype(np.float64),
+            "best_kappa_d": best_kappa_d,
+            "C_gain": self_cost - best_target_C,
+            "other_demo": chosen_demo != row_demo[local],
+        }
     return result
 
 
@@ -408,11 +450,12 @@ def data_goal(task, current, target, phase):
     return data.goal(current, target, phase_closed=phase)
 
 
-def labels(task):
+def labels(task, candidate_radius="short", *, output_dir=None, constants_path=None,
+           compare_short=False):
     import numpy as np
     import v21gf_data as data
     data, _learning, cfg, stats = _configure(task)
-    constants = _read_json(_task_dir(task) / "pf_constants.json")
+    constants = _read_json(constants_path or (_task_dir(task) / "pf_constants.json"))
     graph = data.graph_dir(0)
     raw = np_load(graph / "states.npy")
     normalized = np_load(graph / "normalized.npy")
@@ -432,7 +475,7 @@ def labels(task):
     m = has_prev.astype(np.uint8)
     row_to_pair = np.full(n, -1, dtype=np.int64)
     row_to_pair[pair_rows] = np.arange(len(pair_rows))
-    out = _task_dir(task) / "labels"
+    out = Path(output_dir) if output_dir is not None else _task_dir(task) / "labels"
     out.mkdir(parents=True, exist_ok=True)
     shape = (NVAR * n,)
     arrays = {
@@ -451,6 +494,10 @@ def labels(task):
     rng1, rng2 = np.random.default_rng(0), np.random.default_rng(0)
     rng2.normal(0.0, constants["perturb_scale"], size=(n, 23))
     metrics = []
+    radius_stats = {"short": {k: [] for k in ("candidate_count", "nearest_replacement_rows", "map_slot",
+        "weight_map", "best_kappa_d", "C_gain", "other_demo")},
+        "full": {k: [] for k in ("candidate_count", "nearest_replacement_rows", "map_slot",
+        "weight_map", "best_kappa_d", "C_gain", "other_demo")}}
     for variant in range(3):
         started = time.perf_counter()
         rng = None if variant == 0 else (rng1 if variant == 1 else rng2)
@@ -467,7 +514,17 @@ def labels(task):
             phase_batch = None if phases_all is None else phases_all[ids]
             teacher = _make_teacher_batch(task, x, ids, stats=stats, constants=constants,
                 table=table, graph_obs=raw, phases=phase_batch, zhat=zhat_batch, mprev=m_batch,
-                allow_replacement=True, use_full_E=False)
+                allow_replacement=True, use_full_E=(candidate_radius == "full"),
+                candidate_radius=candidate_radius,
+                diagnostic_rows=ids if variant == 0 and compare_short else None)
+            if compare_short and variant == 0:
+                short_teacher = _make_teacher_batch(task, x, ids, stats=stats, constants=constants,
+                    table=table, graph_obs=raw, phases=phase_batch, zhat=zhat_batch, mprev=m_batch,
+                    allow_replacement=True, use_full_E=False, candidate_radius="short", diagnostic_rows=ids)
+                for name, source_teacher in (("short", short_teacher), ("full", teacher)):
+                    diag = source_teacher["radius_diagnostics"]
+                    for key, value in diag.items():
+                        radius_stats[name][key].append(np.asarray(value))
             target_index = variant*n + ids
             arrays["states"][target_index] = x
             arrays["zhat"][target_index] = zhat_batch
@@ -502,6 +559,29 @@ def labels(task):
     summary = {"task": task, "rows_per_variant": len(pair_rows), "variants": metrics,
                "valid_total": int(np.count_nonzero(arrays["valid"])), "arrays": {k: str(out/f"{k}.npy") for k in arrays},
                "completed": True}
+    if compare_short:
+        def radius_summary(values):
+            import numpy as np
+            joined = {key: np.concatenate(parts) if parts else np.zeros((0,)) for key, parts in values.items()}
+            finite_gain = joined["C_gain"][np.isfinite(joined["C_gain"])]
+            if not len(finite_gain):
+                gain_p50 = gain_p90 = None
+            else:
+                gain_p50 = float(np.percentile(finite_gain, 50))
+                gain_p90 = float(np.percentile(finite_gain, 90))
+            return {"rows": int(len(joined["candidate_count"])),
+                "valid_fraction": float(metrics[0]["valid_fraction"] if values is radius_stats["full"] else
+                                          _read_json(BASE / task / "labels/summary.json")["variants"][0]["valid_fraction"]),
+                "nearest_replacement_fraction": float(np.mean(joined["nearest_replacement_rows"])),
+                "candidate_count_p50": float(np.percentile(joined["candidate_count"], 50)),
+                "MAP_slot_fraction": float(np.mean(joined["map_slot"])),
+                "w_MAP_p50": float(np.percentile(joined["weight_map"], 50)),
+                "max_weight_goal_kappa_d_p50_p90": [float(np.percentile(joined["best_kappa_d"], 50)),
+                    float(np.percentile(joined["best_kappa_d"], 90))],
+                "C_gain_p50_p90": [gain_p50, gain_p90],
+                "C_gain_positive_fraction": float(np.mean(finite_gain > 0)),
+                "max_weight_goal_other_demo_fraction": float(np.mean(joined["other_demo"]))}
+        summary["radius_comparison"] = {name: radius_summary(values) for name, values in radius_stats.items()}
     _write_json(out / "summary.json", summary)
     return summary
 
@@ -528,13 +608,13 @@ def _save_tree(path, tree):
     return _sha(path)
 
 
-def _fit_flow(task, round_id=0):
+def _fit_flow(task, round_id=0, *, output_dir=None):
     import numpy as np
     import jax
     import jax.numpy as jnp
     import optax
     from agents.dqc import DQCAgent, actor_warmup_cosine_lr
-    task_out = _task_dir(task)
+    task_out = Path(output_dir) if output_dir is not None else _task_dir(task)
     labels_dir = task_out / ("labels" if round_id == 0 else f"online/round_{round_id}/labels")
     arrays = {key: np_load(labels_dir / f"{key}.npy") for key in ("states", "zhat", "mprev", "goals", "weights", "valid")}
     valid_rows = np.flatnonzero(arrays["valid"])
@@ -1106,6 +1186,23 @@ def _eval_one(task, stage):
     return summary
 
 
+def _eval_full_e_one(stage):
+    import re
+    match = re.fullmatch(r"CSF_canwo_E_off_(\d+)_(s0|s1)", stage)
+    if match is None:
+        raise ValueError(f"invalid full-E evaluation stage: {stage}")
+    step, seedset = int(match.group(1)), match.group(2)
+    seed_ids = tuple(range(0, 50)) if seedset == "s0" else tuple(range(1000, 1050))
+    directory = FULL_E_BASE / f"eval/off_{step}_{seedset}"
+    summary = _eval_dispatch("canwo", step, directory, collect_round=None,
+        flow_override=(FULL_E_BASE / "flow", step), flow_condition_dim=46,
+        flow_state_only=False)
+    summary.update({"task": "canwo", "candidate_radius": "full", "seed_range": [seed_ids[0], seed_ids[-1]],
+                    "completed": True})
+    _write_json(directory / "summary.json", summary)
+    return summary
+
+
 def _eval_previous_canwo_flow():
     import numpy as np
     task = "canwo"
@@ -1272,7 +1369,31 @@ def _stage_plan():
     return stages
 
 
+def _full_e_stage_plan():
+    stages = ["CSF_canwo_labels", "CSF_canwo_flow"]
+    for step in FLOW_CHECKPOINTS:
+        for seed_name in ("s0", "s1"):
+            stages.append(f"CSF_canwo_E_off_{step}_{seed_name}")
+    stages.append("CSF_report")
+    return stages
+
+
+def _stage_root(stage):
+    if stage.startswith("CSF_"):
+        return FULL_E_BASE
+    if stage == "CS_report":
+        return BASE
+    return _task_dir(stage.split("_")[1])
+
+
 def _stage_output(stage):
+    if stage == "CSF_report":return FULL_E_REPORT
+    if stage == "CSF_canwo_labels":return FULL_E_BASE/"labels/summary.json"
+    if stage == "CSF_canwo_flow":return FULL_E_BASE/"flow/summary.json"
+    if stage.startswith("CSF_canwo_E_off_"):
+        import re
+        m=re.fullmatch(r"CSF_canwo_E_off_(\d+)_(s\d)",stage)
+        return FULL_E_BASE/f"eval/off_{m.group(1)}_{m.group(2)}/summary.json"
     if stage=="CS_report":return REPORT
     if stage == LEGACY_FLOW_STAGE:
         return _task_dir("canwo") / "diagnostics/previous_flow_s1/summary.json"
@@ -1297,10 +1418,10 @@ def _stage_output(stage):
 
 
 def _completed(stage):
-    result=_task_dir(stage.split("_")[1])/"logs"/f"{stage}.result.json" if stage!="CS_report" else None
+    result=_stage_root(stage)/"logs"/f"{stage}.result.json" if stage not in ("CS_report","CSF_report") else None
     output=_stage_output(stage)
     if not output.exists():return False
-    if stage=="CS_report":return True
+    if stage in ("CS_report","CSF_report"):return True
     if result is None or not result.exists():return False
     try:return _read_json(result).get("status")=="completed"
     except Exception:return False
@@ -1340,7 +1461,7 @@ class TreeMemoryWatch:
         self.peak_rss = max(self.peak_rss, rss)
         if pss > self.threshold and not self.exceeded:
             self.exceeded = True
-            log_dir = (BASE / "logs") if self.stage == "CS_report" else (_task_dir(self.stage.split("_")[1]) / "logs")
+            log_dir = _stage_root(self.stage) / "logs"
             _write_json(log_dir /
                         f"{self.stage}.memory_abort.json", {
                 "stage": self.stage, "MemoryMax_bytes": self.memory_max,
@@ -1372,6 +1493,15 @@ def _handle_memory_signal(_signum, _frame):
 
 
 def _dispatch(stage):
+    if stage == "CSF_canwo_labels":
+        return labels("canwo", "full", output_dir=FULL_E_BASE/"labels",
+            constants_path=BASE/"canwo/pf_constants.json", compare_short=True)
+    if stage == "CSF_canwo_flow":
+        return _fit_flow("canwo", 0, output_dir=FULL_E_BASE)
+    if stage.startswith("CSF_canwo_E_off_"):
+        return _eval_full_e_one(stage)
+    if stage == "CSF_report":
+        return create_full_e_report()
     if stage=="CS_report":return create_report()
     if stage == LEGACY_FLOW_STAGE:return _eval_previous_canwo_flow()
     if stage == PATH_DIAG_STAGE:return _compare_canwo_paths()
@@ -1389,7 +1519,7 @@ def _dispatch(stage):
 
 def _run_stage(stage):
     import traceback
-    out=_task_dir(stage.split("_")[1]) if stage!="CS_report" else BASE
+    out=_stage_root(stage)
     logs=out/"logs";logs.mkdir(parents=True,exist_ok=True)
     result_path=logs/f"{stage}.result.json"
     resource_path=logs/f"{stage}.resources.json"
@@ -1415,6 +1545,8 @@ def _run_stage(stage):
             "MemoryMax_bytes":memory_max,"workers":result["workers"],**memory})
         if stage == "CS_report":
             _finalize_report_resource_table()
+        elif stage == "CSF_report":
+            _finalize_full_e_report_resource_table()
         print(json.dumps({"stage":stage,"status":"completed","wall_seconds":result["wall_seconds"]},ensure_ascii=False),flush=True)
         return 0
     except BaseException as exc:
@@ -1450,6 +1582,35 @@ def _resource_table_markdown():
             entries.append(stage)
     if not entries: lines.append("| — | — | — | — | — | — | — | — |")
     return lines
+
+
+def _full_e_resource_table_markdown():
+    lines=["| 단계 | MemoryMax (bytes) | W | wall (s) | episode/s | max PSS (bytes) | max RSS (bytes) | 종료 코드 |",
+           "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    log_dir=FULL_E_BASE/"logs"
+    if not log_dir.is_dir():
+        return lines+["| — | — | — | — | — | — | — | — |"]
+    entries=[]
+    for p in sorted(log_dir.glob("*.resources.json")):
+        try: item=_read_json(p)
+        except Exception: continue
+        if item.get("status") not in ("completed","failed"): continue
+        stage=item.get("stage",p.name.removesuffix(".resources.json"))
+        result_path=log_dir/f"{stage}.result.json"
+        result=_read_json(result_path) if result_path.is_file() else {}
+        value=result.get("value",{}) if isinstance(result.get("value",{}),dict) else {}
+        lines.append(f"| {stage} | {item.get('MemoryMax_bytes','—')} | {item.get('workers','—')} | {item.get('wall_seconds','—')} | {value.get('episodes_per_second','—')} | {item.get('maximum_pss_bytes','—')} | {item.get('maximum_rss_bytes','—')} | {0 if item.get('status')=='completed' else 1} |")
+        entries.append(stage)
+    if not entries: lines.append("| — | — | — | — | — | — | — | — |")
+    return lines
+
+
+def _finalize_full_e_report_resource_table():
+    text=FULL_E_REPORT.read_text(encoding="utf-8")
+    marker="<!-- CSF_RESOURCE_TABLE -->"
+    if marker in text:
+        text=text.replace(marker,"\n".join(_full_e_resource_table_markdown()))
+        FULL_E_REPORT.write_text(text,encoding="utf-8")
 
 
 def _finalize_report_resource_table():
@@ -1535,14 +1696,80 @@ def create_report():
     return {"report":str(REPORT),"completed":True}
 
 
+def create_full_e_report():
+    import numpy as np
+    import subprocess
+    FULL_E_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    def read_summary(path):
+        return _read_json(path) if path.is_file() else {}
+    short_counts={50_000:41,100_000:40,150_000:38,200_000:44,250_000:35,300_000:42}
+    full_rows=[]
+    for step in FLOW_CHECKPOINTS:
+        s0=read_summary(FULL_E_BASE/f"eval/off_{step}_s0/summary.json")
+        s1=read_summary(FULL_E_BASE/f"eval/off_{step}_s1/summary.json")
+        full_rows.append((step,s0,s1))
+    avg_values=[int(a.get("successes",0))+int(b.get("successes",0)) for step,a,b in full_rows[1:] if a and b]
+    avg=float(np.mean(avg_values)) if len(avg_values)==5 else None
+    short_avg=float(np.mean([short_counts[s] for s in FLOW_CHECKPOINTS[1:]]))
+    short_best=max(((s,short_counts[s]) for s in FLOW_CHECKPOINTS[1:]),key=lambda x:(x[1],x[0]))
+    best=max(((step,int(a.get("successes",0))+int(b.get("successes",0)))
+              for step,a,b in full_rows[1:] if a and b),key=lambda x:(x[1],x[0]),default=(None,None))
+    labels=read_summary(FULL_E_BASE/"labels/summary.json")
+    flow=read_summary(FULL_E_BASE/"flow/summary.json")
+    resources=subprocess.run(["git","log","--format=%h %s","-1"],cwd=ROOT,text=True,capture_output=True,check=False).stdout.strip()
+    lines=["# Graph Critic v2.1pm-cs Can WO20 full-E 확인", "",
+        "## 1. 평가 결과", "",
+        "| checkpoint | short 합산 /100 | full s0 /50 (p50) | full s1 /50 (p50) | full 합산 /100 |",
+        "|---:|---:|---:|---:|---:|"]
+    for step,s0,s1 in full_rows:
+        complete=bool(s0 and s1)
+        total=int(s0.get("successes",0))+int(s1.get("successes",0)) if complete else None
+        lines.append(f"| {step} | {short_counts[step]} | {s0.get('successes','—')}/50 ({s0.get('success_length_p50','—')}) | {s1.get('successes','—')}/50 ({s1.get('success_length_p50','—')}) | {total if total is not None else '—'}/100 |")
+    lines += [f"| 100k–300k 평균 | {short_avg:.1f} | — | — | {avg if avg is not None else '—'} |",
+        f"| 최고 (100k–300k) | {short_best[1]} ({short_best[0]}) | — | — | {best[1] if best[1] is not None else '—'}/100 ({best[0]}) |",
+        "", "참고: v2.1gf-can flow, seed 1000–1049: 41/50, 성공 길이 p50=146.",
+        "", "## 2. 라벨 후보 반경 비교 (variant 0)", "",
+        "| 후보 반경 | valid 비율 | 최근접 대체 비율 | 후보 수 p50 | MAP 슬롯 비율 | w_MAP p50 | 최대 가중 목표 κd p50 | p90 | C 이득 p50 | p90 | C 이득 > 0 비율 | 다른 시연 행 비율 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    comparison=labels.get("radius_comparison",{})
+    for name,label in (("short","short"),("full","full")):
+        m=comparison.get(name,{})
+        kd=m.get("max_weight_goal_kappa_d_p50_p90",[None,None]);gain=m.get("C_gain_p50_p90",[None,None])
+        lines.append(f"| {label} | {m.get('valid_fraction','—')} | {m.get('nearest_replacement_fraction','—')} | {m.get('candidate_count_p50','—')} | {m.get('MAP_slot_fraction','—')} | {m.get('w_MAP_p50','—')} | {kd[0] if len(kd)>0 else '—'} | {kd[1] if len(kd)>1 else '—'} | {gain[0] if len(gain)>0 else '—'} | {gain[1] if len(gain)>1 else '—'} | {m.get('C_gain_positive_fraction','—')} | {m.get('max_weight_goal_other_demo_fraction','—')} |")
+    lines += ["", "## 3. Flow MSE", "", "| step | MSE |", "|---:|---:|"]
+    for item in flow.get("mse_every_10000",[]):
+        lines.append(f"| {item.get('step')} | {item.get('mse')} |")
+    lines += ["", f"devices={json.dumps(flow.get('devices',[]),ensure_ascii=False)}; checkpoint sha256={json.dumps(flow.get('checkpoints',{}),sort_keys=True)}.",
+        "", "## 4. 단계별 자원", "", "<!-- CSF_RESOURCE_TABLE -->", "",
+        "## 5. 산출물 및 커밋", "", f"산출물: `{FULL_E_BASE}`.",
+        f"코드 커밋: `{resources}`.", "보고서 커밋: 이 보고서를 포함하는 커밋.",
+        "", "## push 명령", "", "push는 실행하지 않았다.",
+        "```bash", "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc", "```", ""]
+    FULL_E_REPORT.write_text("\n".join(lines),encoding="utf-8")
+    return {"report":str(FULL_E_REPORT),"completed":True}
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("stage",nargs="?")
     parser.add_argument("--task",choices=TASKS)
     parser.add_argument("--dry-run",action="store_true")
+    parser.add_argument("--dry-run-full-e",action="store_true")
     parser.add_argument("--list-stages",action="store_true")
+    parser.add_argument("--list-full-e-stages",action="store_true")
     parser.add_argument("--is-completed",action="store_true")
     args=parser.parse_args()
+    if args.list_full_e_stages:
+        for stage in _full_e_stage_plan(): print(stage)
+        return 0
+    if args.dry_run_full_e:
+        for stage in _stage_plan():
+            if stage.startswith("CS_canwo_") and _completed(stage):
+                print(f"{stage}: 완료(건너뜀)")
+        for stage in _full_e_stage_plan():
+            status="완료(건너뜀)" if _completed(stage) else "실행"
+            print(f"{stage}: {status}")
+        return 0
     if args.list_stages:
         for stage in _stage_plan(): print(stage)
         return 0
@@ -1553,7 +1780,7 @@ def main():
         if not args.stage: parser.error("--is-completed requires a stage")
         return 0 if _completed(args.stage) else 1
     if not args.stage: parser.error("stage is required")
-    if args.stage not in _stage_plan() and args.stage not in (LEGACY_FLOW_STAGE, PATH_DIAG_STAGE):
+    if args.stage not in _stage_plan() and args.stage not in _full_e_stage_plan() and args.stage not in (LEGACY_FLOW_STAGE, PATH_DIAG_STAGE):
         raise SystemExit(f"unknown stage {args.stage}")
     return _run_stage(args.stage)
 

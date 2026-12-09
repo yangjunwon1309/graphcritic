@@ -1722,7 +1722,7 @@ def _report_kb():
         s0=_evaluation_summary(EVAL/f"KB_{mode}_s0"/"episodes.jsonl",tuple(range(0,50)))
         s1=_evaluation_summary(EVAL/f"KB_{mode}_s1"/"episodes.jsonl",SEEDS_S1)
         if s0 is None or s1 is None:raise RuntimeError(f"KB evaluation is incomplete: {mode}")
-        combined_goals={goal:(s0["goals"][goal]+s1["goals"][goal])/2 for goal in TARGET_TASKS}
+        combined_goals={goal:round((s0["goals"][goal]+s1["goals"][goal])/2,6) for goal in TARGET_TASKS}
         rows.append({"mode":mode,"s0":s0,"s1":s1,
             "combined_score":(s0["score"]+s1["score"])/2,
             "combined_success":s0["success"]+s1["success"],"goals":combined_goals})
@@ -1763,6 +1763,8 @@ def _report_kb():
                 f"{fmt(d['E_empty_fraction'])} | {fmt(d['p_max_p50'])} |")
 
     stages=["KB_train","KB_E_full_s0","KB_E_full_s1","KB_E_noB_s0","KB_E_noB_s1"]
+    if (RUN_LOGS/"KB_report.stage.json").is_file() and (RUN_LOGS/"KB_report.watch.json").is_file():
+        stages.append("KB_report")
     lines.extend(["", "## 4. 단계별 시간·메모리", "",
         "| 단계 | W | episodes/s | wall s | MemoryMax bytes | 최대 PSS bytes | 최대 RSS bytes (기록) | 종료 코드 |",
         "|---|---:|---:|---:|---:|---:|---:|---:|"])

@@ -360,6 +360,7 @@ def _make_teacher_batch(task, states_norm, rows, *, stats, constants, table, gra
     G_Z[both] = 0.0
     lin = 5.0 + np.asarray(table.cand_C_succ[positions], dtype=np.float64)
     lin[~candidate_mask] = 0.0
+    pf._enable_pd_x64()
     lam, _objective, _iters, _conv, fallback, _pg = pf.solve_pd(
         G_T, G_Z, lin, np.asarray(mprev, dtype=np.float64)[local], candidate_mask,
         kappa_t=float(constants["kappa"]), kappa_z=float(constants["kappa_z"]),

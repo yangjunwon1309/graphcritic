@@ -432,7 +432,7 @@ def labels(task):
     out.mkdir(parents=True, exist_ok=True)
     shape = (NVAR * n,)
     arrays = {
-        "states": np.lib.format.open_memmap(out / "states.npy", mode="w+", dtype="float32", shape=(3*n, 46)),
+        "states": np.lib.format.open_memmap(out / "states.npy", mode="w+", dtype="float32", shape=(3*n, 37)),
         "zhat": np.lib.format.open_memmap(out / "zhat.npy", mode="w+", dtype="float32", shape=(3*n, 8)),
         "mprev": np.lib.format.open_memmap(out / "mprev.npy", mode="w+", dtype="uint8", shape=shape),
         "valid": np.lib.format.open_memmap(out / "valid.npy", mode="w+", dtype="bool", shape=shape),

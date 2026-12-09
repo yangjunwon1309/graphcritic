@@ -11,7 +11,9 @@ SCRIPT=$ROOT/experiments/v21kp.py
 STAGES=(KP_data KP_inverse KP_labels KP_flow \
   KP_E_off_50k_s1 KP_E_off_100k_s1 KP_E_off_150k_s1 KP_E_off_200k_s1 KP_E_off_250k_s1 KP_E_off_300k_s1 \
   KP_E_off_300k_s2 KP_collect_1 KP_CX_L_1 KP_F_1 KP_E_r1_s1 KP_E_r1_s2 \
-  KP_collect_2 KP_CX_L_2 KP_F_2 KP_E_r2_s1 KP_E_r2_s2 KP_report)
+  KP_collect_2 KP_CX_L_2 KP_F_2 KP_E_r2_s1 KP_E_r2_s2 KP_report \
+  KP_E_screen_off_50k KP_E_screen_off_100k KP_E_screen_off_150k KP_E_screen_off_200k \
+  KP_E_screen_off_250k KP_E_screen_off_300k KP_E_screen_r1 KP_E_screen_r2 KP_screen_report)
 
 if [[ ${1:-} == --dry-run ]]; then MODE=dry
 elif [[ $# -eq 0 ]]; then MODE=run

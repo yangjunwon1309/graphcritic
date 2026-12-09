@@ -37,6 +37,7 @@ EVAL = OUT / "eval"
 LOGS = OUT / "logs"
 RUN_LOGS = OUT / "run_logs"
 REPORT = ROOT / "docs/reports/v2.1kp_kitchen.md"
+SCREEN_REPORT = ROOT / "docs/reports/v2.1kp_screen.md"
 PROGRESS = ROOT / "docs/reports/v2.1kp_progress.md"
 KITCHEN_PY = ROOT / "experiments/kitchen_env/.pixi/envs/default/bin/python"
 DATASET_ID = "D4RL/kitchen/partial-v2"
@@ -60,6 +61,7 @@ FINE_TUNE_STEPS = 20_000
 LABEL_BLOCK = 2048
 SEEDS_S1 = tuple(range(1000, 1050))
 SEEDS_S2 = tuple(range(1050, 1100))
+SEEDS_SCREEN = tuple(range(0, 50))
 COLLECT_SEEDS = {1: tuple(range(2000, 2050)), 2: tuple(range(2050, 2100))}
 MAX_STEPS = 450
 SCORE_CUTOFF = 280
@@ -1127,10 +1129,13 @@ def _progress_line(name, seeds, results):
             "score_280_mean":score280,"goal_completion_rates":rates}
 
 
-def _run_evaluation(stage, seeds, flow_step, *, flow_dir=FLOW, collection_round=None):
+def _run_evaluation(stage, seeds, flow_step, *, flow_dir=FLOW, collection_round=None,
+                    eval_output_directory=None, write_progress=True):
     import psutil
     started=time.perf_counter()
-    if collection_round is None and stage.startswith("KP_E_r"):
+    if eval_output_directory is not None:
+        target=Path(eval_output_directory)
+    elif collection_round is None and stage.startswith("KP_E_r"):
         r=int(stage.split("_r")[1][0]);suffix=stage.split("_")[-1]
         target=ONLINE/f"round_{r}"/f"eval_{suffix}"
     elif collection_round is None:
@@ -1168,7 +1173,7 @@ def _run_evaluation(stage, seeds, flow_step, *, flow_dir=FLOW, collection_round=
     indexed={int(row["seed"]):row for row in rows}
     if not expected.issubset(indexed): raise RuntimeError(f"episode records incomplete: {len(indexed)}/{len(expected)}")
     ordered=[indexed[s] for s in sorted(expected)]
-    progress=_progress_line(stage,seeds,ordered)
+    progress=_progress_line(stage,seeds,ordered) if write_progress else None
     wall=time.perf_counter()-started
     diagnostics=[]
     for row in ordered:
@@ -1580,11 +1585,97 @@ def _report():
     return {"report":str(REPORT),"bytes":REPORT.stat().st_size,"policy_rows":len(policies)}
 
 
+def _report_screen():
+    policies=[]
+    for step in FLOW_CHECKPOINTS:
+        label=FLOW_LABELS[step]
+        policies.append((f"offline {label}",f"off_{label}",step,FLOW))
+    for r,step in ((1,320000),(2,340000)):
+        policies.append((f"π{r}",f"r{r}",step,ONLINE/f"round_{r}"/"flow"))
+
+    rows=[]
+    for name,key,step,flow_dir in policies:
+        screen=_evaluation_summary(EVAL/f"screen_{key}"/"episodes.jsonl",SEEDS_SCREEN)
+        if screen is None:
+            raise RuntimeError(f"screen evaluation is incomplete: {name}")
+        if key.startswith("off_"):
+            old_path=EVAL/f"KP_E_{key}_s1"/"episodes.jsonl"
+        else:
+            r=int(key[1:])
+            old_path=ONLINE/f"round_{r}"/"eval_s1"/"episodes.jsonl"
+        old=_evaluation_summary(old_path,SEEDS_S1)
+        if old is None:
+            raise RuntimeError(f"existing seed 1000–1049 evaluation is missing: {name}")
+        combined_score=(screen["score"]+old["score"])/2.0
+        combined_success=screen["success"]+old["success"]
+        rows.append({"name":name,"key":key,"step":step,"screen":screen,"old":old,
+                     "combined_score":combined_score,"combined_success":combined_success})
+
+    lines=["# Graph Critic v2.1kp — screening-seed evaluation", "", "## 1. 평가 결과", "",
+        "| 정책 | seed 0–49 점수 / 성공 / 280점수 | seed 1000–1049 점수 / 성공 (기존) | 합산 100 에피소드 점수 평균 / 성공 | 목표별 완료율 (seed 0–49) |",
+        "|---|---:|---:|---:|---|"]
+    for row in rows:
+        a,b=row["screen"],row["old"]
+        goals=json.dumps(a["goals"],sort_keys=True,separators=(",",":"))
+        lines.append(f"| {row['name']} | {a['score']:.4f} / {a['success']}/50 / {a['score280']:.4f} | "
+            f"{b['score']:.4f} / {b['success']}/50 | {row['combined_score']:.4f} / {row['combined_success']}/100 | {goals} |")
+
+    offline=[row for row in rows if row["key"].startswith("off_") and row["step"]>=100000]
+    avg_score=float(np.mean([row["combined_score"] for row in offline]))
+    avg_success=sum(row["combined_success"] for row in offline)
+    best=max(offline,key=lambda row:row["combined_score"])
+    lines.append(f"| offline 100k–300k 평균 (5개) | — | — | {avg_score:.4f} / {avg_success}/500 | — |")
+    lines.append(f"| offline 최고 (step {best['step']}) | — | — | {best['combined_score']:.4f} / {best['combined_success']}/100 | — |")
+
+    ref=[("GC N=32","50k",44.0,10.0),("GC N=32","100k",64.0,32.0),
+         ("GC N=32","150k",69.0,40.0),("GC N=32","200k",77.0,60.0),
+         ("GC N=32","250k",72.5,50.0),("GC N=32","300k",78.5,62.0),
+         ("GC N=32 평균","100k–300k",72.2,48.8),
+         ("BC 평균","100k–300k",50.0,0.4),("GSR 평균","100k–300k",37.5,11.2)]
+    lines.extend(["", "## 2. 참고 상수 (v2.1k, seed 0–49)", "",
+        "| 정책 | checkpoint | 점수 | 성공률 (%) |","|---|---:|---:|---:|"])
+    for policy,checkpoint,score,success in ref:
+        lines.append(f"| {policy} | {checkpoint} | {score:.1f} | {success:.1f} |")
+
+    lines.extend(["", "## 3. 평가 단계 시간·메모리", "",
+        "| 단계 | W | episodes/s | wall s | MemoryMax bytes | 최대 PSS bytes | 최대 RSS bytes (기록) | 종료 코드 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|"])
+    screen_stages=[f"KP_E_screen_off_{FLOW_LABELS[step]}" for step in FLOW_CHECKPOINTS]+[
+        "KP_E_screen_r1","KP_E_screen_r2"]
+    for stage in screen_stages:
+        stage_file=RUN_LOGS/f"{stage}.stage.json"
+        watch_file=RUN_LOGS/f"{stage}.watch.json"
+        exit_file=OUT/"logs"/f"{stage}.exit-code"
+        if not stage_file.is_file() or not watch_file.is_file():
+            raise RuntimeError(f"stage resource record is missing: {stage}")
+        rec=json.loads(stage_file.read_text());watch=json.loads(watch_file.read_text())
+        result=rec.get("result",{})
+        exit_code=int(exit_file.read_text().strip()) if exit_file.is_file() else watch.get("exit_code","—")
+        lines.append(f"| {stage} | {result.get('W','—')} | {result.get('episodes_per_second',0):.4f} | "
+            f"{rec.get('wall_seconds',0):.3f} | {watch.get('memory_cap_bytes','—')} | "
+            f"{watch.get('max_process_tree_pss_bytes','—')} | "
+            f"{watch.get('max_process_tree_rss_bytes_record_only','—')} | {exit_code} |")
+    try:
+        commits=subprocess.run(["git","log","--oneline","origin/v2.1oc..HEAD"],cwd=ROOT,
+            check=False,text=True,capture_output=True).stdout.strip()
+    except Exception:commits=""
+    lines.extend(["", "## 4. 커밋 목록 (보고서 커밋 전)", "", commits or "변경 없음", "",
+        "## push 명령", "", "```bash",
+        "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc",
+        "```",""])
+    SCREEN_REPORT.parent.mkdir(parents=True,exist_ok=True)
+    SCREEN_REPORT.write_text("\n".join(lines),encoding="utf-8")
+    return {"report":str(SCREEN_REPORT),"bytes":SCREEN_REPORT.stat().st_size,
+            "evaluation_rows":len(rows),"screen_episodes":len(rows)*len(SEEDS_SCREEN)}
+
+
 STAGE_ORDER=(
     ["KP_data","KP_inverse","KP_labels","KP_flow"]+
     [f"KP_E_off_{FLOW_LABELS[step]}_s1" for step in FLOW_CHECKPOINTS]+
     ["KP_E_off_300k_s2","KP_collect_1","KP_CX_L_1","KP_F_1","KP_E_r1_s1","KP_E_r1_s2",
-     "KP_collect_2","KP_CX_L_2","KP_F_2","KP_E_r2_s1","KP_E_r2_s2","KP_report"])
+     "KP_collect_2","KP_CX_L_2","KP_F_2","KP_E_r2_s1","KP_E_r2_s2","KP_report"]+
+    [f"KP_E_screen_off_{FLOW_LABELS[step]}" for step in FLOW_CHECKPOINTS]+
+    ["KP_E_screen_r1","KP_E_screen_r2","KP_screen_report"])
 
 
 def _stage_artifact(stage):
@@ -1593,6 +1684,9 @@ def _stage_artifact(stage):
     if stage=="KP_labels":return LABELS/"summary.json"
     if stage=="KP_flow":return FLOW/"summary.json"
     if stage.startswith("KP_E_off_"):return EVAL/stage/"resources.json"
+    if stage.startswith("KP_E_screen_"):
+        suffix=stage.removeprefix("KP_E_screen_")
+        return EVAL/f"screen_{suffix}"/"resources.json"
     if stage.startswith("KP_E_r"):
         r=int(stage.split("_r")[1][0]);suffix=stage.split("_")[-1]
         return ONLINE/f"round_{r}"/f"eval_{suffix}"/"resources.json"
@@ -1603,6 +1697,7 @@ def _stage_artifact(stage):
     if stage.startswith("KP_F_"):
         r=int(stage.rsplit("_",1)[1]);return ONLINE/f"round_{r}"/"flow"/"summary.json"
     if stage=="KP_report":return REPORT
+    if stage=="KP_screen_report":return SCREEN_REPORT
     raise ValueError(stage)
 
 
@@ -1616,6 +1711,12 @@ def _execute_stage(stage):
         tail=stage.removeprefix("KP_E_off_");parts=tail.split("_");suffix=parts[-1];value=parts[0]
         step=int(value[:-1])*1000 if value.endswith("k") else int(value)
         result=_run_evaluation(stage,SEEDS_S1 if suffix=="s1" else SEEDS_S2,step)
+    elif stage.startswith("KP_E_screen_off_"):
+        suffix=stage.removeprefix("KP_E_screen_")
+        value=suffix.removeprefix("off_")
+        step=int(value[:-1])*1000 if value.endswith("k") else int(value)
+        result=_run_evaluation(stage,SEEDS_SCREEN,step,
+            eval_output_directory=EVAL/f"screen_{suffix}",write_progress=False)
     elif stage=="KP_collect_1":result=_kp_collect(1)
     elif stage=="KP_collect_2":result=_kp_collect(2)
     elif stage.startswith("KP_CX_L_"):result=_kp_cx_labels(int(stage.rsplit("_",1)[1]))
@@ -1624,7 +1725,12 @@ def _execute_stage(stage):
         r=int(stage.split("_r")[1][0]);suffix=stage.split("_")[-1]
         flow_step=300000+20000*r;flow_dir=ONLINE/f"round_{r}"/"flow"
         result=_run_evaluation(stage,SEEDS_S1 if suffix=="s1" else SEEDS_S2,flow_step,flow_dir=flow_dir)
+    elif stage in ("KP_E_screen_r1","KP_E_screen_r2"):
+        r=int(stage[-1]);flow_step=300000+20000*r;flow_dir=ONLINE/f"round_{r}"/"flow"
+        result=_run_evaluation(stage,SEEDS_SCREEN,flow_step,flow_dir=flow_dir,
+            eval_output_directory=EVAL/f"screen_r{r}",write_progress=False)
     elif stage=="KP_report":result=_report()
+    elif stage=="KP_screen_report":result=_report_screen()
     else:raise ValueError(stage)
     artifact=_stage_artifact(stage)
     record={"stage":stage,"status":"completed","artifact":str(artifact),

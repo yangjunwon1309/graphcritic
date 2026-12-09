@@ -42,7 +42,8 @@ STAGES=(PS_L PS_F PS_E_25000 PS_E_50000 PS_E_75000 PS_E_100000 PS_report \
         PP_W_avg_2 PP_W_E_2_s1 PP_W_E_2_s2 PP_M_collect_2 PP_M_CX_L_2 PP_M_F_2 \
         PP_M_E_2_s1 PP_M_E_2_s2 PP_report \
         PV_E_r1_s1 PV_E_r1_s2 PV_E_ex2_s1 PV_E_ex2_s2 PV_collect_2 PV_CX_L_2 PV_F_2 \
-        PV_E_2_s1 PV_E_2_s2 PV_report DF_diag DF_report \
+        PV_E_2_s1 PV_E_2_s2 PV_report PVT_p1_s1 PVT_p1_s2 PVT_p2_s1 PVT_p2_s2 PVT_report \
+        DF_diag DF_report \
         SP_L_1 SP_F_1 SP_E_1_s1 SP_E_1_s2 SP_collect_2 SP_L_2 SP_F_2 \
         SP_E_2_s1 SP_E_2_s2 SP_base_s2_1 SP_base_s2_2 SP_report)
 
@@ -522,6 +523,11 @@ artifact_present() {
                -f "$directory/training_state.msgpack" ]]
             ;;
         PV_report) [[ -f "$ROOT/docs/reports/v2.1pm_post_value.md" ]] ;;
+        PVT_p1_s1|PVT_p1_s2|PVT_p2_s1|PVT_p2_s2)
+            local directory="$PS_DIR/post/eval/$stage"
+            [[ -f "$directory/episodes.jsonl" && -f "$directory/summary.json" ]]
+            ;;
+        PVT_report) [[ -f "$ROOT/docs/reports/v2.1pm_pvt.md" ]] ;;
         DF_diag)
             local directory="$PS_DIR/diag_feas"
             [[ -f "$directory/summary.json" && -f "$directory/per_state.npz" ]]
@@ -679,6 +685,10 @@ prerequisites() {
         PV_E_2_s1) echo PV_F_2 ;;
         PV_E_2_s2) echo PV_E_2_s1 ;;
         PV_report) : ;;
+        PVT_p1_s1|PVT_p1_s2|PVT_p2_s1|PVT_p2_s2) echo PV_report ;;
+        PVT_report)
+            echo PVT_p1_s1; echo PVT_p1_s2; echo PVT_p2_s1; echo PVT_p2_s2
+            ;;
         DF_diag) echo PV_report ;;
         DF_report) echo DF_diag ;;
         SP_F_1) echo SP_L_1 ;;
@@ -717,6 +727,7 @@ workers_for() {
           "$stage" == AG_*_collect_* || "$stage" == AG_*_E_* || \
           "$stage" == PP_*_collect_* || "$stage" == PP_E_* || "$stage" == PP_*_E_* || \
           "$stage" == PV_collect_2 || "$stage" == PV_E_* || \
+          "$stage" == PVT_p1_* || "$stage" == PVT_p2_* || \
           "$stage" == SP_collect_2 || "$stage" == SP_E_* || "$stage" == SP_base_s2_* ]]; then
         awk -v m="$memory" 'BEGIN {w=int(0.8*m/1200000000); if(w<1) w=1; if(w>13) w=13; print w}'
     else
@@ -763,7 +774,7 @@ run_attempt() {
     timestamp="$(date +%Y%m%d%H%M%S)"
     log="$LOGS/${stage}.attempt.${timestamp}.log"
     result="$(result_path "$stage")"
-    if [[ -f "$result" && "$stage" != PP_report && "$stage" != PV_report ]]; then
+    if [[ -f "$result" && "$stage" != PP_report && "$stage" != PV_report && "$stage" != PVT_report ]]; then
         mv "$result" "$LOGS/${stage}.result.previous.${timestamp}.json"
     fi
     echo "$stage: MemoryMax=$memory W=$workers log=$log"
@@ -787,7 +798,9 @@ run_attempt() {
           "$stage" == PP_W_CX_L_2 || "$stage" == PP_M_CX_L_2 || \
           "$stage" == PP_W_F_2 || "$stage" == PP_M_F_2 || \
           "$stage" == PP_E_* || "$stage" == PP_W_E_2_* || "$stage" == PP_M_E_2_* || \
-          "$stage" == PV_E_* || "$stage" == PV_collect_2 || "$stage" == PV_CX_L_2 || "$stage" == PV_F_2 || \
+          "$stage" == PV_E_* || "$stage" == PV_collect_2 || \
+          "$stage" == PVT_p1_* || "$stage" == PVT_p2_* || \
+          "$stage" == PV_CX_L_2 || "$stage" == PV_F_2 || \
           "$stage" == DF_diag || "$stage" == SP_L_* || "$stage" == SP_F_* || \
           "$stage" == SP_E_* || "$stage" == SP_collect_2 || "$stage" == SP_base_s2_* ]]; then
         {

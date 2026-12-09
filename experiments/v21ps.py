@@ -69,6 +69,7 @@ PM_POST_PROGRESS = ROOT / "docs/reports/v2.1pm_post_progress.md"
 PM_POST_VALUE = PM_POST / "V"
 PM_POST_VALUE_REPORT = ROOT / "docs/reports/v2.1pm_post_value.md"
 PM_POST_VALUE_PROGRESS = ROOT / "docs/reports/v2.1pm_post_value_progress.md"
+PM_PVT_REPORT = ROOT / "docs/reports/v2.1pm_pvt.md"
 PM_FEAS_DIAG = PS / "diag_feas"
 PM_FEAS_DIAG_REPORT = ROOT / "docs/reports/v2.1pm_feas_diag.md"
 PM_SP = PS / "sp"
@@ -134,13 +135,15 @@ PV_EX2_EVALS = ("PV_E_ex2_s1", "PV_E_ex2_s2")
 PV_E2_EVALS = ("PV_E_2_s1", "PV_E_2_s2")
 PV_STAGES = (*PV_R1_EVALS, *PV_EX2_EVALS, "PV_collect_2", "PV_CX_L_2", "PV_F_2",
              *PV_E2_EVALS, "PV_report")
+PVT_EVALS = ("PVT_p1_s1", "PVT_p1_s2", "PVT_p2_s1", "PVT_p2_s2")
+PVT_STAGES = (*PVT_EVALS, "PVT_report")
 DF_STAGES = ("DF_diag", "DF_report")
 SP_STAGES = ("SP_L_1", "SP_F_1", "SP_E_1_s1", "SP_E_1_s2", "SP_collect_2",
              "SP_L_2", "SP_F_2", "SP_E_2_s1", "SP_E_2_s2",
              "SP_base_s2_1", "SP_base_s2_2", "SP_report")
 STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES, *AB_STAGES,
           *CX_STAGES, *CX2_STAGES, *LG_STAGES, *LR_ALL_STAGES, *LU_STAGES,
-          *AUG_STAGES, *PP_STAGES, *PV_STAGES, *DF_STAGES, *SP_STAGES)
+          *AUG_STAGES, *PP_STAGES, *PV_STAGES, *PVT_STAGES, *DF_STAGES, *SP_STAGES)
 
 sys.path[:0] = [str(ROOT), str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"),
                 str(ROOT / "third_party/fql"), str(ROOT / "experiments")]
@@ -353,6 +356,10 @@ def output_path(stage: str) -> Path:
         return PM_POST_VALUE / "round_2" / "flow"
     if stage == "PV_report":
         return PM_POST_VALUE_REPORT
+    if stage.startswith("PVT_"):
+        if stage == "PVT_report":
+            return PM_PVT_REPORT
+        return PM_POST / "eval" / stage
     if stage == "DF_diag":
         return PM_FEAS_DIAG
     if stage == "DF_report":
@@ -665,6 +672,11 @@ def artifacts_exist(stage: str) -> bool:
             (directory / "training_state.msgpack").is_file() and (directory / "summary.json").is_file()
     if stage == "PV_report":
         return PM_POST_VALUE_REPORT.is_file()
+    if stage in PVT_EVALS:
+        directory = output_path(stage)
+        return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
+    if stage == "PVT_report":
+        return PM_PVT_REPORT.is_file()
     if stage == "DF_diag":
         return (PM_FEAS_DIAG / "summary.json").is_file() and \
             (PM_FEAS_DIAG / "per_state.npz").is_file()
@@ -1570,13 +1582,16 @@ def train_pm_long():
 
 
 def _load_flow_predictor(step: int, flow_dir: Path = FLOW, samples: int = 1,
-                         return_all: bool = False):
+                         return_all: bool = False, noise_scale: float = 1.0):
     import flax.serialization as serial
     import jax
     import jax.numpy as jnp
     samples = int(samples)
     if samples < 1:
         raise ValueError(f"flow samples must be positive, got {samples}")
+    noise_scale = float(noise_scale)
+    if not math.isfinite(noise_scale) or noise_scale < 0.0:
+        raise ValueError(f"flow noise scale must be finite and nonnegative, got {noise_scale}")
     model, template = _flow_model()
     params = serial.from_bytes(template, (flow_dir / f"ema_{step}.msgpack").read_bytes())
 
@@ -1584,7 +1599,8 @@ def _load_flow_predictor(step: int, flow_dir: Path = FLOW, samples: int = 1,
         @jax.jit
         def sample(condition, key):
             initial_key = jax.random.split(key, 1)[0]
-            z0 = jax.random.normal(initial_key, (FLOW_GOAL_DIM,), dtype=jnp.float32)
+            z0 = jnp.float32(noise_scale) * jax.random.normal(
+                initial_key, (FLOW_GOAL_DIM,), dtype=jnp.float32)
 
             def integrate(index, z):
                 t = jnp.full((1, 1), index / FLOW_EULER_STEPS, dtype=jnp.float32)
@@ -1615,8 +1631,8 @@ def _load_flow_predictor(step: int, flow_dir: Path = FLOW, samples: int = 1,
         key = jax.random.fold_in(jax.random.fold_in(jax.random.PRNGKey(0), int(seed)), int(decision))
         keys = [jax.random.split(key, 1)[0]] + [jax.random.fold_in(key, 1000 + index)
                                                 for index in range(1, samples)]
-        initial = jnp.stack([jax.random.normal(sample_key, (FLOW_GOAL_DIM,), dtype=jnp.float32)
-                             for sample_key in keys])
+        initial = jnp.stack([jnp.float32(noise_scale) * jax.random.normal(
+            sample_key, (FLOW_GOAL_DIM,), dtype=jnp.float32) for sample_key in keys])
         predictions = np.asarray(sample_many(jnp.asarray(condition, dtype=jnp.float32), initial),
                                  dtype=np.float32)
         if return_all:
@@ -1731,7 +1747,7 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
            eval_name: str | None = None, collection_output_dir: Path | None = None,
            seed_ids: tuple[int, ...] | None = None,
            eval_output_directory: Path | None = None, flow_samples: int = 1,
-           flow_select: str = "medoid"):
+           flow_select: str = "medoid", noise_scale: float = 1.0):
     import v21gf_transport_data as data
     import v21gf_transport_online as online
     import v21gf_transport_learning as inverse_learning
@@ -1769,7 +1785,8 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
     if flow_select == "value" and flow_samples <= 1:
         raise ValueError("value selection requires flow_samples > 1")
     input_check = validate_pv_inputs() if value_selection else None
-    flow = _load_flow_predictor(step, flow_dir, samples=flow_samples, return_all=value_selection)
+    flow = _load_flow_predictor(step, flow_dir, samples=flow_samples,
+                                return_all=value_selection, noise_scale=noise_scale)
     selector = ValueSelector() if value_selection else None
     predict = inverse_learning.inverse_predictor(0, clip=True)
     ranges = read_json(W_OUT / "gates/z_ranges.json")["old"]
@@ -1873,6 +1890,7 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
         "flow_sha256": sha(flow_dir / f"ema_{step}.msgpack"),
         "inverse_sha256": [sha(W_OUT / "inverse" / f"seed_{i}.msgpack") for i in range(5)],
         "flow_samples": flow_samples,
+        "noise_scale": float(noise_scale),
         "devices": [str(d) for d in __import__("jax").devices()],
         "failed_checks": []})
     if value_selection:
@@ -6264,6 +6282,112 @@ def generate_pm_post_value_report():
     return {"report": str(PM_POST_VALUE_REPORT), "sha256": sha(PM_POST_VALUE_REPORT)}
 
 
+def generate_pm_pvt_report():
+    def summary_for(stage):
+        path = output_path(stage) / "summary.json"
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        return read_json(path)
+
+    def successes(summary):
+        return int(summary.get("successes", 0))
+
+    lines = ["# Graph Critic v2.1pm PVT — Transport value selection", "",
+        f"HEAD: `{subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()}`",
+        "", "## 1. 평가 설정", "",
+        "| K | T | 선택 | seed s1 | seed s2 | 에피소드/세트 |",
+        "|---:|---:|---|---|---|---:|",
+        "| 16 | 1.2 | value softmax, temperature 1 | 1000–1049 | 1050–1099 | 50 |",
+        "", "## 2. 성공 결과", ""]
+    rows = []
+    for policy, label in (("p1", "π₁ PVT"), ("p2", "π₂ PVT")):
+        s1 = summary_for(f"PVT_{policy}_s1")
+        s2 = summary_for(f"PVT_{policy}_s2")
+        rows.append((label,
+            f"{successes(s1)}/50 ({_fmt(s1.get('success_length_p50'))})",
+            f"{successes(s2)}/50", f"{successes(s1) + successes(s2)}/100"))
+    rows.extend((
+        ("π₁, 후처리 없음", "32/50", "32/50", "64/100"),
+        ("π₂, 후처리 없음", "34/50", "31/50", "65/100"),
+        ("π₁, PV K=8 T=1", "27/50", "32/50", "59/100"),
+        ("π₂, PV K=8 T=1", "28/50", "27/50", "55/100"),
+        ("π₁, medoid", "—", "—", "54/100"),
+        ("π₂, medoid", "—", "—", "63/100"),
+    ))
+    _table(lines, ("policy", "s1 successes /50 (success length p50)",
+        "s2 successes /50", "total /100"), rows)
+
+    lines.extend(("", "## 3. Value-selection diagnostics", ""))
+    value_rows = []
+    for stage in PVT_EVALS:
+        summary = summary_for(stage)
+        decisions = [decision for episode in _read_episodes(stage)
+                     for decision in episode.get("decisions", [])
+                     if decision.get("value_E_size") is not None]
+        e_empty = [int(decision["value_E_size"]) == 0 for decision in decisions]
+        index_zero = [int(decision.get("value_index", -1)) == 0 for decision in decisions]
+        s_range = [float(decision["value_S_range"]) for decision in decisions
+                   if decision.get("value_S_range") is not None]
+        p_max = [float(decision["value_p_max"]) for decision in decisions
+                 if decision.get("value_p_max") is not None]
+        value_rows.append((stage,
+            _fmt(float(np.mean(e_empty)) if e_empty else None),
+            _fmt(float(np.mean(index_zero)) if index_zero else None),
+            _fmt(float(np.percentile(s_range, 50)) if s_range else None),
+            _fmt(float(np.percentile(s_range, 90)) if s_range else None),
+            _fmt(float(np.percentile(p_max, 50)) if p_max else None),
+            summary.get("value_decision_count", len(decisions))))
+    _table(lines, ("evaluation", "E empty fraction", "value_index == 0 fraction",
+        "S_range p50", "S_range p90", "p_max p50", "decisions"), value_rows)
+
+    lines.extend(("", "## 4. Decision diagnostics", ""))
+    diagnostic_rows = []
+    for stage in PVT_EVALS:
+        diagnostic_rows.extend(_decision_summary(stage))
+    _table(lines, ("stage", "frame", "decisions", "zbar outside old arm0",
+        "zbar outside old arm1", "coherence p50", "gripper sign-change arm0",
+        "gripper sign-change arm1"), diagnostic_rows)
+
+    lines.extend(("", "## 5. Progress reached ratio", ""))
+    progress_names = ("lid", "lift", "deliver", "payload_bin", "trash_bin")
+    progress_rows = []
+    for stage in PVT_EVALS:
+        episodes = _read_episodes(stage)
+        for success in (True, False):
+            group = [episode for episode in episodes if bool(episode.get("success")) == success]
+            reached = [sum(len(ep.get("progress_first_frame", [])) > index and
+                            ep["progress_first_frame"][index] is not None for ep in group) / len(group)
+                       if group else None for index in range(len(progress_names))]
+            progress_rows.append((stage, "success" if success else "failure", len(group),
+                                 *[_fmt(value) for value in reached]))
+    _table(lines, ("stage", "outcome", "episodes", *progress_names), progress_rows)
+
+    lines.extend(("", "## 6. Stage time and resources", ""))
+    stage_rows = []
+    for stage in PVT_STAGES:
+        record = _get_record(stage)
+        is_eval = stage in PVT_EVALS
+        eps = 50.0 / float(record["wall_time_seconds"]) \
+            if is_eval and record.get("wall_time_seconds") else None
+        stage_rows.append((stage, record.get("status", "not_run"), record.get("exit_code", "—"),
+            _fmt(record.get("wall_time_seconds")), record.get("MemoryMax", "—"), record.get("W", "—"),
+            record.get("max_process_tree_PSS_bytes", "—"), record.get("max_process_tree_RSS_bytes", "—"),
+            _fmt(eps), record.get("GPU", "—")))
+    _table(lines, ("stage", "status", "exit", "wall s", "MemoryMax", "W", "max PSS", "max RSS",
+        "episodes/s", "GPU"), stage_rows)
+
+    lines.extend(("", "## 7. Artifacts", "", f"- output: `{PM_POST}/eval/PVT_*`",
+        "", "## 8. Commits", ""))
+    commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline",
+        "origin/v2.1oc..HEAD"], text=True).splitlines()
+    lines.extend(f"- {item}" for item in commits)
+    lines.extend(("", "## push 명령", "",
+        "cd /home/yjw/graphcritic && git status -sb && git fetch origin && git log --oneline origin/v2.1oc..HEAD && git rebase origin/v2.1oc && git push -u origin v2.1oc"))
+    PM_PVT_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    PM_PVT_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"report": str(PM_PVT_REPORT), "sha256": sha(PM_PVT_REPORT)}
+
+
 def generate_pm_aug_report():
     def load(path):
         return read_json(path) if path.is_file() else {}
@@ -7743,6 +7867,19 @@ def _stage_dispatch(stage: str, workers: int):
     if stage == "PV_report":
         return {"report": str(PM_POST_VALUE_REPORT),
                 "generated": generate_pm_post_value_report()}
+    if stage in PVT_EVALS:
+        _, policy, seed_name = stage.split("_")
+        if policy == "p1":
+            step, flow_dir = 320000, PM_LONG300_FT_B1
+        else:
+            step, flow_dir = 340000, PM_LONG300_ONLINE / "round_2/flow"
+        seeds = tuple(range(1000, 1050) if seed_name == "s1" else range(1050, 1100))
+        return run_ps(step, workers, flow_dir=flow_dir, stage_prefix="PVT",
+            eval_name=f"{policy}_{seed_name}", seed_ids=seeds,
+            eval_output_directory=output_path(stage), flow_samples=16,
+            flow_select="value", noise_scale=1.2)
+    if stage == "PVT_report":
+        return {"report": str(PM_PVT_REPORT)}
     if stage == "DF_diag":
         return make_feas_diag()
     if stage == "DF_report":
@@ -7821,6 +7958,14 @@ def _run_cli_stage(stage: str):
             record["wall_time_seconds"] = float(time.perf_counter() - started)
             record.setdefault("result", {})["generated"] = generated
             write_json(result_path(stage), record)
+        elif stage == "PVT_report":
+            generated = generate_pm_pvt_report()
+            record["wall_time_seconds"] = float(time.perf_counter() - started)
+            record.setdefault("result", {})["generated"] = generated
+            write_json(result_path(stage), record)
+            generated = generate_pm_pvt_report()
+            record["result"]["generated"] = generated
+            write_json(result_path(stage), record)
         elif stage == "DF_report":
             generated = generate_pm_feas_diag_report()
             record["wall_time_seconds"] = float(time.perf_counter() - started)
@@ -7888,7 +8033,7 @@ def _read_episodes(stage):
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
     if stage.startswith(("AG_fail_E_", "AG_all_E_")):
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
-    if stage.startswith(("PP_E_", "PP_W_E_", "PP_M_E_", "PV_E_")):
+    if stage.startswith(("PP_E_", "PP_W_E_", "PP_M_E_", "PV_E_", "PVT_")) and stage != "PVT_report":
         return _read_jsonl(output_path(stage) / "episodes.jsonl")
     if stage.startswith("LU_") and "_E_" in stage:
         return _read_jsonl(output_path(stage) / "episodes.jsonl")

@@ -1501,13 +1501,53 @@ def _report():
         inv=json.loads((INVERSE/"summary.json").read_text())
         lines.extend(["| seed | best step | val MSE | seconds | sha256 |","|---:|---:|---:|---:|---|"])
         for x in inv["models"]:lines.append(f"| {x['seed']} | {x['best_step']} | {x['best_val_mse']:.8g} | {x['seconds']:.3f} | {x['sha256']} |")
-    for p in (LABELS/"summary.json",FLOW/"summary.json"):
-        if p.exists():lines.append(f"{p.relative_to(ROOT)}: `{p.read_text().strip()}`")
+    label_summary_path=LABELS/"summary.json"
+    if label_summary_path.is_file():
+        d=json.loads(label_summary_path.read_text());batches=d.get("batch_records",[])
+        total=sum(int(x["count"]) for x in batches)
+        valid=sum(int(x["valid"]) for x in batches)
+        e_empty=sum(int(x["E_empty"]) for x in batches)
+        e_s_empty=sum(int(x["E_s_empty"]) for x in batches)
+        replacements=sum(int(x["nearest_replacement"]) for x in batches)
+        map_slots=sum(int(x["map_slot"]) for x in batches)
+        lines.extend(["", "| 행 수 | valid 행 | valid 비율 | E 빈 비율 | E_s 빈 비율 | 대체 행 | MAP 슬롯 비율 | w_MAP p50 | P_max | 초 |",
+          "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"])
+        lines.append(f"| {total} | {valid} | {valid/max(1,total):.8f} | {e_empty/max(1,total):.8f} | "
+          f"{e_s_empty/max(1,total):.8f} | {replacements} | {map_slots/max(1,valid):.8f} | "
+          f"{d.get('w_MAP_p50') if d.get('w_MAP_p50') is not None else '—'} | "
+          f"{d.get('P_max','—')} | {d.get('seconds',0):.3f} |")
+    flow_summary_path=FLOW/"summary.json"
+    if flow_summary_path.is_file():
+        d=json.loads(flow_summary_path.read_text())
+        lines.extend(["", f"flow steps={d.get('steps','—')}; training_rows={d.get('training_rows','—')}; "
+          f"seconds={float(d.get('seconds',0)):.3f}; map_slot_fraction={d.get('map_slot_fraction','—')}; "
+          f"training_state_sha256={d.get('training_state_sha256','—')}.", "",
+          "| flow step | MSE | EMA sha256 |", "|---:|---:|---|"])
+        for x in d.get("mse_every_10000",[]):
+            step=int(x["step"]);lines.append(f"| {step} | {float(x['mse']):.8g} | {d.get('checkpoints',{}).get(str(step),'—')} |")
     lines.extend(["", "## 4. 온라인 수집·교차 라벨·미세조정", ""])
+    lines.extend(["| round | 수집 score | 수집 성공 | score 280 | W | CX 실패 episode | 이탈 | 교차 상태 | 통과 상태 | 학습 행 | κd_min p50 | MAP 슬롯 비율 | "
+      "N_on | f | online batch | 실제 online 비율 | 행 평균 재사용 | flow seconds | EMA sha256 | MSE 5k 기록 |",
+      "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|"])
     for r in (1,2):
-        for rel in ("collection/summary.json","cx_labels/summary.json","flow/summary.json"):
-            p=ONLINE/f"round_{r}"/rel
-            if p.exists():lines.append(f"{p.relative_to(ROOT)}: `{p.read_text().strip()}`")
+        base=ONLINE/f"round_{r}"
+        collection=base/"collection"/"episodes.jsonl"
+        collected=_evaluation_summary(collection,COLLECT_SEEDS[r])
+        cx_path=base/"cx_labels"/"summary.json"
+        ft_path=base/"flow"/"summary.json"
+        cx=json.loads(cx_path.read_text()) if cx_path.is_file() else {}
+        ft=json.loads(ft_path.read_text()) if ft_path.is_file() else {}
+        score="—" if collected is None else f"{collected['score']:.4f}"
+        success="—" if collected is None else f"{collected['success']}/50"
+        score280="—" if collected is None else f"{collected['score280']:.4f}"
+        mse=json.dumps(ft.get("mse_every_5000",[]),separators=(",",":"))
+        lines.append(f"| {r} | {score} | {success} | {score280} | "
+          f"{json.loads((base/'collection'/'resources.json').read_text()).get('W','—') if (base/'collection'/'resources.json').is_file() else '—'} | "
+          f"{cx.get('failed_episodes','—')} | {cx.get('departure_points','—')} | {cx.get('crossing_states','—')} | "
+          f"{cx.get('accepted_states','—')} | {cx.get('training_rows','—')} | {cx.get('crossing_kappa_d_min_p50','—')} | "
+          f"{cx.get('MAP_slot_fraction','—')} | {ft.get('N_on','—')} | {ft.get('f','—')} | "
+          f"{ft.get('n_online_batch','—')} | {ft.get('actual_online_fraction','—')} | "
+          f"{ft.get('online_row_average_reuse','—')} | {ft.get('seconds','—')} | {ft.get('EMA_sha256','—')} | `{mse}` |")
     lines.extend(["", "## 5. 결정 진단", ""])
     for p in sorted(EVAL.glob("KP_E_*/resources.json")):
         d=json.loads(p.read_text());summary=_decision_diagnostic_summary(Path(d["jsonl"]))

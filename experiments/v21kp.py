@@ -1044,8 +1044,9 @@ def _kb_select(current, zhat, has_previous, z_candidates, boundary_scores,
     else:
         selected=int(np.min(allowed));pmax=1.0
         scores=np.full(len(z_candidates),np.nan,dtype=np.float64)
+    a_size=int(np.count_nonzero(raw_allowed)) if use_B else int(len(z_candidates))
     return selected,{"selected_index":int(selected),"B_k":np.asarray(boundary_scores,np.float64).tolist(),
-        "A_size":int(len(allowed)),"A_empty":bool(a_empty),"B_mask_empty":bool(b_mask_empty),
+        "A_size":a_size,"A_empty":bool(a_empty),"B_mask_empty":bool(b_mask_empty),
         "k0_filtered_by_B":bool(not raw_allowed[0]),"selected_B":float(boundary_scores[selected]),
         "E_size":int(np.count_nonzero(e_mask)),"nearest_distance":float(queried.nearest_dist[0]),"p_max":pmax,
         "S_selected":float(scores[selected]) if np.isfinite(scores[selected]) else None,
@@ -1697,10 +1698,18 @@ def _kb_decision_summary(path):
         "k0_filtered_by_B_fraction":None,"selected_B_p10":None,"selected_B_p50":None,
         "E_empty_fraction":None,"p_max_p50":None}
     scores=np.asarray([float(d["selected_B"]) for d in decisions],np.float64)
+    a_sizes=[];a_empty=[];k0_filtered=[]
+    for d in decisions:
+        b=np.asarray(d["B_k"],np.float64)
+        if d.get("kb_mode")=="full":
+            size=int(np.count_nonzero(b>=0.5));empty=(size==0)
+        else:
+            size=int(len(b));empty=False
+        a_sizes.append(size);a_empty.append(empty);k0_filtered.append(bool(b[0]<0.5))
     return {"decisions":len(decisions),
-        "A_empty_fraction":float(np.mean([bool(d["A_empty"]) for d in decisions])),
-        "A_size_p50":float(np.percentile([int(d["A_size"]) for d in decisions],50)),
-        "k0_filtered_by_B_fraction":float(np.mean([bool(d["k0_filtered_by_B"]) for d in decisions])),
+        "A_empty_fraction":float(np.mean(a_empty)),
+        "A_size_p50":float(np.percentile(a_sizes,50)),
+        "k0_filtered_by_B_fraction":float(np.mean(k0_filtered)),
         "selected_B_p10":float(np.percentile(scores,10)),
         "selected_B_p50":float(np.percentile(scores,50)),
         "E_empty_fraction":float(np.mean([int(d["E_size"])==0 for d in decisions])),

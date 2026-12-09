@@ -1620,18 +1620,18 @@ def _dispatch(stage):
                 constants_path=_full_e_constants_path(task), include_full_diagnostics=True)
         if suffix == "flow":
             return _fit_flow(task, 0, output_dir=root)
-        if "_E_off_" in suffix:
+        if suffix.startswith("E_off_"):
             return _eval_full_e_one(stage)
-        if "_collect_" in suffix:
+        if suffix.startswith("collect_"):
             return _collect_full_e(stage)
-        if "_CX_L_" in suffix:
+        if suffix.startswith("CX_L_"):
             round_id=int(suffix.rsplit("_",1)[1])
             return crossing_labels(task, round_id, output_dir=root,
                 constants_path=_full_e_constants_path(task))
-        if "_F_" in suffix:
+        if suffix.startswith("F_"):
             round_id=int(suffix.rsplit("_",1)[1])
             return finetune(task, round_id, output_dir=root)
-        if "_E_r" in suffix:
+        if suffix.startswith("E_r"):
             return _eval_full_e_online_one(stage)
         raise ValueError(f"unknown full-E stage: {stage}")
     if stage=="CS_report":return create_report()

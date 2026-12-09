@@ -1453,6 +1453,22 @@ def _evaluation_summary(path,seeds):
             for g in TARGET_TASKS}}
 
 
+def _decision_diagnostic_summary(path):
+    rows=_read_jsonl(path)
+    sizes=[];coherence=[];sign_changes=0
+    for episode in rows:
+        for decision in episode.get("decisions",[]):
+            sizes.append(int(decision.get("E_size",0)))
+            if decision.get("coherence") is not None:
+                coherence.append(float(decision["coherence"]))
+            sign_changes+=int(bool(decision.get("gripper_sign_change")))
+    count=len(sizes)
+    return {"decisions":count,"E_empty_fraction":float(np.mean(np.asarray(sizes)==0)) if count else None,
+        "E_size_p50":float(np.percentile(sizes,50)) if count else None,
+        "coherence_p50":float(np.percentile(coherence,50)) if coherence else None,
+        "gripper_sign_change_rate":sign_changes/count if count else None}
+
+
 def _report():
     policies=[]
     for step in FLOW_CHECKPOINTS:
@@ -1494,17 +1510,24 @@ def _report():
             if p.exists():lines.append(f"{p.relative_to(ROOT)}: `{p.read_text().strip()}`")
     lines.extend(["", "## 5. 결정 진단", ""])
     for p in sorted(EVAL.glob("KP_E_*/resources.json")):
-        d=json.loads(p.read_text());lines.append(f"{p.relative_to(ROOT)}: `{json.dumps(d.get('diagnostics',[]),separators=(',',':'))}`")
+        d=json.loads(p.read_text());summary=_decision_diagnostic_summary(Path(d["jsonl"]))
+        lines.append(f"{p.relative_to(ROOT)}: `{json.dumps(summary,separators=(',',':'))}`")
     for p in sorted(ONLINE.glob("round_*/eval_*/resources.json")):
-        d=json.loads(p.read_text());lines.append(f"{p.relative_to(ROOT)}: `{json.dumps(d.get('diagnostics',[]),separators=(',',':'))}`")
+        d=json.loads(p.read_text());summary=_decision_diagnostic_summary(Path(d["jsonl"]))
+        lines.append(f"{p.relative_to(ROOT)}: `{json.dumps(summary,separators=(',',':'))}`")
     lines.extend(["", "## 6. 시간·메모리·커밋", "",
-      "| 단계 | wall s | MemoryMax bytes | 최대 PSS bytes | 최대 RSS bytes (기록) | exit |",
-      "|---|---:|---:|---:|---:|---:|"])
+      "| 단계 | W | episodes/s | wall s | MemoryMax bytes | 최대 PSS bytes | 최대 RSS bytes (기록) | exit |",
+      "|---|---:|---:|---:|---:|---:|---:|---:|"])
     for p in sorted(RUN_LOGS.glob("*.stage.json")):
         rec=json.loads(p.read_text());watch=RUN_LOGS/f"{rec['stage']}.watch.json"
         w=json.loads(watch.read_text()) if watch.exists() else {}
-        lines.append(f"| {rec['stage']} | {rec.get('wall_seconds',0):.3f} | {w.get('memory_cap_bytes','—')} | "
-            f"{w.get('max_process_tree_pss_bytes','—')} | {w.get('max_process_tree_rss_bytes_record_only','—')} | {w.get('exit_code','—')} |")
+        stage_result=rec.get("result",{})
+        workers=stage_result.get("W","—")
+        rate=stage_result.get("episodes_per_second")
+        rate_text="—" if rate is None else f"{float(rate):.4f}"
+        lines.append(f"| {rec['stage']} | {workers} | {rate_text} | {rec.get('wall_seconds',0):.3f} | "
+            f"{w.get('memory_cap_bytes','—')} | {w.get('max_process_tree_pss_bytes','—')} | "
+            f"{w.get('max_process_tree_rss_bytes_record_only','—')} | {w.get('exit_code','—')} |")
     try:
         commits=subprocess.run(["git","log","--oneline","origin/v2.1oc..HEAD"],cwd=ROOT,
             check=False,text=True,capture_output=True).stdout.strip()

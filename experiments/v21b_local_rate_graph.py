@@ -192,7 +192,8 @@ def _infer_eef_order(task: str, geometry_obs: np.ndarray, world_order: str) -> t
 
 
 def _node_graph(task: str, data, geom: np.ndarray, world_order: str, eef_order: str,
-                graph_dir: Path, watch: RSSWatch, component_spec: dict | None = None):
+                graph_dir: Path, watch: RSSWatch, component_spec: dict | None = None,
+                *, knn_workers: int = 1):
     component_names = COMPONENTS if component_spec is None else tuple(component_spec["names"])
     component_eps = EPS if component_spec is None else np.asarray(component_spec["eps"], dtype=np.float64)
     component_count = len(component_names)
@@ -262,7 +263,7 @@ def _node_graph(task: str, data, geom: np.ndarray, world_order: str, eef_order: 
                 delta[int(idx)] = ds.max(axis=0)
     delta.flush()
     tree = cKDTree(f)
-    _, nearest = tree.query(f, k=min(nn, neighbor_count + 1), workers=1)
+    _, nearest = tree.query(f, k=min(nn, neighbor_count + 1), workers=knn_workers)
     nearest = np.asarray(nearest, dtype=np.int64).reshape(nn, -1)
     nearest_no_self = np.empty((nn, min(neighbor_count, nn-1)), dtype=np.int64)
     for i in range(nn):
@@ -470,7 +471,8 @@ def _scan_edges(task: str, graph: dict, graph_dir: Path, watch: RSSWatch,
 
 
 def _graph_costs(graph: dict, edges: np.ndarray, goals: np.ndarray, offsets: np.ndarray,
-                 horizon: int, edge_kind: str) -> tuple[np.ndarray, np.ndarray]:
+                 horizon: int, edge_kind: str, *,
+                 success_by_demo: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Build reverse CSR and compute graph distances from a virtual super-goal."""
     node_rows = graph["node_rows"]
     demo_nodes = graph["demo_nodes"]
@@ -497,6 +499,8 @@ def _graph_costs(graph: dict, edges: np.ndarray, goals: np.ndarray, offsets: np.
                      np.full(len(eu), WINDOW, dtype=np.float64)))
     goal_ids, goal_cost = [], []
     for di, ids in enumerate(demo_nodes):
+        if success_by_demo is not None and not success_by_demo[di]:
+            continue
         g = int(goals[di])
         at_goal = ids[node_rows[ids] >= g]
         if len(at_goal):
@@ -523,7 +527,7 @@ def _graph_costs(graph: dict, edges: np.ndarray, goals: np.ndarray, offsets: np.
 
 
 def _row_costs(node_cost: np.ndarray, graph: dict, goals: np.ndarray, offsets: np.ndarray,
-               n: int) -> tuple[np.ndarray, np.ndarray]:
+               n: int, *, success_by_demo: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     node_rows, demo_nodes = graph["node_rows"], graph["demo_nodes"]
     c0 = np.full(n, np.inf, dtype=np.float64)
     cost = np.full(n, np.inf, dtype=np.float64)
@@ -531,7 +535,9 @@ def _row_costs(node_cost: np.ndarray, graph: dict, goals: np.ndarray, offsets: n
         lo, hi = int(lo_raw), int(hi_raw)
         rows = np.arange(lo, hi, dtype=np.int64)
         g = int(goals[di])
-        c0[lo:hi] = np.maximum(0, g - rows)
+        successful = success_by_demo is None or success_by_demo[di]
+        if successful:
+            c0[lo:hi] = np.maximum(0, g - rows)
         ids = demo_nodes[di]
         local_rows = node_rows[ids]
         next_pos = np.searchsorted(local_rows, rows, side="left")
@@ -541,9 +547,11 @@ def _row_costs(node_cost: np.ndarray, graph: dict, goals: np.ndarray, offsets: n
                                    (local_rows[next_pos[have_next]] - rows[have_next]))
         if np.any(~have_next):
             last_id = int(ids[-1])
-            approximate[~have_next] = node_cost[last_id] + (rows[~have_next] - local_rows[-1])
+            approximate[~have_next] = (node_cost[last_id] + (rows[~have_next] - local_rows[-1])
+                                       if successful else np.inf)
         cost[lo:hi] = np.minimum(c0[lo:hi], approximate)
-        cost[lo:hi][rows >= g] = 0.0
+        if successful:
+            cost[lo:hi][rows >= g] = 0.0
     return c0, cost
 
 

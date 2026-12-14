@@ -107,7 +107,13 @@ case "${1:-all}" in
     run_stage gate gate
     ;;
   smoke)
-    run_smokes
+    if (($# == 2)); then
+      run_stage "smoke_$2" smoke "$2"
+    elif (($# == 1)); then
+      run_smokes
+    else
+      usage; exit 2
+    fi
     ;;
   eval)
     shift

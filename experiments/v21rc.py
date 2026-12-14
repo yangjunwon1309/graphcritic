@@ -993,7 +993,7 @@ def create_report():
         "base_failure_types": failure_types, "recovery_judgments": rec_judgments,
         "notebook_reference": notebook_refs, "completed": True}
     _write_json(OUT / "summary.json", result)
-    return {"stages": len(rows), "output": str(OUT / "summary.json"), "completed": True}
+    return result
 
 
 def main():

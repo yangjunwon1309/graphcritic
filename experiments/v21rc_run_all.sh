@@ -8,7 +8,7 @@ OUT="$ROOT/outputs/robomimic/v21rc"
 cd "$ROOT"
 
 usage() {
-  echo "usage: $0 [--dry-run | gate | smoke | eval TASK VARIANT STEP SEEDSET | all | summary]" >&2
+  echo "usage: $0 [--dry-run | gate | smoke [TASK] | eval TASK VARIANT STEP SEEDSET | all | summary]" >&2
 }
 
 if [[ "${1:-}" == "--dry-run" ]]; then
@@ -29,7 +29,7 @@ ensure_clean() {
 }
 
 run_stage() {
-  local stage="$1"; shift
+  local stage="$1" workers="$2"; shift 2
   local log="$OUT/logs/${stage}.log"
   local gpu_log="$OUT/logs/${stage}.nvidia-smi.txt"
   mkdir -p "$OUT/logs" "$(dirname "$log")"
@@ -52,6 +52,7 @@ run_stage() {
     echo "nvidia-smi compute query failed; see $gpu_log" >&2
     return 76
   fi
+  local compute_apps
   compute_apps="$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader)"
   if [[ -n "$compute_apps" ]]; then
     printf 'GPU compute processes are present:\n%s\n' "$compute_apps" | tee -a "$log" >&2
@@ -63,15 +64,17 @@ run_stage() {
   memory_max=$((available_bytes * 40 / 100))
   limit=$((12 * 1024 * 1024 * 1024))
   if ((memory_max > limit)); then memory_max=$limit; fi
-  printf 'MemoryMax_bytes=%s\nWorkers=%s\n' "$memory_max" 6 >> "$log"
+  printf 'MemoryMax_bytes=%s\nWorkers=%s\n' "$memory_max" "${workers:-task-selected}" >> "$log"
+  local -a env_args=("XLA_PYTHON_CLIENT_PREALLOCATE=false" "MALLOC_ARENA_MAX=1"
+    "V21RC_MEMORY_MAX=$memory_max" "V21RC_STAGE_NAME=$stage")
+  if [[ -n "$workers" ]]; then env_args+=("V21RC_WORKERS_OVERRIDE=$workers"); fi
   set +e
   systemd-run --user --scope -p "MemoryMax=$memory_max" -- \
-    /usr/bin/time -v env XLA_PYTHON_CLIENT_PREALLOCATE=false MALLOC_ARENA_MAX=1 V21RC_MEMORY_MAX="$memory_max" \
-    "$PY" "$DRIVER" "$@" >> "$log" 2>&1
+    /usr/bin/time -v env "${env_args[@]}" "$PY" "$DRIVER" "$@" >> "$log" 2>&1
   local rc=$?
   set -e
   printf 'exit_code=%s\n' "$rc" >> "$log"
-  echo "$stage exit=$rc log=$log"
+  echo "$stage workers=${workers:-task-selected} exit=$rc log=$log"
   return "$rc"
 }
 
@@ -81,12 +84,56 @@ run_eval() {
     echo "$task $variant $step $seed_name: complete; skip"
     return 0
   fi
-  run_stage "${task}_${variant}_${step}_${seed_name}" eval "$task" "$variant" "$step" "$seed_name"
+  local workers stage rc
+  workers="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["workers"])' "$OUT/$task/w_select.json")"
+  while ((workers >= 1)); do
+    stage="${task}_${variant}_${step}_${seed_name}_w${workers}"
+    if run_stage "$stage" "$workers" eval "$task" "$variant" "$step" "$seed_name"; then
+      return 0
+    else
+      rc=$?
+    fi
+    if ((rc != 137)) || [[ ! -s "$OUT/logs/${stage}.memory_abort.json" ]]; then
+      return "$rc"
+    fi
+    workers=$((workers - 1))
+  done
+  return 137
 }
 
 run_smokes() {
-  for task in canwo canwb sqwo sqwb; do
-    run_stage "smoke_${task}" smoke "$task"
+  local -a tasks=(canwo canwb sqwo sqwb)
+  if (($# == 1)); then tasks=("$1"); fi
+  for task in "${tasks[@]}"; do
+    local completed stage rc workers
+    completed="$("$PY" "$DRIVER" is-smoke-completed "$task" 2>/dev/null && echo yes || echo no)"
+    if [[ "$completed" == yes ]]; then
+      echo "$task smoke: complete; skip"
+      continue
+    fi
+    stage="smoke_${task}_select"
+    if run_stage "$stage" "" smoke "$task"; then
+      continue
+    else
+      rc=$?
+    fi
+    if ((rc != 137)) || [[ ! -s "$OUT/logs/${stage}.memory_abort.json" ]] || [[ ! -s "$OUT/$task/w_select.json" ]]; then
+      return "$rc"
+    fi
+    workers="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["workers"]-1)' "$OUT/$task/w_select.json")"
+    while ((workers >= 1)); do
+      stage="smoke_${task}_w${workers}"
+      if run_stage "$stage" "$workers" smoke "$task"; then
+        break
+      else
+        rc=$?
+      fi
+      if ((rc != 137)) || [[ ! -s "$OUT/logs/${stage}.memory_abort.json" ]]; then
+        return "$rc"
+      fi
+      workers=$((workers - 1))
+    done
+    if ((workers < 1)); then return 137; fi
   done
 }
 
@@ -104,11 +151,11 @@ run_all_evaluations() {
 
 case "${1:-all}" in
   gate)
-    run_stage gate gate
+    run_stage gate "" gate
     ;;
   smoke)
     if (($# == 2)); then
-      run_stage "smoke_$2" smoke "$2"
+      run_smokes "$2"
     elif (($# == 1)); then
       run_smokes
     else
@@ -121,13 +168,13 @@ case "${1:-all}" in
     run_eval "$1" "$2" "$3" "$4"
     ;;
   summary)
-    run_stage summary summary
+    run_stage summary "" summary
     ;;
   all)
-    run_stage gate gate
+    run_stage gate "" gate
     run_smokes
     run_all_evaluations
-    run_stage summary summary
+    run_stage summary "" summary
     ;;
   *)
     usage

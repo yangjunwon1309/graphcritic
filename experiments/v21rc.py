@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import math
@@ -24,6 +25,52 @@ SEEDSETS = {"s0": tuple(range(50)), "s1": tuple(range(1000, 1050))}
 WORKERS = 6
 HORIZON = 400
 EPS_G = 0.002
+WORKER_MARGIN_BYTES = 300_000_000
+_MMAP_CACHE = {}
+
+
+def _shared_mmap(path):
+    """Share one read-only mapping per file within this evaluation process."""
+    import numpy as np
+    path = Path(path).resolve()
+    value = _MMAP_CACHE.get(path)
+    if value is None:
+        value = np.load(path, mmap_mode="r", allow_pickle=False)
+        _MMAP_CACHE[path] = value
+    return value
+
+
+def _load_policy_context(task: str, step: int):
+    import v21pm_cs as base
+    import v21gf_data as gf_data
+    import v21gf_learning as learning
+    base.np_load = _shared_mmap
+    gf_data.load = _shared_mmap
+    data, learning, cfg, stats = base._configure(task)
+    constants = base._read_json(base._full_e_constants_path(task))
+    table = base._candidate_table(task, data, stats)
+    data.Neighborhood = base._runtime_neighborhood(task, data, stats, constants, table)
+    neighborhood = data.Neighborhood(0)
+    flow_dir = base._full_e_dir(task) / "flow"
+    flow = base._flow_predictor(flow_dir, int(step), condition_dim=46)
+    inverse = learning.inverse_predictor(0, clip=True)
+    previous_cache, phase_cache = {}, {}
+    policy = base._online_choose(task, previous_cache, phase_cache, flow, inverse,
+                                 stats, constants, table)
+    return base, data, learning, cfg, stats, constants, table, neighborhood, flow_dir, flow, inverse, previous_cache, phase_cache, policy
+
+
+def _policy_kwargs(neighborhood, inverse, flow, stats, task, observation, *, seed=0, decision=0, frame=0):
+    return {"neighborhood": neighborhood, "_inverse": inverse, "_flow": flow,
+        "mode": "1", "observation": observation, "previous": None, "stats_arg": stats,
+        "seed": int(seed), "decision": int(decision), "frame": int(frame),
+        "previous_action": None}
+
+
+def _prepare_task_environment(task: str, cfg):
+    os.environ["V21GF_CAN_DATA_PATH"] = str(cfg["subset"])
+    os.environ["V21GF_CAN_DATASET"] = "wo20" if task == "canwo" else "wb20"
+    os.environ["V21RC_TASK"] = task
 
 
 def _sha(path: Path) -> str:
@@ -411,6 +458,15 @@ def _rc_worker_main(worker_id, task_queue, messages, reply_queue):
             if task is None:
                 break
             try:
+                if task["kind"] == "measure_reset":
+                    seed = int(task.get("seed", 0))
+                    observation, _ = env.reset(options={"seed": seed})
+                    messages.put(("env_measure", worker_id, {
+                        "seed": seed, "observation": np.asarray(observation, dtype=np.float64).tolist(),
+                        "horizon": int(env.max_episode_length),
+                        "action_dim": int(env.action_space.shape[0]),
+                        "observation_dim": int(np.asarray(observation).size)}))
+                    continue
                 if task["kind"] != "eval":
                     raise ValueError(f"unsupported task {task['kind']}")
                 seed = int(task["seed"])
@@ -525,7 +581,6 @@ def _aggregate_recovery(episodes):
 
 def _eval_one(task: str, variant: str, step: int, seed_name: str):
     import numpy as np
-    import v21pm_cs as base
     import v21oc_oracle_continuous_adv as oc
     if task not in TASKS or variant not in ("base", "rec"):
         raise ValueError((task, variant))
@@ -536,16 +591,8 @@ def _eval_one(task: str, variant: str, step: int, seed_name: str):
         return json.loads(summary_path.read_text())
     started = time.perf_counter()
     np.random.seed(0)
-    data, learning, cfg, stats = base._configure(task)
-    constants = base._read_json(base._full_e_constants_path(task))
-    table = base._candidate_table(task, data, stats)
-    data.Neighborhood = base._runtime_neighborhood(task, data, stats, constants, table)
-    neighborhood = data.Neighborhood(0)
-    flow_dir = base._full_e_dir(task) / "flow"
-    flow = base._flow_predictor(flow_dir, int(step), condition_dim=46)
-    inverse = learning.inverse_predictor(0, clip=True)
-    prev_cache, phase_cache = {}, {}
-    policy = base._online_choose(task, prev_cache, phase_cache, flow, inverse, stats, constants, table)
+    (base, data, learning, cfg, stats, constants, table, neighborhood, flow_dir, flow,
+     inverse, prev_cache, phase_cache, policy) = _load_policy_context(task, int(step))
     thresholds = recovery_thresholds(task, cfg["source"]) if variant == "rec" else None
     out.mkdir(parents=True, exist_ok=True)
     expected = _expected_seed_ids(seed_name)
@@ -556,10 +603,13 @@ def _eval_one(task: str, variant: str, step: int, seed_name: str):
     if len(by_seed) != len(existing):
         raise RuntimeError(f"duplicate episode rows in {episodes_path}")
     todo = [s for s in expected if s not in by_seed]
-    os.environ["V21GF_CAN_DATA_PATH"] = str(cfg["subset"])
-    os.environ["V21GF_CAN_DATASET"] = "wo20" if task == "canwo" else "wb20"
-    os.environ["V21RC_TASK"] = task
-    pool = oc.WorkerPool(WORKERS, target=_rc_worker_main)
+    _prepare_task_environment(task, cfg)
+    worker_select_path = OUT / task / "w_select.json"
+    worker_selection = json.loads(worker_select_path.read_text()) if worker_select_path.is_file() else {}
+    workers = int(os.environ.get("V21RC_WORKERS_OVERRIDE", worker_selection.get("workers", WORKERS)))
+    if not 1 <= workers <= WORKERS:
+        raise ValueError(f"worker count must be 1..{WORKERS}, got {workers}")
+    pool = oc.WorkerPool(workers, target=_rc_worker_main)
     worker_memory = []
     try:
         eval_id = out.relative_to(OUT).as_posix()
@@ -620,11 +670,12 @@ def _eval_one(task: str, variant: str, step: int, seed_name: str):
         "success_length_p50": float(np.median(success_lengths)) if success_lengths else None,
         "success_length_mean": float(np.mean(success_lengths)) if success_lengths else None,
         "failed_episodes": 50 - len(success_lengths), "env_steps": sum(int(e["length"]) for e in episodes),
-        "decisions": sum(int(e["decision_count"]) for e in episodes), "workers": WORKERS,
+        "decisions": sum(int(e["decision_count"]) for e in episodes), "workers": workers,
         "worker_memory": worker_memory, "flow_path": str(flow_dir / f"ema_{int(step)}.msgpack"),
         "flow_sha256": _sha(flow_dir / f"ema_{int(step)}.msgpack"),
         "inverse_sha256": [_sha(cfg["source"] / f"inverse/seed_{i}.msgpack") for i in range(5)],
         "wall_time_seconds": time.perf_counter() - started, "episodes_per_second": len(todo) / max(time.perf_counter() - started, 1e-12),
+        "worker_selection": worker_selection,
         "completed": True}
     if variant == "rec":
         result["recovery_thresholds"] = thresholds
@@ -638,29 +689,86 @@ def smoke(task: str):
     return _eval_smoke_one(task)
 
 
+def _measure_reset_worker(task: str, oc):
+    """Measure one framework-free environment worker after a seeded reset."""
+    import psutil
+    _prepare_task_environment(task, __import__("v21pm_cs")._cfg(task))
+    pool = oc.WorkerPool(1, target=_rc_worker_main)
+    try:
+        pool.tasks.put({"kind": "measure_reset", "seed": 0})
+        while True:
+            kind, worker_id, payload = pool.messages.get(timeout=180.0)
+            if kind == "env_measure":
+                proc = psutil.Process(pool.procs[int(worker_id)].pid)
+                mem = proc.memory_full_info()
+                return payload, {"pss_bytes": int(getattr(mem, "pss", mem.rss)),
+                                 "rss_bytes": int(mem.rss)}
+            if kind in ("worker_error", "task_error"):
+                raise RuntimeError(json.dumps(payload, ensure_ascii=False))
+    finally:
+        pool.close()
+
+
 def _eval_smoke_one(task: str):
     import numpy as np
     import v21pm_cs as base
     import v21oc_oracle_continuous_adv as oc
+    import psutil
     if task not in TASKS:
         raise ValueError(task)
+    smoke_path = OUT / "gates" / "smoke" / f"{task}.json"
+    if smoke_path.is_file():
+        prior = json.loads(smoke_path.read_text())
+        if prior.get("completed") is True and prior.get("episodes") == 1 and prior.get("seed") == 0:
+            print(f"completed; skipped {smoke_path}", flush=True)
+            return prior
     started = time.perf_counter()
     np.random.seed(0)
-    data, learning, cfg, stats = base._configure(task)
-    constants = base._read_json(base._full_e_constants_path(task))
-    table = base._candidate_table(task, data, stats)
-    data.Neighborhood = base._runtime_neighborhood(task, data, stats, constants, table)
-    neighborhood = data.Neighborhood(0)
-    flow_dir = base._full_e_dir(task) / "flow"
-    flow = base._flow_predictor(flow_dir, 100_000, condition_dim=46)
-    inverse = learning.inverse_predictor(0, clip=True)
-    prev_cache, phase_cache = {}, {}
-    policy = base._online_choose(task, prev_cache, phase_cache, flow, inverse, stats, constants, table)
-    os.environ["V21GF_CAN_DATA_PATH"] = str(cfg["subset"])
-    os.environ["V21GF_CAN_DATASET"] = "wo20" if task == "canwo" else "wb20"
-    os.environ["V21RC_TASK"] = task
-    pool = oc.WorkerPool(WORKERS, target=_rc_worker_main)
+    (base, data, learning, cfg, stats, constants, table, neighborhood, flow_dir, flow,
+     inverse, prev_cache, phase_cache, policy) = _load_policy_context(task, 100_000)
+    _prepare_task_environment(task, cfg)
+
+    # Warm the main-process JAX flow and candidate-search path before measuring M0.
+    graph_observations = _shared_mmap(cfg["source"] / "graph" / "states.npy")
+    probe_observation = np.asarray(graph_observations[0], dtype=np.float64)
+    warm_action, _ = policy(**_policy_kwargs(neighborhood, inverse, flow, stats, task, probe_observation))
+    if np.asarray(warm_action).shape != (35,):
+        raise RuntimeError(f"B0 action shape mismatch: {np.asarray(warm_action).shape}")
+    del warm_action, probe_observation, graph_observations
+    prev_cache.clear(); phase_cache.clear(); gc.collect()
+    main_mem = psutil.Process(os.getpid()).memory_full_info()
+    m0 = int(getattr(main_mem, "pss", main_mem.rss))
+
+    w_path = OUT / task / "w_select.json"
+    if w_path.is_file():
+        # A watchdog retry reuses the one-time task measurement and only lowers W.
+        w_record = json.loads(w_path.read_text())
+        formula_workers = int(w_record["workers"])
+    else:
+        # Measure one reset environment worker after M0, as specified for task-scoped W.
+        env_measure, worker_mem = _measure_reset_worker(task, oc)
+        if (env_measure["horizon"], env_measure["action_dim"], env_measure["observation_dim"]) != (400, 7, 23):
+            raise RuntimeError(f"smoke environment schema mismatch: {env_measure}")
+        cap = int(os.environ["V21RC_MEMORY_MAX"])
+        threshold = int(cap * 0.8)
+        mw = int(worker_mem["pss_bytes"])
+        if mw <= 0:
+            raise RuntimeError(f"invalid worker PSS measurement: {worker_mem}")
+        formula_workers = max(1, min(WORKERS,
+            math.floor((threshold - m0 - WORKER_MARGIN_BYTES) / mw)))
+        w_record = {"task": task, "checkpoint": 100_000, "seed": 0,
+            "MemoryMax_bytes": cap, "watchdog_threshold_bytes": threshold,
+            "main_M0_pss_bytes": m0, "worker_Mw_pss_bytes": mw,
+            "worker_Mw_rss_bytes": int(worker_mem["rss_bytes"]),
+            "margin_bytes": WORKER_MARGIN_BYTES, "formula": "clamp(floor((0.8*MemoryMax-M0-0.3GB)/Mw),1,6)",
+            "workers": int(formula_workers), "completed": False}
+        _write_json(w_path, w_record)
+    workers = int(os.environ.get("V21RC_WORKERS_OVERRIDE", formula_workers))
+    if not 1 <= workers <= WORKERS:
+        raise ValueError(f"worker count must be 1..{WORKERS}, got {workers}")
+
     eval_id = f"smoke/{task}/base_100000_s0"
+    pool = oc.WorkerPool(workers, target=_rc_worker_main)
     pool.tasks.put({"kind":"eval", "eval_id":eval_id, "seed":0, "max_frames":HORIZON,
         "capture_trajectory":True, "raw_observation":True, "include_last_action":task=="canwo",
         "truth_path": str(OUT / "gates" / "smoke" / task / "sim_truth_seed_0.json")})
@@ -692,10 +800,13 @@ def _eval_smoke_one(task: str):
     row = {"task": task, "variant": "base", "checkpoint": 100_000, "seed": 0,
         "episodes": 1, "success": bool(result["success"]), "length": int(result["length"]),
         "decisions": int(result["decision_count"]), "executed_action_shapes": action_shapes,
-        "workers": WORKERS, "worker_memory": worker_memory,
+        "workers": workers, "worker_selection": w_record, "worker_memory": worker_memory,
         "wall_time_seconds": time.perf_counter() - started,
         "episodes_per_second": 1 / max(time.perf_counter() - started, 1e-12), "completed": True}
     _write_json(OUT / "gates" / "smoke" / f"{task}.json", row)
+    w_record.update({"smoke_workers": workers, "smoke_completed": True, "completed": True})
+    row["worker_selection"] = dict(w_record)
+    _write_json(w_path, w_record)
     return row
 
 
@@ -887,7 +998,7 @@ def create_report():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("gate", "smoke", "eval", "summary", "list-stages", "is-completed"))
+    parser.add_argument("command", choices=("gate", "smoke", "eval", "summary", "list-stages", "is-completed", "is-smoke-completed"))
     parser.add_argument("args", nargs="*")
     args = parser.parse_args()
     if args.command == "list-stages":
@@ -899,6 +1010,15 @@ def main():
         task, variant, step, seed_name = args.args
         raise SystemExit(0 if _ready_summary(_stage_dir(task, variant, int(step), seed_name) / "summary.json",
             task, variant, int(step), seed_name) else 1)
+    if args.command == "is-smoke-completed":
+        if len(args.args) != 1: parser.error("is-smoke-completed TASK")
+        path = OUT / "gates" / "smoke" / f"{args.args[0]}.json"
+        try:
+            row = json.loads(path.read_text())
+            done = row.get("completed") is True and row.get("episodes") == 1 and row.get("seed") == 0
+        except Exception:
+            done = False
+        raise SystemExit(0 if done else 1)
     cap = int(os.environ["V21RC_MEMORY_MAX"])
     if args.command == "eval":
         if len(args.args) != 4: parser.error("eval TASK VARIANT STEP SEEDSET")
@@ -909,6 +1029,7 @@ def main():
         stage_name = f"smoke_{args.args[0]}"
     else:
         stage_name = args.command
+    stage_name = os.environ.get("V21RC_STAGE_NAME", stage_name)
     watch = ProcessTreeMemoryWatch(stage_name, cap)
     watch.start()
     try:
@@ -935,6 +1056,13 @@ def main():
             else:
                 target = OUT / "summary.json"
             _write_json(target, result)
+            if args.command == "smoke":
+                w_path = OUT / args.args[0] / "w_select.json"
+                if w_path.is_file():
+                    w_record = json.loads(w_path.read_text())
+                    w_record["smoke_maximum_pss_bytes"] = resources["maximum_pss_bytes"]
+                    w_record["smoke_maximum_rss_bytes"] = resources["maximum_rss_bytes"]
+                    _write_json(w_path, w_record)
     print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
 
 

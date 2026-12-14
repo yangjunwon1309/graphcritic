@@ -730,7 +730,7 @@ def _eval_smoke_one(task: str):
 
     # Warm the main-process JAX flow and candidate-search path before measuring M0.
     graph_observations = _shared_mmap(cfg["source"] / "graph" / "states.npy")
-    probe_observation = np.asarray(graph_observations[0], dtype=np.float64)
+    probe_observation = np.asarray(graph_observations[0, :23], dtype=np.float64)
     warm_action, _ = policy(**_policy_kwargs(neighborhood, inverse, flow, stats, task, probe_observation))
     if np.asarray(warm_action).shape != (35,):
         raise RuntimeError(f"B0 action shape mismatch: {np.asarray(warm_action).shape}")

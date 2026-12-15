@@ -8036,6 +8036,8 @@ def generate_ts0_report():
     successes = int(evaluation_summary.get("successes", 0))
     success_p50 = evaluation_summary.get("success_length_p50")
     lines.extend(("", "## 2. Evaluation", "",
+        "Flow checkpoint: 300000; inverse checkpoints: seeds 0–4; N=1; horizon=800; "
+        "episodes=50; decision chunk=5×14; noise scale=1.0.", "",
         "| Seed set | Successes | Successful episode length p50 (frames) |", "|---|---:|---:|",
         f"| 0–49 (this evaluation) | {successes}/50 | {_fmt(success_p50)} |",
         "| 1000–1049 (constant, long300) | 26/50 | 519 |",
@@ -8087,7 +8089,8 @@ def generate_ts0_report():
         f"`{jax_path}` | {devices} |", "", "## 5. Artifacts and commits", "",
         f"- Evaluation: `{evaluation_directory}`",
         f"- Progress: `{TS0_PROGRESS}`", f"- Summary: `{TS0_EVAL / 'summary.json'}`",
-        f"- Report: `{TS0_REPORT}`", "- Implementation: `experiments/v21ps.py`, `experiments/v21ps_run_all.sh`", ""))
+        f"- Report: `{TS0_REPORT}`", f"- Stage logs and result records: `{LOGS}/TS_*`",
+        "- Implementation: `experiments/v21ps.py`, `experiments/v21ps_run_all.sh`", ""))
     commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline",
         "origin/quasi_develop..HEAD"], text=True).splitlines()
     lines.extend(f"- {commit}" for commit in commits)
@@ -8095,6 +8098,9 @@ def generate_ts0_report():
         "```bash", "cd /home/url/graphcritic && git status -sb && git log --oneline origin/quasi_develop..HEAD && git push origin quasi_develop", "```"))
     TS0_EVAL.mkdir(parents=True, exist_ok=True)
     write_json(TS0_EVAL / "summary.json", {"inputs": input_manifest,
+        "settings": {"flow_checkpoint": 300000, "inverse_seeds": list(range(5)),
+            "N": 1, "horizon": 800, "episodes": 50, "seed_ids": list(range(50)),
+            "decision_chunk_actions": 5, "action_dimension": 14, "noise_scale": 1.0},
         "evaluation": evaluation_summary, "decision_diagnostics": {
             "decisions": len(decisions), "empty_E_fraction": empty_fraction,
             "E_size_p50": float(np.median(e_sizes)) if e_sizes else None,

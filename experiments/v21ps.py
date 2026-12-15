@@ -1041,6 +1041,7 @@ def make_pm_labels(*, radius_steps: float | None = None,
     observations, raw_s, normalized, phase, offsets = [
         data.array(folder, key) for key in ("observations", "raw_s", "normalized", "phase", "offsets")]
     n = len(observations)
+    pm_label_block_size = min(LABEL_BLOCK, 512) if radius_steps is not None else LABEL_BLOCK
     table = transport.table_for(0)
     if len(table) != len(table.cand_index):
         raise RuntimeError("candidate table length mismatch")
@@ -1151,8 +1152,8 @@ def make_pm_labels(*, radius_steps: float | None = None,
                   "map_slot_count": 0, "map_max_weight_count": 0}
         metric_vectors = {name: [] for name in
                           ("E_size", "map_weight", "exp_entropy", "map_energy_gap")}
-        for lo in range(0, n, LABEL_BLOCK):
-            hi = min(lo + LABEL_BLOCK, n)
+        for lo in range(0, n, pm_label_block_size):
+            hi = min(lo + pm_label_block_size, n)
             block_rows = np.arange(lo, hi, dtype=np.int64)
             source = np.asarray(observations[lo:hi]).copy()
             if rng is None:

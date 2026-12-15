@@ -1082,7 +1082,8 @@ def make_pm_labels(*, radius_steps: float | None = None,
     variants = []
     rows_written = [0, 0, 0]
     total_query_seconds = total_goal_seconds = total_solver_seconds = total_energy_seconds = 0.0
-    base_targets = np.load(LABELS / "targets.npy", mmap_mode="r", allow_pickle=False)
+    base_targets = (np.load(LABELS / "targets.npy", mmap_mode="r", allow_pickle=False)
+                    if radius_steps is None else None)
     map_target_max_diff = [0.0, 0.0, 0.0]
     radius_compare = None
     if radius_steps is not None:
@@ -1271,7 +1272,7 @@ def make_pm_labels(*, radius_steps: float | None = None,
             arrays["valid"][out_indices] = True
             metric["map_slot_count"] += int(map_slot.sum())
             metric["map_max_weight_count"] += int(np.count_nonzero(np.argmax(out_weights, axis=1) == 16))
-            if np.any(map_slot):
+            if base_targets is not None and np.any(map_slot):
                 metric_vectors["map_weight"].append(out_weights[map_slot, 16].astype(np.float64))
             entropy = -np.sum(np.where(out_weights > 0, out_weights * np.log(np.maximum(out_weights, 1e-300)), 0.0), axis=1)
             metric_vectors["exp_entropy"].append(np.exp(entropy))

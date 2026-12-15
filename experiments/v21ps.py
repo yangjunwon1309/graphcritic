@@ -1175,7 +1175,8 @@ def make_pm_labels(*, radius_steps: float | None = None,
             arrays["source_ids"][variant*n+block_rows, 1] = variant
             if not len(local_valid):
                 continue
-            candidate_mask = queried.in_E[local_valid] & (kappa_t * queried.dist16[local_valid] <= 5.0)
+            candidate_mask = queried.in_E[local_valid] & (
+                kappa_t * queried.dist16[local_valid] <= radius_limit)
             nearest_only = ~np.any(candidate_mask, axis=1)
             candidate_mask[nearest_only, 0] = True
             if np.any(nearest_only & ~queried.in_E[local_valid, 0]):

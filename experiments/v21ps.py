@@ -81,6 +81,9 @@ TMID_FLOW = TMID / "flow"
 TMID_EVAL = TMID / "eval"
 TMID_REPORT = ROOT / "docs/reports/v2.1pm_tmid.md"
 TMID_PROGRESS = ROOT / "docs/reports/v2.1pm_tmid_progress.md"
+TS0_EVAL = PS / "short_s0"
+TS0_REPORT = ROOT / "docs/reports/v2.1pm_ts0.md"
+TS0_PROGRESS = ROOT / "docs/reports/v2.1pm_ts0_progress.md"
 SEEDS = tuple(range(1000, 1050))
 E_STEPS = (25000, 50000, 75000, 100000)
 LABEL_BLOCK = 4096
@@ -150,10 +153,11 @@ SP_STAGES = ("SP_L_1", "SP_F_1", "SP_E_1_s1", "SP_E_1_s2", "SP_collect_2",
 TMID_STEPS = (50000, 100000, 150000, 200000, 250000, 300000)
 TMID_STAGES = ("TM_labels", "TM_flow",
                *(f"TM_E_{step}_s1" for step in TMID_STEPS), "TM_E_300000_s2", "TM_report")
+TS0_STAGES = ("TS_E_300000_s0", "TS_report")
 STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES, *AB_STAGES,
           *CX_STAGES, *CX2_STAGES, *LG_STAGES, *LR_ALL_STAGES, *LU_STAGES,
           *AUG_STAGES, *PP_STAGES, *PV_STAGES, *PVT_STAGES, *DF_STAGES, *SP_STAGES,
-          *TMID_STAGES)
+          *TMID_STAGES, *TS0_STAGES)
 
 sys.path[:0] = [str(ROOT), str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"),
                 str(ROOT / "third_party/fql"), str(ROOT / "experiments")]
@@ -209,6 +213,10 @@ def output_path(stage: str) -> Path:
         return TMID_EVAL / stage.removeprefix("TM_")
     if stage == "TM_report":
         return TMID_REPORT
+    if stage == "TS_E_300000_s0":
+        return TS0_EVAL / "E_300000_s0"
+    if stage == "TS_report":
+        return TS0_REPORT
     if stage.startswith("ON_collect_"):
         import v21gf_transport_online as online
         return online.collection_dir(int(stage.removeprefix("ON_collect_")))
@@ -437,6 +445,12 @@ def artifacts_exist(stage: str) -> bool:
     if stage == "TM_report":
         return TMID_REPORT.is_file() and TMID_PROGRESS.is_file() and \
             (TMID / "summary.json").is_file()
+    if stage == "TS_E_300000_s0":
+        directory = output_path(stage)
+        return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
+    if stage == "TS_report":
+        return TS0_REPORT.is_file() and TS0_PROGRESS.is_file() and \
+            (TS0_EVAL / "summary.json").is_file()
     if stage.startswith("ON_collect_"):
         directory = output_path(stage)
         return all((directory / f"{seed}.npz").is_file() for seed in
@@ -7768,6 +7782,22 @@ def append_tmid_progress(stage: str, result: dict):
     return {"stage": stage, "step": step, "seed_tag": seed_tag, "line": line}
 
 
+def append_ts0_progress(result: dict):
+    line = (f"- [TS_E_300000_s0, seeds 0–49] {result.get('successes', 0)}/50 "
+            f"(성공 길이 p50 {_fmt(result.get('success_length_p50'))})")
+    TS0_PROGRESS.parent.mkdir(parents=True, exist_ok=True)
+    existing = TS0_PROGRESS.read_text(encoding="utf-8") if TS0_PROGRESS.is_file() else ""
+    if "[TS_E_300000_s0," not in existing:
+        with TS0_PROGRESS.open("a", encoding="utf-8") as stream:
+            if not existing:
+                stream.write("# v2.1pm-ts0 평가 진행 기록\n\n")
+            stream.write(line + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+    print(line, flush=True)
+    return {"stage": "TS_E_300000_s0", "seed_start": 0, "seed_end": 49, "line": line}
+
+
 def generate_tmid_report():
     """Write the numeric-only v2.1pm-tmid summary from the prescribed artifacts."""
     import v21gf_transport_online as online
@@ -7951,6 +7981,134 @@ def generate_tmid_report():
         "evaluations": len(eval_records)}
 
 
+def generate_ts0_report():
+    """Write numeric-only results for the short-radius 300k seed-0 evaluation."""
+    flow_path = PM_LONG300_FLOW / "ema_300000.msgpack"
+    input_files = [Path.home() / ".robomimic/transport/mh/low_dim_v15.hdf5",
+        W_OUT / "constants.json", W_OUT / "pf_constants.json",
+        W_OUT / "gates/z_ranges.json", flow_path]
+    input_files.extend(W_OUT / "inverse" / f"seed_{index}.msgpack" for index in range(5))
+    input_files.extend(sorted(path for path in (W_OUT / "graph").rglob("*") if path.is_file()))
+    missing = [str(path) for path in input_files if not path.is_file()]
+    if missing:
+        raise FileNotFoundError("missing TS0 inputs: " + ", ".join(missing))
+
+    def file_record(path: Path):
+        return {"path": str(path), "resolved_path": str(path.resolve()),
+            "is_symlink": path.is_symlink(), "bytes": path.stat().st_size, "sha256": sha(path)}
+
+    input_manifest = [file_record(path) for path in input_files]
+    evaluation_directory = output_path("TS_E_300000_s0")
+    evaluation_summary = read_json(evaluation_directory / "summary.json")
+    episodes = _read_jsonl(evaluation_directory / "episodes.jsonl")
+    if len(episodes) != 50 or [int(item["seed"]) for item in episodes] != list(range(50)):
+        raise RuntimeError("TS_E_300000_s0 must contain exactly seeds 0–49")
+
+    decisions = [decision for episode in episodes for decision in episode.get("decisions", [])]
+    e_sizes = [int(decision["E_size"]) for decision in decisions]
+    coherence = [float(decision["coherence"]) for decision in decisions
+                 if decision.get("coherence") is not None]
+    sign_changes = [decision.get("gripper_sign_change_by_arm", [False, False])
+                    for decision in decisions]
+    sign_counts = [sum(bool(item[arm]) for item in sign_changes) for arm in (0, 1)]
+    empty_fraction = float(np.mean(np.asarray(e_sizes) == 0)) if e_sizes else None
+
+    progress_rows = []
+    for success in (True, False):
+        group = [episode for episode in episodes if bool(episode.get("success")) == success]
+        if not group:
+            continue
+        reached = [sum(bool(len(ep.get("progress_first_frame", [])) > index and
+                              ep["progress_first_frame"][index] is not None) for ep in group) / len(group)
+                   for index in range(5)]
+        progress_rows.append(("success" if success else "failure", len(group), reached))
+
+    lines = ["# DIRECT v2.1pm-ts0 — Transport MH 300 short-radius policy evaluation",
+        "", f"Date: {time.strftime('%Y-%m-%d')}",
+        "Branch: `quasi_develop`; root-only changes", "", "## 1. Inputs", "",
+        f"Input files recorded: {len(input_manifest)}; missing: {len(missing)}.", "",
+        "| Path | Bytes | SHA256 | Resolved path |", "|---|---:|---|---|"]
+    for item in input_manifest:
+        lines.append(f"| `{item['path']}` | {item['bytes']} | `{item['sha256']}` | "
+                     f"`{item['resolved_path']}` |")
+
+    successes = int(evaluation_summary.get("successes", 0))
+    success_p50 = evaluation_summary.get("success_length_p50")
+    lines.extend(("", "## 2. Evaluation", "",
+        "| Seed set | Successes | Successful episode length p50 (frames) |", "|---|---:|---:|",
+        f"| 0–49 (this evaluation) | {successes}/50 | {_fmt(success_p50)} |",
+        "| 1000–1049 (constant, long300) | 26/50 | 519 |",
+        "| 1050–1099 (constant, long300) | 24/50 | 497.5 |",
+        f"| 0–49 ∪ 1000–1049 | {successes + 26}/100 | — |",
+        f"| Three seed sets combined | {successes + 50}/150 | — |", "",
+        "## 3. Decision diagnostics", "",
+        "| Evaluation | Decisions | Empty E fraction | |E| p50 | Coherence p50 | Gripper sign changes arm 0 / arm 1 |",
+        "|---|---:|---:|---:|---:|---:|",
+        f"| TS_E_300000_s0 | {len(decisions)} | {_fmt(empty_fraction)} | "
+        f"{_fmt(np.median(e_sizes) if e_sizes else None)} | "
+        f"{_fmt(np.median(coherence) if coherence else None)} | {sign_counts[0]} / {sign_counts[1]} |",
+        "", "| Evaluation | Outcome | Episodes | Lid moved | Payload lifted | Payload delivered | Payload bin | Trash bin |",
+        "|---|---|---:|---:|---:|---:|---:|---:|"))
+    for outcome, count, reached in progress_rows:
+        lines.append(f"| TS_E_300000_s0 | {outcome} | {count} | "
+                     + " | ".join(_fmt(value) for value in reached) + " |")
+
+    stage_rows = []
+    for stage in TS0_STAGES:
+        record_path = result_path(stage)
+        if not record_path.is_file():
+            continue
+        record = read_json(record_path)
+        episode_rate = 50.0 / float(record["wall_time_seconds"]) if (
+            stage == "TS_E_300000_s0" and float(record.get("wall_time_seconds", 0)) > 0) else None
+        stage_rows.append((stage, record.get("exit_code"), record.get("MemoryMax"),
+            _fmt(record.get("wall_time_seconds")), record.get("W"),
+            record.get("max_process_tree_PSS_bytes"), record.get("max_process_tree_RSS_bytes"),
+            _fmt(episode_rate)))
+    lines.extend(("", "## 4. Stage resources and GPU records", "",
+        "| Stage | Exit | MemoryMax (B) | Wall (s) | W | Maximum PSS (B) | Maximum RSS (B) | Episodes/s |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|"))
+    lines.extend("| " + " | ".join("—" if value is None else str(value) for value in row) + " |"
+        for row in stage_rows)
+    nvidia_path = LOGS / "TS_E_300000_s0.nvidia-smi.txt"
+    jax_path = LOGS / "TS_E_300000_s0.jax-devices.txt"
+    nvidia_record = nvidia_path.read_text(encoding="utf-8").strip() if nvidia_path.is_file() else "—"
+    jax_record = jax_path.read_text(encoding="utf-8").strip() if jax_path.is_file() else "—"
+    devices = jax_record.replace("|", "/").replace("\n", " ")
+    lines.extend(("", "| GPU stage | nvidia-smi log | jax.devices log | Devices |",
+        "|---|---|---|---|",
+        f"| TS_E_300000_s0 | `{nvidia_path}` ({'recorded' if nvidia_record else 'empty/error'}) | "
+        f"`{jax_path}` | {devices} |", "", "## 5. Artifacts and commits", "",
+        f"- Evaluation: `{evaluation_directory}`",
+        f"- Progress: `{TS0_PROGRESS}`", f"- Summary: `{TS0_EVAL / 'summary.json'}`",
+        f"- Report: `{TS0_REPORT}`", "- Implementation: `experiments/v21ps.py`, `experiments/v21ps_run_all.sh`", ""))
+    commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline",
+        "origin/quasi_develop..HEAD"], text=True).splitlines()
+    lines.extend(f"- {commit}" for commit in commits)
+    lines.extend(("", "## push 명령", "", "Push was not performed.", "",
+        "```bash", "cd /home/url/graphcritic && git status -sb && git log --oneline origin/quasi_develop..HEAD && git push origin quasi_develop", "```"))
+    TS0_EVAL.mkdir(parents=True, exist_ok=True)
+    write_json(TS0_EVAL / "summary.json", {"inputs": input_manifest,
+        "evaluation": evaluation_summary, "decision_diagnostics": {
+            "decisions": len(decisions), "empty_E_fraction": empty_fraction,
+            "E_size_p50": float(np.median(e_sizes)) if e_sizes else None,
+            "coherence_p50": float(np.median(coherence)) if coherence else None,
+            "gripper_sign_changes_by_arm": sign_counts},
+        "progress_by_outcome": [{"outcome": outcome, "episodes": count,
+            "progress_fractions": reached} for outcome, count, reached in progress_rows],
+        "stage_resources": [dict(stage=stage, exit_code=exit_code, MemoryMax=memory,
+            wall_time_seconds=wall, W=workers, max_process_tree_PSS_bytes=pss,
+            max_process_tree_RSS_bytes=rss, episodes_per_second=rate)
+            for stage, exit_code, memory, wall, workers, pss, rss, rate in stage_rows],
+        "gpu_records": {"nvidia_smi_log": str(nvidia_path), "nvidia_smi_output": nvidia_record,
+            "jax_devices_log": str(jax_path), "jax_devices": jax_record}})
+    TS0_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    TS0_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"report": str(TS0_REPORT), "report_sha256": sha(TS0_REPORT),
+        "summary": str(TS0_EVAL / "summary.json"), "input_files": len(input_manifest),
+        "evaluations": 1}
+
+
 def _stage_dispatch(stage: str, workers: int):
     if stage == "PS_L":
         pf._enable_pd_x64()
@@ -7985,6 +8143,12 @@ def _stage_dispatch(stage: str, workers: int):
             record_candidate_diagnostics=True)
     if stage == "TM_report":
         return {"report": str(TMID_REPORT)}
+    if stage == "TS_E_300000_s0":
+        return run_ps(300000, workers, flow_dir=PM_LONG300_FLOW, eval_dir=TS0_EVAL,
+            stage_prefix="TS", eval_name="E_300000_s0", seed_ids=tuple(range(50)),
+            record_candidate_diagnostics=True)
+    if stage == "TS_report":
+        return {"report": str(TS0_REPORT)}
     if stage.startswith("ON_collect_"):
         return collect_pm_round(int(stage.rsplit("_", 1)[1]), workers)
     if stage.startswith("ON_graph_"):
@@ -8444,6 +8608,15 @@ def _run_cli_stage(stage: str):
             write_json(result_path(stage), record)
             generated = generate_tmid_report()
             record["result"]["generated"] = generated
+            write_json(result_path(stage), record)
+        elif stage == "TS_E_300000_s0":
+            record.setdefault("result", {})["progress"] = append_ts0_progress(result)
+            record["wall_time_seconds"] = float(time.perf_counter() - started)
+            write_json(result_path(stage), record)
+        elif stage == "TS_report":
+            generated = generate_ts0_report()
+            record["wall_time_seconds"] = float(time.perf_counter() - started)
+            record.setdefault("result", {})["generated"] = generated
             write_json(result_path(stage), record)
         print(json.dumps({k: record[k] for k in ("stage", "status", "exit_code", "MemoryMax",
             "W", "wall_time_seconds", "max_process_tree_PSS_bytes", "max_process_tree_RSS_bytes", "GPU")},

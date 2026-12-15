@@ -47,19 +47,22 @@ STAGES=(PS_L PS_F PS_E_25000 PS_E_50000 PS_E_75000 PS_E_100000 PS_report \
         SP_L_1 SP_F_1 SP_E_1_s1 SP_E_1_s2 SP_collect_2 SP_L_2 SP_F_2 \
         SP_E_2_s1 SP_E_2_s2 SP_base_s2_1 SP_base_s2_2 SP_report \
         TM_labels TM_flow TM_E_50000_s1 TM_E_100000_s1 TM_E_150000_s1 \
-        TM_E_200000_s1 TM_E_250000_s1 TM_E_300000_s1 TM_E_300000_s2 TM_report)
+        TM_E_200000_s1 TM_E_250000_s1 TM_E_300000_s1 TM_E_300000_s2 TM_report \
+        TS_E_300000_s0 TS_report)
 TMID_STAGES=(TM_labels TM_flow TM_E_50000_s1 TM_E_100000_s1 TM_E_150000_s1 \
              TM_E_200000_s1 TM_E_250000_s1 TM_E_300000_s1 TM_E_300000_s2 TM_report)
+TS0_STAGES=("${TMID_STAGES[@]}" TS_E_300000_s0 TS_report)
 
 cd "$ROOT"
 
 usage() {
-    echo "usage: $0 [--dry-run [--tmid] | --stage NAME | --tmid]"
+    echo "usage: $0 [--dry-run [--tmid|--ts0] | --stage NAME | --tmid | --ts0]"
 }
 
 DRY_RUN=0
 ONLY_STAGE=""
 ONLY_TMID=0
+ONLY_TS0=0
 while (($#)); do
     case "$1" in
         --dry-run) DRY_RUN=1 ;;
@@ -69,6 +72,7 @@ while (($#)); do
             ONLY_STAGE="$1"
             ;;
         --tmid) ONLY_TMID=1 ;;
+        --ts0) ONLY_TS0=1 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -76,8 +80,13 @@ while (($#)); do
 done
 
 if ((ONLY_TMID)); then
-    [[ -z "$ONLY_STAGE" ]] || { echo "--tmid cannot be combined with --stage" >&2; exit 2; }
+    [[ -z "$ONLY_STAGE" && $ONLY_TS0 -eq 0 ]] || { echo "--tmid cannot be combined with --stage/--ts0" >&2; exit 2; }
     STAGES=("${TMID_STAGES[@]}")
+fi
+
+if ((ONLY_TS0)); then
+    [[ -z "$ONLY_STAGE" && $ONLY_TMID -eq 0 ]] || { echo "--ts0 cannot be combined with --stage/--tmid" >&2; exit 2; }
+    STAGES=("${TS0_STAGES[@]}")
 fi
 
 if [[ -n "$ONLY_STAGE" ]]; then
@@ -602,6 +611,15 @@ artifact_present() {
                -f "$ROOT/docs/reports/v2.1pm_tmid_progress.md" && \
                -f "$PS_DIR/mid15/summary.json" ]]
             ;;
+        TS_E_300000_s0)
+            local directory="$PS_DIR/short_s0/E_300000_s0"
+            [[ -f "$directory/episodes.jsonl" && -f "$directory/summary.json" ]]
+            ;;
+        TS_report)
+            [[ -f "$ROOT/docs/reports/v2.1pm_ts0.md" && \
+               -f "$ROOT/docs/reports/v2.1pm_ts0_progress.md" && \
+               -f "$PS_DIR/short_s0/summary.json" ]]
+            ;;
         *) return 1 ;;
     esac
 }
@@ -622,6 +640,7 @@ prerequisites() {
             echo TM_E_50000_s1; echo TM_E_100000_s1; echo TM_E_150000_s1
             echo TM_E_200000_s1; echo TM_E_250000_s1; echo TM_E_300000_s1; echo TM_E_300000_s2
             ;;
+        TS_report) echo TS_E_300000_s0 ;;
         LG_F) echo PM_L ;;
         PS_F|PM_F) [[ "$1" == PS_F ]] && echo PS_L || echo PM_L ;;
         PS_E_*) echo PS_F ;;
@@ -770,7 +789,7 @@ tmid_memory_max_bytes() {
 
 workers_for() {
     local stage="$1" memory="$2"
-    if [[ "$stage" == TM_E_* ]]; then
+    if [[ "$stage" == TM_E_* || "$stage" == TS_E_* ]]; then
         # After the first TM evaluation exceeded its PSS limit at W=3, infer
         # Mw from its observed tree PSS and the v2.1rc M0 baseline. Recompute
         # W with that measured worker footprint for resumed TM evaluations.
@@ -829,7 +848,7 @@ flock -n 9 || { echo "another v21ps run_all process holds the lock" >&2; exit 73
 
 run_attempt() {
     local stage="$1" flag_retry="$2" memory workers timestamp log result rc
-    if [[ "$stage" == TM_* ]]; then
+    if [[ "$stage" == TM_* || "$stage" == TS_* ]]; then
         memory="$(tmid_memory_max_bytes)" || { echo "cannot read MemAvailable" >&2; return 70; }
     else
         memory="$(memory_max_bytes)" || { echo "cannot read MemAvailable" >&2; return 70; }
@@ -842,7 +861,8 @@ run_attempt() {
         mv "$result" "$LOGS/${stage}.result.previous.${timestamp}.json"
     fi
     echo "$stage: MemoryMax=$memory W=$workers log=$log"
-    if [[ "$stage" == TM_labels || "$stage" == TM_flow || "$stage" == TM_E_* ]]; then
+    if [[ "$stage" == TM_labels || "$stage" == TM_flow || "$stage" == TM_E_* || \
+          "$stage" == TS_E_* ]]; then
         local nvidia_log="$LOGS/${stage}.nvidia-smi.txt"
         local jax_log="$LOGS/${stage}.jax-devices.txt"
         if ! nvidia-smi >"$nvidia_log" 2>&1; then

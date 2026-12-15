@@ -8056,21 +8056,26 @@ def generate_ts0_report():
 
     stage_rows = []
     for stage in TS0_STAGES:
-        record_path = result_path(stage)
-        if not record_path.is_file():
-            continue
-        record = read_json(record_path)
-        episode_rate = 50.0 / float(record["wall_time_seconds"]) if (
-            stage == "TS_E_300000_s0" and float(record.get("wall_time_seconds", 0)) > 0) else None
-        stage_rows.append((stage, record.get("exit_code"), record.get("MemoryMax"),
-            _fmt(record.get("wall_time_seconds")), record.get("W"),
-            record.get("max_process_tree_PSS_bytes"), record.get("max_process_tree_RSS_bytes"),
-            _fmt(episode_rate)))
+        prior_records = sorted(LOGS.glob(f"{stage}.result.previous.*.json"))
+        record_paths = [(f"{stage} previous {index}", path)
+                        for index, path in enumerate(prior_records, 1)]
+        current_path = result_path(stage)
+        if current_path.is_file():
+            record_paths.append((stage, current_path))
+        for stage_label, record_path in record_paths:
+            record = read_json(record_path)
+            episode_rate = 50.0 / float(record["wall_time_seconds"]) if (
+                stage == "TS_E_300000_s0" and float(record.get("wall_time_seconds", 0)) > 0) else None
+            stage_rows.append((stage_label, record.get("exit_code"), record.get("MemoryMax"),
+                record.get("wall_time_seconds"), record.get("W"),
+                record.get("max_process_tree_PSS_bytes"), record.get("max_process_tree_RSS_bytes"),
+                episode_rate))
     lines.extend(("", "## 4. Stage resources and GPU records", "",
         "| Stage | Exit | MemoryMax (B) | Wall (s) | W | Maximum PSS (B) | Maximum RSS (B) | Episodes/s |",
         "|---|---:|---:|---:|---:|---:|---:|---:|"))
-    lines.extend("| " + " | ".join("—" if value is None else str(value) for value in row) + " |"
-        for row in stage_rows)
+    for stage, exit_code, memory, wall, workers, pss, rss, episode_rate in stage_rows:
+        lines.append(f"| {stage} | {exit_code} | {memory} | {_fmt(wall)} | {workers} | "
+                     f"{pss} | {rss} | {_fmt(episode_rate)} |")
     nvidia_path = LOGS / "TS_E_300000_s0.nvidia-smi.txt"
     jax_path = LOGS / "TS_E_300000_s0.jax-devices.txt"
     nvidia_record = nvidia_path.read_text(encoding="utf-8").strip() if nvidia_path.is_file() else "—"

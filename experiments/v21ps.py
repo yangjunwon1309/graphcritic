@@ -1272,13 +1272,13 @@ def make_pm_labels(*, radius_steps: float | None = None,
             arrays["valid"][out_indices] = True
             metric["map_slot_count"] += int(map_slot.sum())
             metric["map_max_weight_count"] += int(np.count_nonzero(np.argmax(out_weights, axis=1) == 16))
-            if base_targets is not None and np.any(map_slot):
+            if np.any(map_slot):
                 metric_vectors["map_weight"].append(out_weights[map_slot, 16].astype(np.float64))
             entropy = -np.sum(np.where(out_weights > 0, out_weights * np.log(np.maximum(out_weights, 1e-300)), 0.0), axis=1)
             metric_vectors["exp_entropy"].append(np.exp(entropy))
             min_node_energy = np.min(e_node, axis=1)
             metric_vectors["map_energy_gap"].append(e_map_raw - min_node_energy)
-            if np.any(map_slot):
+            if base_targets is not None and np.any(map_slot):
                 baseline = np.asarray(base_targets[out_indices[map_slot]], dtype=np.float64)
                 map_target_max_diff[variant] = max(map_target_max_diff[variant],
                     float(np.max(np.abs(baseline - target[map_slot]))) if baseline.size else 0.0)

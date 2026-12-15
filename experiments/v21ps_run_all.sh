@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-ROOT=/home/yjw/graphcritic
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PY="$ROOT/.pixi/envs/bench/bin/python"
 DRIVER="$ROOT/experiments/v21ps.py"
 PS_DIR="$ROOT/outputs/robomimic/v21pf/transport_mh300/ps"
@@ -45,16 +45,21 @@ STAGES=(PS_L PS_F PS_E_25000 PS_E_50000 PS_E_75000 PS_E_100000 PS_report \
         PV_E_2_s1 PV_E_2_s2 PV_report PVT_p1_s1 PVT_p1_s2 PVT_p2_s1 PVT_p2_s2 PVT_report \
         DF_diag DF_report \
         SP_L_1 SP_F_1 SP_E_1_s1 SP_E_1_s2 SP_collect_2 SP_L_2 SP_F_2 \
-        SP_E_2_s1 SP_E_2_s2 SP_base_s2_1 SP_base_s2_2 SP_report)
+        SP_E_2_s1 SP_E_2_s2 SP_base_s2_1 SP_base_s2_2 SP_report \
+        TM_labels TM_flow TM_E_50000_s1 TM_E_100000_s1 TM_E_150000_s1 \
+        TM_E_200000_s1 TM_E_250000_s1 TM_E_300000_s1 TM_E_300000_s2 TM_report)
+TMID_STAGES=(TM_labels TM_flow TM_E_50000_s1 TM_E_100000_s1 TM_E_150000_s1 \
+             TM_E_200000_s1 TM_E_250000_s1 TM_E_300000_s1 TM_E_300000_s2 TM_report)
 
 cd "$ROOT"
 
 usage() {
-    echo "usage: $0 [--dry-run | --stage NAME]"
+    echo "usage: $0 [--dry-run [--tmid] | --stage NAME | --tmid]"
 }
 
 DRY_RUN=0
 ONLY_STAGE=""
+ONLY_TMID=0
 while (($#)); do
     case "$1" in
         --dry-run) DRY_RUN=1 ;;
@@ -63,11 +68,17 @@ while (($#)); do
             (($#)) || { usage >&2; exit 2; }
             ONLY_STAGE="$1"
             ;;
+        --tmid) ONLY_TMID=1 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
     shift
 done
+
+if ((ONLY_TMID)); then
+    [[ -z "$ONLY_STAGE" ]] || { echo "--tmid cannot be combined with --stage" >&2; exit 2; }
+    STAGES=("${TMID_STAGES[@]}")
+fi
 
 if [[ -n "$ONLY_STAGE" ]]; then
     found=0
@@ -567,6 +578,30 @@ artifact_present() {
             ;;
         SP_report) [[ -f "$ROOT/docs/reports/v2.1pm_sp.md" && \
                       -f "$ROOT/docs/reports/v2.1pm_sp_progress.md" ]] ;;
+        TM_labels)
+            local directory="$PS_DIR/mid15/labels_mix"
+            [[ -f "$directory/summary.json" && -f "$directory/states.npy" && \
+               -f "$directory/zhat.npy" && -f "$directory/mprev.npy" && \
+               -f "$directory/valid.npy" && -f "$directory/source_ids.npy" && \
+               -f "$directory/goals.npy" && -f "$directory/weights.npy" && \
+               -f "$directory/energy.npy" ]]
+            ;;
+        TM_flow)
+            local directory="$PS_DIR/mid15/flow"
+            [[ -f "$directory/summary.json" && -f "$directory/training_state.msgpack" && \
+               -f "$directory/ema_50000.msgpack" && -f "$directory/ema_100000.msgpack" && \
+               -f "$directory/ema_150000.msgpack" && -f "$directory/ema_200000.msgpack" && \
+               -f "$directory/ema_250000.msgpack" && -f "$directory/ema_300000.msgpack" ]]
+            ;;
+        TM_E_*)
+            local directory="$PS_DIR/mid15/eval/${stage#TM_}"
+            [[ -f "$directory/episodes.jsonl" && -f "$directory/summary.json" ]]
+            ;;
+        TM_report)
+            [[ -f "$ROOT/docs/reports/v2.1pm_tmid.md" && \
+               -f "$ROOT/docs/reports/v2.1pm_tmid_progress.md" && \
+               -f "$PS_DIR/mid15/summary.json" ]]
+            ;;
         *) return 1 ;;
     esac
 }
@@ -580,6 +615,13 @@ is_completed() {
 
 prerequisites() {
     case "$1" in
+        TM_flow) echo TM_labels ;;
+        TM_E_*) echo TM_flow ;;
+        TM_report)
+            echo TM_labels; echo TM_flow
+            echo TM_E_50000_s1; echo TM_E_100000_s1; echo TM_E_150000_s1
+            echo TM_E_200000_s1; echo TM_E_250000_s1; echo TM_E_300000_s1; echo TM_E_300000_s2
+            ;;
         LG_F) echo PM_L ;;
         PS_F|PM_F) [[ "$1" == PS_F ]] && echo PS_L || echo PM_L ;;
         PS_E_*) echo PS_F ;;
@@ -715,8 +757,25 @@ memory_max_bytes() {
     echo $((available_kb * 1024 * 4 / 5))
 }
 
+tmid_memory_max_bytes() {
+    local available_kb available_bytes cap_bytes
+    available_kb="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+    [[ "$available_kb" =~ ^[0-9]+$ ]] || return 1
+    available_bytes=$((available_kb * 1024))
+    cap_bytes=$((available_bytes * 2 / 5))
+    local maximum=$((12 * 1024 * 1024 * 1024))
+    ((cap_bytes > maximum)) && cap_bytes=$maximum
+    echo "$cap_bytes"
+}
+
 workers_for() {
     local stage="$1" memory="$2"
+    if [[ "$stage" == TM_E_* ]]; then
+        # v2.1rc measured the largest worker baseline on Square WO: M0=910671872 B,
+        # Mw=756238336 B. Keep the same conservative PSS-based worker rule.
+        awk -v m="$memory" 'BEGIN {w=int((0.8*m-910671872-300000000)/756238336); if(w<1)w=1; if(w>6)w=6; print w}'
+        return
+    fi
     if [[ "$stage" == PS_E_* || "$stage" == PM_E_* || "$stage" == ON_collect_* || \
           "$stage" == ON_E4 || "$stage" == ON2_collect_* || "$stage" == ON2_E4 || \
           "$stage" == ON2_E1 || "$stage" == ON2_E2 || "$stage" == ON2_E3 || \
@@ -769,7 +828,11 @@ flock -n 9 || { echo "another v21ps run_all process holds the lock" >&2; exit 73
 
 run_attempt() {
     local stage="$1" flag_retry="$2" memory workers timestamp log result rc
-    memory="$(memory_max_bytes)" || { echo "cannot read MemAvailable" >&2; return 70; }
+    if [[ "$stage" == TM_* ]]; then
+        memory="$(tmid_memory_max_bytes)" || { echo "cannot read MemAvailable" >&2; return 70; }
+    else
+        memory="$(memory_max_bytes)" || { echo "cannot read MemAvailable" >&2; return 70; }
+    fi
     workers="$(workers_for "$stage" "$memory")"
     timestamp="$(date +%Y%m%d%H%M%S)"
     log="$LOGS/${stage}.attempt.${timestamp}.log"
@@ -778,7 +841,23 @@ run_attempt() {
         mv "$result" "$LOGS/${stage}.result.previous.${timestamp}.json"
     fi
     echo "$stage: MemoryMax=$memory W=$workers log=$log"
-    if [[ "$stage" == PM_L || "$stage" == PM_F || "$stage" == PM_E_* || \
+    if [[ "$stage" == TM_labels || "$stage" == TM_flow || "$stage" == TM_E_* ]]; then
+        local nvidia_log="$LOGS/${stage}.nvidia-smi.txt"
+        local jax_log="$LOGS/${stage}.jax-devices.txt"
+        if ! nvidia-smi >"$nvidia_log" 2>&1; then
+            echo "[$stage] nvidia-smi failed; see $nvidia_log (continuing to JAX device check)" | tee -a "$log"
+        fi
+        if ! XLA_PYTHON_CLIENT_PREALLOCATE=false "$PY" -c 'import jax; print(jax.devices())' >"$jax_log" 2>&1; then
+            cat "$jax_log" >&2
+            echo "[$stage] jax.devices() failed; stopping" >&2
+            return 76
+        fi
+        if ! grep -Eiq 'cuda|gpu' "$jax_log"; then
+            echo "[$stage] no CUDA device in jax.devices(); stopping" | tee -a "$log" >&2
+            return 76
+        fi
+        echo "[$stage] JAX devices: $(tr '\n' ' ' <"$jax_log")" | tee -a "$log"
+    elif [[ "$stage" == PM_L || "$stage" == PM_F || "$stage" == PM_E_* || \
           "$stage" == ON_collect_* || "$stage" == ON_L_* || "$stage" == ON_F_* || "$stage" == ON_E4 || \
           "$stage" == ON2_collect_* || "$stage" == ON2_L_* || "$stage" == ON2_F_* || \
           "$stage" == ON2_E4 || "$stage" == ON2_E1 || "$stage" == ON2_E2 || "$stage" == ON2_E3 || \

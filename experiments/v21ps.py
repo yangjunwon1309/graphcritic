@@ -75,6 +75,12 @@ PM_FEAS_DIAG_REPORT = ROOT / "docs/reports/v2.1pm_feas_diag.md"
 PM_SP = PS / "sp"
 PM_SP_REPORT = ROOT / "docs/reports/v2.1pm_sp.md"
 PM_SP_PROGRESS = ROOT / "docs/reports/v2.1pm_sp_progress.md"
+TMID = PS / "mid15"
+TMID_LABELS = TMID / "labels_mix"
+TMID_FLOW = TMID / "flow"
+TMID_EVAL = TMID / "eval"
+TMID_REPORT = ROOT / "docs/reports/v2.1pm_tmid.md"
+TMID_PROGRESS = ROOT / "docs/reports/v2.1pm_tmid_progress.md"
 SEEDS = tuple(range(1000, 1050))
 E_STEPS = (25000, 50000, 75000, 100000)
 LABEL_BLOCK = 4096
@@ -141,9 +147,13 @@ DF_STAGES = ("DF_diag", "DF_report")
 SP_STAGES = ("SP_L_1", "SP_F_1", "SP_E_1_s1", "SP_E_1_s2", "SP_collect_2",
              "SP_L_2", "SP_F_2", "SP_E_2_s1", "SP_E_2_s2",
              "SP_base_s2_1", "SP_base_s2_2", "SP_report")
+TMID_STEPS = (50000, 100000, 150000, 200000, 250000, 300000)
+TMID_STAGES = ("TM_labels", "TM_flow",
+               *(f"TM_E_{step}_s1" for step in TMID_STEPS), "TM_E_300000_s2", "TM_report")
 STAGES = (*PS_STAGES, *PM_STAGES, *ON_STAGES, *ON2_STAGES, *AB_STAGES,
           *CX_STAGES, *CX2_STAGES, *LG_STAGES, *LR_ALL_STAGES, *LU_STAGES,
-          *AUG_STAGES, *PP_STAGES, *PV_STAGES, *PVT_STAGES, *DF_STAGES, *SP_STAGES)
+          *AUG_STAGES, *PP_STAGES, *PV_STAGES, *PVT_STAGES, *DF_STAGES, *SP_STAGES,
+          *TMID_STAGES)
 
 sys.path[:0] = [str(ROOT), str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"),
                 str(ROOT / "third_party/fql"), str(ROOT / "experiments")]
@@ -191,6 +201,14 @@ def output_path(stage: str) -> Path:
         return PM_EVAL / stage.removeprefix("PM_")
     if stage == "PM_report":
         return PM_REPORT
+    if stage == "TM_labels":
+        return TMID_LABELS
+    if stage == "TM_flow":
+        return TMID_FLOW
+    if stage.startswith("TM_E_"):
+        return TMID_EVAL / stage.removeprefix("TM_")
+    if stage == "TM_report":
+        return TMID_REPORT
     if stage.startswith("ON_collect_"):
         import v21gf_transport_online as online
         return online.collection_dir(int(stage.removeprefix("ON_collect_")))
@@ -406,6 +424,19 @@ def artifacts_exist(stage: str) -> bool:
         return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
     if stage == "PM_report":
         return PM_REPORT.is_file()
+    if stage == "TM_labels":
+        return all((TMID_LABELS / f"{name}.npy").is_file() for name in
+                   ("states", "zhat", "mprev", "valid", "source_ids", "goals", "weights", "energy")) and \
+            (TMID_LABELS / "summary.json").is_file()
+    if stage == "TM_flow":
+        return all((TMID_FLOW / f"ema_{step}.msgpack").is_file() for step in TMID_STEPS) and \
+            (TMID_FLOW / "training_state.msgpack").is_file() and (TMID_FLOW / "summary.json").is_file()
+    if stage.startswith("TM_E_"):
+        directory = output_path(stage)
+        return (directory / "episodes.jsonl").is_file() and (directory / "summary.json").is_file()
+    if stage == "TM_report":
+        return TMID_REPORT.is_file() and TMID_PROGRESS.is_file() and \
+            (TMID / "summary.json").is_file()
     if stage.startswith("ON_collect_"):
         directory = output_path(stage)
         return all((directory / f"{seed}.npz").is_file() for seed in
@@ -985,7 +1016,8 @@ def make_ps_labels():
     return summary
 
 
-def make_pm_labels():
+def make_pm_labels(*, radius_steps: float | None = None,
+                   output_directory: Path | None = None):
     """Build the unified node/MAP energy targets without touching PS labels."""
     started = time.perf_counter()
     transport, data = _load_label_inputs()
@@ -1001,6 +1033,10 @@ def make_pm_labels():
     eps = float(pf_constants["epsilon"])
     k_use = int(pf_constants["K"])
     sigma = float(pf_constants.get("centering_sigma", pf.PD_SIGMA))
+    radius_limit = 5.0 if radius_steps is None else float(radius_steps)
+    if not np.isfinite(radius_limit) or radius_limit <= 0:
+        raise ValueError(f"radius_steps must be finite and positive, got {radius_steps}")
+    label_dir = Path(output_directory) if output_directory is not None else PM_LABELS
     folder = data.graph_dir(0)
     observations, raw_s, normalized, phase, offsets = [
         data.array(folder, key) for key in ("observations", "raw_s", "normalized", "phase", "offsets")]
@@ -1009,23 +1045,23 @@ def make_pm_labels():
     if len(table) != len(table.cand_index):
         raise RuntimeError("candidate table length mismatch")
     out_n = 3 * n
-    PM_LABELS.mkdir(parents=True, exist_ok=True)
+    label_dir.mkdir(parents=True, exist_ok=True)
     arrays = {
-        "states": np.lib.format.open_memmap(PM_LABELS / "states.npy", mode="w+",
+        "states": np.lib.format.open_memmap(label_dir / "states.npy", mode="w+",
                                              dtype="float32", shape=(out_n, 119)),
-        "zhat": np.lib.format.open_memmap(PM_LABELS / "zhat.npy", mode="w+",
+        "zhat": np.lib.format.open_memmap(label_dir / "zhat.npy", mode="w+",
                                            dtype="float32", shape=(out_n, 16)),
-        "mprev": np.lib.format.open_memmap(PM_LABELS / "mprev.npy", mode="w+",
+        "mprev": np.lib.format.open_memmap(label_dir / "mprev.npy", mode="w+",
                                             dtype="uint8", shape=(out_n,)),
-        "valid": np.lib.format.open_memmap(PM_LABELS / "valid.npy", mode="w+",
+        "valid": np.lib.format.open_memmap(label_dir / "valid.npy", mode="w+",
                                             dtype="bool", shape=(out_n,)),
-        "source_ids": np.lib.format.open_memmap(PM_LABELS / "source_ids.npy", mode="w+",
+        "source_ids": np.lib.format.open_memmap(label_dir / "source_ids.npy", mode="w+",
                                                  dtype="int32", shape=(out_n, 2)),
-        "goals": np.lib.format.open_memmap(PM_LABELS / "goals.npy", mode="w+",
+        "goals": np.lib.format.open_memmap(label_dir / "goals.npy", mode="w+",
                                             dtype="float32", shape=(out_n, 17, 16)),
-        "weights": np.lib.format.open_memmap(PM_LABELS / "weights.npy", mode="w+",
+        "weights": np.lib.format.open_memmap(label_dir / "weights.npy", mode="w+",
                                               dtype="float32", shape=(out_n, 17)),
-        "energy": np.lib.format.open_memmap(PM_LABELS / "energy.npy", mode="w+",
+        "energy": np.lib.format.open_memmap(label_dir / "energy.npy", mode="w+",
                                              dtype="float32", shape=(out_n, 17)),
     }
     for name, value in arrays.items():
@@ -1048,6 +1084,64 @@ def make_pm_labels():
     total_query_seconds = total_goal_seconds = total_solver_seconds = total_energy_seconds = 0.0
     base_targets = np.load(LABELS / "targets.npy", mmap_mode="r", allow_pickle=False)
     map_target_max_diff = [0.0, 0.0, 0.0]
+    radius_compare = None
+    if radius_steps is not None:
+        short_weights = np.load(PM_LABELS / "weights.npy", mmap_mode="r", allow_pickle=False)
+        short_energy = np.load(PM_LABELS / "energy.npy", mmap_mode="r", allow_pickle=False)
+        short_valid = np.load(PM_LABELS / "valid.npy", mmap_mode="r", allow_pickle=False)
+        radius_compare = {
+            "short": {"valid_count": 0, "nearest_replacement_count": 0,
+                "candidate_count": [], "map_weight": [], "kappa_d_argmax": [],
+                "c_gain": [], "other_demo_mass": [], "position_norm_arm0": [],
+                "rotation_norm_arm0": [], "position_norm_arm1": [],
+                "rotation_norm_arm1": []},
+            "mid15": {"valid_count": 0, "nearest_replacement_count": 0,
+                "candidate_count": [], "map_weight": [], "kappa_d_argmax": [],
+                "c_gain": [], "other_demo_mass": [], "position_norm_arm0": [],
+                "rotation_norm_arm0": [], "position_norm_arm1": [],
+                "rotation_norm_arm1": []},
+        }
+        candidate_position_by_row = np.full(n, -1, dtype=np.int64)
+        candidate_position_by_row[np.asarray(table.cand_index, dtype=np.int64)] = np.arange(len(table))
+        self_successor_cost = np.full(n, np.nan, dtype=np.float64)
+        has_candidate = candidate_position_by_row >= 0
+        self_successor_cost[has_candidate] = np.asarray(table.cand_C_succ)[
+            candidate_position_by_row[has_candidate]]
+        mu_z = np.asarray(stats["mu_z"], dtype=np.float64)
+        sigma_z = np.asarray(stats["sigma_z"], dtype=np.float64)
+
+    def add_radius_metrics(bucket, *, valid_rows, nearest_only, candidate_mask,
+                           best_slot, distances, lam64, target_costs, query_demo,
+                           candidate_demos, map_weights, self_cost, target_raw):
+        bucket["valid_count"] += int(len(valid_rows))
+        bucket["nearest_replacement_count"] += int(np.count_nonzero(nearest_only))
+        bucket["candidate_count"].append(candidate_mask.sum(axis=1).astype(np.float64))
+        if np.any(np.isfinite(map_weights)):
+            bucket["map_weight"].append(map_weights[np.isfinite(map_weights)].astype(np.float64))
+        idx = np.arange(len(best_slot))
+        selected_distance = distances[idx, np.minimum(best_slot, 15)].copy()
+        is_map = best_slot == 16
+        if np.any(is_map):
+            selected_distance[is_map] = np.einsum(
+                "bi,bi->b", lam64[is_map], distances[is_map], optimize=True)
+        bucket["kappa_d_argmax"].append(kappa_t * selected_distance)
+        selected_cost = target_costs[idx, np.minimum(best_slot, 15)].copy()
+        if np.any(is_map):
+            selected_cost[is_map] = np.einsum(
+                "bi,bi->b", lam64[is_map], target_costs[is_map], optimize=True)
+        valid_self = np.isfinite(self_cost)
+        if np.any(valid_self):
+            bucket["c_gain"].append(self_cost[valid_self] - selected_cost[valid_self])
+        selected_other = candidate_demos != query_demo[:, None]
+        other_mass = selected_other[idx, np.minimum(best_slot, 15)].astype(np.float64)
+        if np.any(is_map):
+            other_mass[is_map] = np.sum(lam64[is_map] * selected_other[is_map], axis=1)
+        bucket["other_demo_mass"].append(other_mass)
+        for arm, base in ((0, 0), (1, 8)):
+            bucket[f"position_norm_arm{arm}"].append(
+                np.linalg.norm(target_raw[:, base:base + 3], axis=1))
+            bucket[f"rotation_norm_arm{arm}"].append(
+                np.linalg.norm(target_raw[:, base + 3:base + 6], axis=1))
 
     for variant, rng in enumerate(rngs):
         variant_started = time.perf_counter()
@@ -1187,6 +1281,20 @@ def make_pm_labels():
                 baseline = np.asarray(base_targets[out_indices[map_slot]], dtype=np.float64)
                 map_target_max_diff[variant] = max(map_target_max_diff[variant],
                     float(np.max(np.abs(baseline - target[map_slot]))) if baseline.size else 0.0)
+            if radius_compare is not None and variant == 0:
+                best_slot = np.argmax(out_weights, axis=1)
+                target_costs = np.asarray(table.cand_C_succ[candidate_positions], dtype=np.float64)
+                candidate_demos = np.searchsorted(
+                    offsets_array, table.cand_index[candidate_positions], side="right") - 1
+                target_raw = target * sigma_z + mu_z
+                add_radius_metrics(radius_compare["mid15"], valid_rows=valid_global,
+                    nearest_only=nearest_only, candidate_mask=candidate_mask,
+                    best_slot=best_slot,
+                    distances=np.asarray(queried.dist16[local_valid], dtype=np.float64),
+                    lam64=lam64, target_costs=target_costs,
+                    query_demo=episode_id[valid_global], candidate_demos=candidate_demos,
+                    map_weights=np.where(map_slot, out_weights[:, 16], np.nan),
+                    self_cost=self_successor_cost[valid_global], target_raw=target_raw)
             rows_written[variant] += len(local_valid)
         arrays["states"].flush()
         arrays["zhat"].flush()
@@ -1215,19 +1323,50 @@ def make_pm_labels():
         print(f"PM_L variant={variant} valid={valid_count}/{n} map_slot={metric['map_slot_count']} "
               f"solver_fallback={metric['solver_fallback_count']}", flush=True)
 
-    hashes = {name: sha(PM_LABELS / f"{name}.npy") for name in
+    hashes = {name: sha(label_dir / f"{name}.npy") for name in
               ("states", "zhat", "mprev", "valid", "source_ids", "goals", "weights", "energy")}
     summary = {"rows_per_variant": int(n), "stored_rows": int(out_n), "valid_by_variant": rows_written,
         "variants": variants,
         "seconds_by_operation": {"query": total_query_seconds, "goal": total_goal_seconds,
                                  "solve_pd": total_solver_seconds, "energy": total_energy_seconds},
         "seconds": time.perf_counter() - started, "array_sha256": hashes,
-        "array_paths": {name: str(PM_LABELS / f"{name}.npy") for name in
+        "array_paths": {name: str(label_dir / f"{name}.npy") for name in
                         ("states", "zhat", "mprev", "valid", "source_ids", "goals", "weights", "energy")},
         "source_ids_semantics": ["graph_row_i", "variant_v"],
         "flow_condition_dim": FLOW_STATE_DIM, "goal_dim": FLOW_GOAL_DIM,
         "devices": [str(d) for d in __import__("jax").devices()]}
-    write_json(PM_LABELS / "summary.json", summary)
+    if radius_compare is not None:
+        def describe_radius_bucket(bucket):
+            def joined(name):
+                return np.concatenate(bucket[name]) if bucket[name] else np.empty(0, dtype=np.float64)
+            def p50_p90(values):
+                return [float(x) for x in np.percentile(values, [50, 90])] if len(values) else [None, None]
+            valid_count = int(bucket["valid_count"])
+            gains = joined("c_gain")
+            return {
+                "valid_count": valid_count,
+                "valid_fraction": valid_count / n if n else None,
+                "nearest_replacement_count": int(bucket["nearest_replacement_count"]),
+                "nearest_replacement_fraction": (bucket["nearest_replacement_count"] / valid_count
+                    if valid_count else None),
+                "candidate_count_p50": (float(np.percentile(joined("candidate_count"), 50))
+                    if len(joined("candidate_count")) else None),
+                "map_slot_fraction": (len(joined("map_weight")) / valid_count if valid_count else None),
+                "w_MAP_p50": (float(np.percentile(joined("map_weight"), 50))
+                    if len(joined("map_weight")) else None),
+                "kappa_d_argmax_p50_p90": p50_p90(joined("kappa_d_argmax")),
+                "C_gain_p50_p90": p50_p90(gains),
+                "C_gain_positive_fraction": (float(np.mean(gains > 0)) if len(gains) else None),
+                "different_demo_target_fraction": (float(np.mean(joined("other_demo_mass")))
+                    if len(joined("other_demo_mass")) else None),
+                "weighted_average_target_raw_norm_p50_p90": {
+                    name: p50_p90(joined(name)) for name in
+                    ("position_norm_arm0", "rotation_norm_arm0", "position_norm_arm1", "rotation_norm_arm1")},
+            }
+        summary["radius_steps"] = float(radius_limit)
+        summary["short_vs_mid15_variant0"] = {
+            name: describe_radius_bucket(bucket) for name, bucket in radius_compare.items()}
+    write_json(label_dir / "summary.json", summary)
     return summary
 
 
@@ -1497,7 +1636,8 @@ def train_pm():
     return result
 
 
-def train_pm_long():
+def train_pm_long(*, label_directory: Path = PM_LABELS,
+                  flow_directory: Path = PM_LONG300_FLOW, stage_name: str = "LG_F"):
     """Train the unified-energy flow from scratch for 300k offline steps."""
     import jax
     import jax.numpy as jnp
@@ -1507,12 +1647,15 @@ def train_pm_long():
     total_steps = 300000
     checkpoint_steps = 50000
     started = time.perf_counter()
-    states = np.load(PM_LABELS / "states.npy", mmap_mode="r", allow_pickle=False)
-    zhat = np.load(PM_LABELS / "zhat.npy", mmap_mode="r", allow_pickle=False)
-    mprev = np.load(PM_LABELS / "mprev.npy", mmap_mode="r", allow_pickle=False)
-    goals = np.load(PM_LABELS / "goals.npy", mmap_mode="r", allow_pickle=False)
-    weights = np.load(PM_LABELS / "weights.npy", mmap_mode="r", allow_pickle=False)
-    valid = np.load(PM_LABELS / "valid.npy", mmap_mode="r", allow_pickle=False)
+    label_directory = Path(label_directory)
+    flow_directory = Path(flow_directory)
+    flow_directory.mkdir(parents=True, exist_ok=True)
+    states = np.load(label_directory / "states.npy", mmap_mode="r", allow_pickle=False)
+    zhat = np.load(label_directory / "zhat.npy", mmap_mode="r", allow_pickle=False)
+    mprev = np.load(label_directory / "mprev.npy", mmap_mode="r", allow_pickle=False)
+    goals = np.load(label_directory / "goals.npy", mmap_mode="r", allow_pickle=False)
+    weights = np.load(label_directory / "weights.npy", mmap_mode="r", allow_pickle=False)
+    valid = np.load(label_directory / "valid.npy", mmap_mode="r", allow_pickle=False)
     rows = np.flatnonzero(valid)
     model, params = _flow_model()
     optimizer = optax.scale_by_adam()
@@ -1563,21 +1706,22 @@ def train_pm_long():
         if completed_steps % 5000 == 0:
             mse = float(loss)
             mse_history.append({"step": completed_steps, "mse": mse})
-            print(f"LG_F step={completed_steps}/{total_steps} mse={mse:.8g}", flush=True)
+            print(f"{stage_name} step={completed_steps}/{total_steps} mse={mse:.8g}", flush=True)
         if completed_steps % checkpoint_steps == 0:
-            path = PM_LONG300_FLOW / f"ema_{completed_steps}.msgpack"
+            path = flow_directory / f"ema_{completed_steps}.msgpack"
             checkpoints[str(completed_steps)] = _save_tree(path, ema)
-    _save_tree(PM_LONG300_FLOW / "training_state.msgpack", (params, ema, opt_state, key))
+    _save_tree(flow_directory / "training_state.msgpack", (params, ema, opt_state, key))
     result = {"steps": total_steps, "training_rows": int(len(rows)),
         "seconds": time.perf_counter() - started, "mse_every_5000": mse_history,
         "checkpoints": checkpoints,
-        "training_state_sha256": sha(PM_LONG300_FLOW / "training_state.msgpack"),
+        "training_state_sha256": sha(flow_directory / "training_state.msgpack"),
+        "label_directory": str(label_directory), "flow_directory": str(flow_directory),
         "sampled_map_slot_fraction": map_slots_sampled / sampled_slots if sampled_slots else None,
         "sampled_map_slots": map_slots_sampled, "sampled_target_slots": sampled_slots,
         "xla_gpu_deterministic_ops": os.environ.get("XLA_FLAGS") == "--xla_gpu_deterministic_ops=true",
         "xla_deterministic_flag_retry": os.environ.get("V21PS_DETERMINISTIC_FLAG_RETRIED") == "1",
         "xla_flags": os.environ.get("XLA_FLAGS"), "devices": [str(d) for d in jax.devices()]}
-    write_json(PM_LONG300_FLOW / "summary.json", result)
+    write_json(flow_directory / "summary.json", result)
     return result
 
 
@@ -1747,7 +1891,8 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
            eval_name: str | None = None, collection_output_dir: Path | None = None,
            seed_ids: tuple[int, ...] | None = None,
            eval_output_directory: Path | None = None, flow_samples: int = 1,
-           flow_select: str = "medoid", noise_scale: float = 1.0):
+           flow_select: str = "medoid", noise_scale: float = 1.0,
+           record_candidate_diagnostics: bool = False):
     import v21gf_transport_data as data
     import v21gf_transport_online as online
     import v21gf_transport_learning as inverse_learning
@@ -1777,6 +1922,20 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
         raise RuntimeError(f"unexpected seed in {episode_path}")
     remaining = sorted(set(seeds) - {int(episode["seed"]) for episode in episodes})
     stats = read_json(W_OUT / "constants.json")
+    candidate_diagnostic = None
+    if record_candidate_diagnostics:
+        import v21gf_transport as transport
+        from v21gf_candidates import query_candidates
+        from v21gf_task import raw_state
+
+        pf_constants = read_json(W_OUT / "pf_constants.json")
+        candidate_diagnostic = {
+            "query_candidates": query_candidates,
+            "raw_state": raw_state,
+            "table": transport.table_for(0),
+            "tau": float(pf_constants["tau_T"]),
+            "kappa_T": float(pf_constants["kappa_T"]),
+        }
     flow_samples = int(flow_samples)
     flow_select = str(flow_select)
     if flow_select not in ("medoid", "value"):
@@ -1812,6 +1971,15 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
                         for arm, arm_index in enumerate((6, 13))]
                     histories[seed] = (last[-4:], closed)
                 current = np.asarray(observation, dtype=np.float64)
+                candidate_info = None
+                if candidate_diagnostic is not None:
+                    raw = candidate_diagnostic["raw_state"](TRANSPORT, current)
+                    q = data.normalize(raw, stats, "T")
+                    queried = candidate_diagnostic["query_candidates"](
+                        q[None, :], candidate_diagnostic["table"],
+                        candidate_diagnostic["tau"], candidate_diagnostic["kappa_T"])
+                    e_size = int(queried.E_size[0])
+                    candidate_info = {"E_size": e_size, "E_empty": e_size == 0}
                 previous_item = previous[seed]
                 condition_state = online.choose_inputs(current, _env_previous, stats)
                 m = int(previous_item is not None)
@@ -1851,6 +2019,8 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
                     "zbar": zbar.astype(float).tolist(),
                     "coherence": float(np.linalg.norm(zbar - zhat)) if m else None,
                     "zbar_outside_old_by_arm": [bool(np.any(out[:8])), bool(np.any(out[8:]))]}
+                if candidate_info is not None:
+                    detail.update(candidate_info)
                 if sample_info is not None:
                     detail.update(sample_info)
                 previous[seed] = (current.copy(), list(closed))
@@ -1926,6 +2096,13 @@ def run_ps(step: int, workers: int, *, flow_dir: Path = FLOW, eval_dir: Path = E
         summary["sample_spread_p50_p90"] = ([float(x) for x in np.percentile(spread, [50, 90])]
                                             if len(spread) else [None, None])
         summary["medoid_decision_count"] = len(decisions)
+    if record_candidate_diagnostics:
+        decisions = [decision for episode in episodes for decision in episode.get("decisions", [])]
+        sizes = np.asarray([int(decision["E_size"]) for decision in decisions], dtype=np.int64)
+        summary["E_diagnostic"] = {
+            "empty_fraction": float(np.mean(sizes == 0)) if len(sizes) else None,
+            "E_p50": float(np.median(sizes)) if len(sizes) else None,
+        }
     write_json(directory / "summary.json", summary)
     return summary
 
@@ -2197,7 +2374,7 @@ def build_pm_round_table(round_id: int):
 
 def _pm_teacher_batch(records, *, stats, pf_constants, table, graph_observations,
                       allow_nearest_replacement=True, use_full_E=False,
-                      candidate_query=None, exclude_mask=None):
+                      candidate_query=None, exclude_mask=None, radius_steps: float | None = None):
     """Apply the v2.1pm node/MAP label formula to current collection states."""
     import v21gf_transport_data as data
     from v21gf_candidates import query_candidates
@@ -2262,12 +2439,16 @@ def _pm_teacher_batch(records, *, stats, pf_constants, table, graph_observations
         out["same_episode_excluded"][:] = np.count_nonzero(eligible_mask & excluded, axis=1)
         eligible_mask &= ~excluded
     eligible_size = eligible_mask.sum(axis=1, dtype=np.int16)
-    short_mask = eligible_mask & (kappa_t * queried.dist16 <= 5.0)
+    radius_limit = 5.0 if radius_steps is None else float(radius_steps)
+    if not np.isfinite(radius_limit) or radius_limit <= 0:
+        raise ValueError(f"radius_steps must be finite and positive, got {radius_steps}")
+    short_mask = eligible_mask & (kappa_t * queried.dist16 <= radius_limit)
     out["E_size"][:] = eligible_size
     out["short_size"][:] = short_mask.sum(axis=1, dtype=np.int16)
     out["nearest_dist"][:] = queried.nearest_dist
-    source_mask = eligible_mask if use_full_E else short_mask
-    eligible_count = (eligible_size if allow_nearest_replacement and not use_full_E
+    source_mask = eligible_mask if use_full_E and radius_steps is None else short_mask
+    eligible_count = (eligible_size if allow_nearest_replacement and
+                      (not use_full_E or radius_steps is not None)
                       else source_mask.sum(axis=1, dtype=np.int16))
     local_valid = np.flatnonzero(eligible_count > 0)
     if not len(local_valid):
@@ -7508,6 +7689,211 @@ def generate_pm_sp_report():
     return {"report": str(PM_SP_REPORT), "sha256": sha(PM_SP_REPORT)}
 
 
+def append_tmid_progress(stage: str, result: dict):
+    fields = stage.split("_")
+    if len(fields) != 4 or fields[:2] != ["TM", "E"]:
+        raise ValueError(f"unexpected TM evaluation stage {stage}")
+    step, seed_tag = int(fields[2]), fields[3]
+    seeds = range(1000, 1050) if seed_tag == "s1" else range(1050, 1100)
+    line = (f"- {stage}, seeds {seeds.start}–{seeds.stop - 1}: "
+            f"{result.get('successes', 0)}/50 "
+            f"(성공 길이 p50 {_fmt(result.get('success_length_p50'))})")
+    TMID_PROGRESS.parent.mkdir(parents=True, exist_ok=True)
+    existing = TMID_PROGRESS.read_text(encoding="utf-8") if TMID_PROGRESS.is_file() else ""
+    if f"- {stage}," not in existing:
+        with TMID_PROGRESS.open("a", encoding="utf-8") as stream:
+            if not existing:
+                stream.write("# v2.1pm-tmid 평가 진행 기록\n\n")
+            stream.write(line + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+    print(line, flush=True)
+    return {"stage": stage, "step": step, "seed_tag": seed_tag, "line": line}
+
+
+def generate_tmid_report():
+    """Write the numeric-only v2.1pm-tmid summary from the prescribed artifacts."""
+    import v21gf_transport_online as online
+
+    def file_record(path: Path):
+        path = Path(path)
+        return {"path": str(path), "resolved_path": str(path.resolve()),
+            "is_symlink": path.is_symlink(), "bytes": path.stat().st_size,
+            "sha256": sha(path)}
+
+    input_files = [Path.home() / ".robomimic/transport/mh/low_dim_v15.hdf5",
+        W_OUT / "constants.json", W_OUT / "pf_constants.json",
+        W_OUT / "gates/z_ranges.json"]
+    input_files.extend(sorted((W_OUT / "inverse").glob("seed_*.msgpack")))
+    input_files.extend(sorted(path for path in (W_OUT / "graph").rglob("*") if path.is_file()))
+    input_files.extend(sorted(path for path in PM_LABELS.iterdir() if path.is_file()))
+    missing = [str(path) for path in input_files if not path.is_file()]
+    if missing:
+        raise FileNotFoundError("missing required inputs for report: " + ", ".join(missing))
+    input_manifest = [file_record(path) for path in input_files]
+
+    label_summary = read_json(TMID_LABELS / "summary.json")
+    flow_summary = read_json(TMID_FLOW / "summary.json")
+    short_compare = label_summary["short_vs_mid15_variant0"]
+    eval_records = {}
+    episode_records = {}
+    for stage in TMID_STAGES:
+        if not stage.startswith("TM_E_"):
+            continue
+        directory = output_path(stage)
+        summary = read_json(directory / "summary.json")
+        episodes = _read_jsonl(directory / "episodes.jsonl")
+        if len(episodes) != 50:
+            raise RuntimeError(f"{stage} has {len(episodes)} episodes, expected 50")
+        eval_records[stage] = summary
+        episode_records[stage] = episodes
+
+    baseline_s1 = {50000: 9, 100000: 17, 150000: 24, 200000: 19, 250000: 24, 300000: 26}
+    baseline_s2 = 24
+    lines = ["# DIRECT v2.1pm-tmid — Transport MH 300 mid-radius labels and flow",
+        "", f"Date: {time.strftime('%Y-%m-%d')}", "Branch: `quasi_develop`; root-only changes", "",
+        "## 1. Inputs", "",
+        f"Input files recorded: {len(input_manifest)}; missing: {len(missing)}.", "",
+        "| Path | Bytes | SHA256 | Symlink target |", "|---|---:|---|---|"]
+    for item in input_manifest:
+        lines.append(f"| `{item['path']}` | {item['bytes']} | `{item['sha256']}` | "
+                     f"`{item['resolved_path']}` |")
+    pf_constants = read_json(W_OUT / "pf_constants.json")
+    lines.extend(("", "## 2. Fixed settings and evaluation results", "",
+        f"`κ_T={pf_constants['kappa_T']}`, `τ_T={pf_constants['tau_T']}`, "
+        f"`κ_z={pf_constants['kappa_z']}`, `ρ={pf_constants['rho']}`, "
+        f"`radius_steps=15`, `flow_steps=300000`, seed 0.", "",
+        "| Checkpoint | Short s1 (successes / 50) | Mid15 s1 (successes / 50; success length p50) | "
+        "Short s2 (successes / 50) | Mid15 s2 (successes / 50; success length p50) |",
+        "|---:|---:|---:|---:|---:|"))
+    for step in TMID_STEPS:
+        s1 = eval_records[f"TM_E_{step}_s1"]
+        s2 = eval_records["TM_E_300000_s2"] if step == 300000 else None
+        lines.append(f"| {step} | {baseline_s1[step]}/50 | {s1['successes']}/50 "
+            f"({_fmt(s1.get('success_length_p50'))}) | "
+            f"{baseline_s2}/50 | "
+            f"{s2['successes']}/50 ({_fmt(s2.get('success_length_p50'))}) |" if s2 else
+            f"| {step} | {baseline_s1[step]}/50 | {s1['successes']}/50 "
+            f"({_fmt(s1.get('success_length_p50'))}) | — | — |")
+    lines.extend(("", "## 3. Short versus mid15 label comparison", "",
+        "Variant 0, same data rows.", "",
+        "| Metric | Short | Mid15 |", "|---|---:|---:|"))
+    metric_names = [
+        ("valid_fraction", "valid fraction"),
+        ("nearest_replacement_fraction", "nearest replacement fraction"),
+        ("candidate_count_p50", "candidate count p50"),
+        ("map_slot_fraction", "MAP slot fraction"),
+        ("w_MAP_p50", "w_MAP p50 on MAP rows"),
+        ("kappa_d_argmax_p50_p90", "maximum-weight target κd p50 / p90"),
+        ("C_gain_p50_p90", "C gain p50 / p90"),
+        ("C_gain_positive_fraction", "C gain positive fraction"),
+        ("different_demo_target_fraction", "different-demo target fraction"),
+    ]
+    for key, title in metric_names:
+        a, b = short_compare["short"].get(key), short_compare["mid15"].get(key)
+        def show(value):
+            if isinstance(value, list):
+                return " / ".join(_fmt(x) for x in value)
+            return _fmt(value)
+        if key in {"valid_fraction", "nearest_replacement_fraction", "map_slot_fraction",
+                   "C_gain_positive_fraction", "different_demo_target_fraction"}:
+            show = lambda value: f"{100.0 * float(value):.4f}%" if value is not None else "—"
+        lines.append(f"| {title} | {show(a)} | {show(b)} |")
+    for arm in (0, 1):
+        for kind in ("position", "rotation"):
+            key = f"{kind}_norm_arm{arm}"
+            a = short_compare["short"]["weighted_average_target_raw_norm_p50_p90"][key]
+            b = short_compare["mid15"]["weighted_average_target_raw_norm_p50_p90"][key]
+            lines.append(f"| weighted target raw {kind} norm arm {arm} p50 / p90 | "
+                         f"{' / '.join(_fmt(x) for x in a)} | {' / '.join(_fmt(x) for x in b)} |")
+    mse_rows = [(int(item["step"]), float(item["mse"]))
+        for item in flow_summary.get("mse_every_5000", []) if int(item["step"]) % 10000 == 0]
+    lines.extend(("", "## 4. Flow MSE (every 10,000 updates)", "",
+        "| Update | MSE |", "|---:|---:|"))
+    lines.extend(f"| {step} | {_fmt(mse)} |" for step, mse in mse_rows)
+
+    lines.extend(("", "## 5. Decision and progress diagnostics", "",
+        "| Evaluation | Decisions | Empty E fraction | |E| p50 | Coherence p50 | "
+        "Gripper sign changes arm 0 / arm 1 |", "|---|---:|---:|---:|---:|---:|"))
+    progress_rows = []
+    for stage, episodes in episode_records.items():
+        decisions = [decision for episode in episodes for decision in episode.get("decisions", [])]
+        sizes = [int(decision["E_size"]) for decision in decisions]
+        coherence = [float(decision["coherence"]) for decision in decisions
+                     if decision.get("coherence") is not None]
+        signs = [decision.get("gripper_sign_change_by_arm", [False, False]) for decision in decisions]
+        sign_counts = [sum(bool(row[arm]) for row in signs) for arm in (0, 1)]
+        empty_fraction = float(np.mean(np.asarray(sizes) == 0)) if sizes else None
+        lines.append(f"| {stage} | {len(decisions)} | {_fmt(empty_fraction)} | "
+            f"{_fmt(np.median(sizes) if sizes else None)} | "
+            f"{_fmt(np.median(coherence) if coherence else None)} | "
+            f"{sign_counts[0]} / {sign_counts[1]} |")
+        for success in (True, False):
+            group = [episode for episode in episodes if bool(episode.get("success")) == success]
+            if not group:
+                continue
+            reached = [sum(bool(len(ep.get("progress_first_frame", [])) > idx and
+                                  ep["progress_first_frame"][idx] is not None) for ep in group) / len(group)
+                       for idx in range(5)]
+            progress_rows.append((stage, "success" if success else "failure", len(group), reached))
+    lines.extend(("", "| Evaluation | Outcome | Episodes | Lid moved | Payload lifted | "
+        "Payload delivered | Payload bin | Trash bin |", "|---|---|---:|---:|---:|---:|---:|---:|"))
+    for stage, outcome, count, reached in progress_rows:
+        lines.append(f"| {stage} | {outcome} | {count} | "
+            + " | ".join(_fmt(value) for value in reached) + " |")
+
+    lines.extend(("", "## 6. Stage resources and GPU records", "",
+        "| Stage | Exit | MemoryMax (B) | Wall (s) | W | Max PSS (B) | Max RSS (B) | Episodes/s |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|"))
+    stage_resources = []
+    for stage in TMID_STAGES:
+        record_path = result_path(stage)
+        if not record_path.is_file():
+            continue
+        record = read_json(record_path)
+        episodes_per_second = (50.0 / float(record["wall_time_seconds"])
+            if stage.startswith("TM_E_") and float(record.get("wall_time_seconds", 0)) > 0 else None)
+        row = {"stage": stage, "exit_code": record.get("exit_code"),
+            "MemoryMax": record.get("MemoryMax"), "wall_time_seconds": record.get("wall_time_seconds"),
+            "W": record.get("W"), "max_process_tree_PSS_bytes": record.get("max_process_tree_PSS_bytes"),
+            "max_process_tree_RSS_bytes": record.get("max_process_tree_RSS_bytes"),
+            "episodes_per_second": episodes_per_second}
+        stage_resources.append(row)
+        lines.append(f"| {stage} | {row['exit_code']} | {row['MemoryMax']} | "
+            f"{_fmt(row['wall_time_seconds'])} | {row['W']} | {row['max_process_tree_PSS_bytes']} | "
+            f"{row['max_process_tree_RSS_bytes']} | {_fmt(episodes_per_second)} |")
+    lines.extend(("", "| GPU stage | `nvidia-smi` log | `jax.devices()` log | Devices |",
+        "|---|---|---|---|"))
+    gpu_records = []
+    for stage in ("TM_labels", "TM_flow", *(f"TM_E_{step}_s1" for step in TMID_STEPS),
+                  "TM_E_300000_s2"):
+        nvidia_path = LOGS / f"{stage}.nvidia-smi.txt"
+        jax_path = LOGS / f"{stage}.jax-devices.txt"
+        devices = jax_path.read_text(encoding="utf-8").strip().replace("|", "/") if jax_path.is_file() else "—"
+        gpu_records.append({"stage": stage, "nvidia_smi_log": str(nvidia_path),
+            "jax_devices_log": str(jax_path), "devices": devices})
+        lines.append(f"| {stage} | `{nvidia_path}` | `{jax_path}` | {devices} |")
+    summary = {"inputs": input_manifest, "labels": label_summary, "flow": flow_summary,
+        "short_baseline_successes": {str(key): value for key, value in baseline_s1.items()},
+        "short_baseline_seed2_300k_successes": baseline_s2,
+        "evaluations": eval_records, "stage_resources": stage_resources, "gpu_records": gpu_records}
+    write_json(TMID / "summary.json", summary)
+    lines.extend(("", "## 7. Artifacts and commits", "",
+        f"- Outputs: `{TMID}`", f"- Progress: `{TMID_PROGRESS}`", f"- Summary: `{TMID / 'summary.json'}`",
+        f"- Report: `{TMID_REPORT}`", "- Implementation: `experiments/v21ps.py`, `experiments/v21ps_run_all.sh`", ""))
+    commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline",
+        "origin/quasi_develop..HEAD"], text=True).splitlines()
+    lines.extend(f"- {commit}" for commit in commits)
+    lines.extend(("", "## push 명령", "",
+        "Push was not performed.", "",
+        "```bash", "cd /home/url/graphcritic && git status -sb && git log --oneline origin/quasi_develop..HEAD && git push origin quasi_develop", "```"))
+    TMID_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    TMID_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"report": str(TMID_REPORT), "report_sha256": sha(TMID_REPORT),
+        "summary": str(TMID / "summary.json"), "input_files": len(input_manifest),
+        "evaluations": len(eval_records)}
+
+
 def _stage_dispatch(stage: str, workers: int):
     if stage == "PS_L":
         pf._enable_pd_x64()
@@ -7528,6 +7914,20 @@ def _stage_dispatch(stage: str, workers: int):
                       flow_dir=PM_FLOW, eval_dir=PM_EVAL, stage_prefix="PM")
     if stage == "PM_report":
         return {"report": str(PM_REPORT), "generated": generate_pm_report()}
+    if stage == "TM_labels":
+        pf._enable_pd_x64()
+        return make_pm_labels(radius_steps=15.0, output_directory=TMID_LABELS)
+    if stage == "TM_flow":
+        return train_pm_long(label_directory=TMID_LABELS, flow_directory=TMID_FLOW,
+                             stage_name="TM_flow")
+    if stage.startswith("TM_E_"):
+        _, _, step_text, seed_tag = stage.split("_")
+        seed_ids = tuple(range(1000, 1050)) if seed_tag == "s1" else tuple(range(1050, 1100))
+        return run_ps(int(step_text), workers, flow_dir=TMID_FLOW, eval_dir=TMID_EVAL,
+            stage_prefix="TM", eval_name=f"E_{step_text}_{seed_tag}", seed_ids=seed_ids,
+            record_candidate_diagnostics=True)
+    if stage == "TM_report":
+        return {"report": str(TMID_REPORT)}
     if stage.startswith("ON_collect_"):
         return collect_pm_round(int(stage.rsplit("_", 1)[1]), workers)
     if stage.startswith("ON_graph_"):
@@ -7975,6 +8375,18 @@ def _run_cli_stage(stage: str):
             generated = generate_pm_sp_report()
             record["wall_time_seconds"] = float(time.perf_counter() - started)
             record.setdefault("result", {})["generated"] = generated
+            write_json(result_path(stage), record)
+        elif stage.startswith("TM_E_"):
+            record.setdefault("result", {})["progress"] = append_tmid_progress(stage, result)
+            record["wall_time_seconds"] = float(time.perf_counter() - started)
+            write_json(result_path(stage), record)
+        elif stage == "TM_report":
+            generated = generate_tmid_report()
+            record["wall_time_seconds"] = float(time.perf_counter() - started)
+            record.setdefault("result", {})["generated"] = generated
+            write_json(result_path(stage), record)
+            generated = generate_tmid_report()
+            record["result"]["generated"] = generated
             write_json(result_path(stage), record)
         print(json.dumps({k: record[k] for k in ("stage", "status", "exit_code", "MemoryMax",
             "W", "wall_time_seconds", "max_process_tree_PSS_bytes", "max_process_tree_RSS_bytes", "GPU")},

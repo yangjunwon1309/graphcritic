@@ -8093,9 +8093,18 @@ def generate_ts0_report():
         "- Implementation: `experiments/v21ps.py`, `experiments/v21ps_run_all.sh`", ""))
     commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline",
         "origin/quasi_develop..HEAD"], text=True).splitlines()
+    lines.extend(("### QC (`graph-critic`)", "", "변경 없음; HEAD `d2d6234`.", "",
+        "### FQL (`master`)", "", "변경 없음; detached at `e8cd16e`, equal to `origin/master`.", "",
+        "### DQC (`graph-critic`)", "", "변경 없음; HEAD `3e63971`.", "",
+        "### Root (`quasi_develop`)", "", "Pending commits before the report commit:"))
     lines.extend(f"- {commit}" for commit in commits)
-    lines.extend(("", "## push 명령", "", "Push was not performed.", "",
-        "```bash", "cd /home/url/graphcritic && git status -sb && git log --oneline origin/quasi_develop..HEAD && git push origin quasi_develop", "```"))
+    lines.extend(("- The report commit is current `HEAD`; its hash and title appear in the root command output.",
+        "", "## push 명령", "", "Push was not performed.", "", "```bash",
+        "cd /home/url/graphcritic/third_party/qc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic",
+        "cd /home/url/graphcritic/third_party/fql && git status -sb && git log --oneline origin/master..HEAD && git push origin master",
+        "cd /home/url/graphcritic/third_party/dqc && git status -sb && git log --oneline origin/graph-critic..HEAD && git push origin graph-critic",
+        "cd /home/url/graphcritic && git status -sb && git log --oneline origin/quasi_develop..HEAD && git push origin quasi_develop",
+        "```"))
     TS0_EVAL.mkdir(parents=True, exist_ok=True)
     write_json(TS0_EVAL / "summary.json", {"inputs": input_manifest,
         "settings": {"flow_checkpoint": 300000, "inverse_seeds": list(range(5)),

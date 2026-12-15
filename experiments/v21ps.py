@@ -1283,6 +1283,60 @@ def make_pm_labels(*, radius_steps: float | None = None,
                 map_target_max_diff[variant] = max(map_target_max_diff[variant],
                     float(np.max(np.abs(baseline - target[map_slot]))) if baseline.size else 0.0)
             if radius_compare is not None and variant == 0:
+                short_bucket = radius_compare["short"]
+                short_candidate_mask = queried.in_E[local_valid] & (
+                    kappa_t * queried.dist16[local_valid] <= 5.0)
+                short_nearest_only = ~np.any(short_candidate_mask, axis=1)
+                short_candidate_mask[short_nearest_only, 0] = True
+                short_active_row, short_active_slot = np.nonzero(short_candidate_mask)
+                short_source_local = local_valid[short_active_row]
+                short_selected_rows = successor_rows[short_active_row, short_active_slot]
+                short_zbar = np.zeros((len(local_valid), 16, 16), dtype=np.float32)
+                short_zraw = goal(TRANSPORT, source[short_source_local], observations[short_selected_rows],
+                    phase[valid_global[short_active_row]], reference_distance=0.10)[0]
+                short_zbar[short_active_row, short_active_slot] = data.normalize(short_zraw, stats, "z")
+                short_delta_t = features - query_features[:, None, :]
+                short_delta_t[~short_candidate_mask] = 0.0
+                short_delta_z = short_zbar.astype(np.float64) - zhat[:, None, :].astype(np.float64)
+                short_delta_z[~short_candidate_mask] = 0.0
+                short_ga = np.einsum("bpd,bqd->bpq", short_delta_t, short_delta_t, optimize=True)
+                short_gz = np.einsum("bpd,bqd->bpq", short_delta_z, short_delta_z, optimize=True)
+                short_both_masked = (~short_candidate_mask[:, :, None] &
+                                     ~short_candidate_mask[:, None, :])
+                short_ga[short_both_masked] = 0.0
+                short_gz[short_both_masked] = 0.0
+                short_lin = 5.0 + np.asarray(table.cand_C_succ[candidate_positions], dtype=np.float64)
+                short_lin[~short_candidate_mask] = 0.0
+                short_lam, *_ = pf.solve_pd(
+                    short_ga, short_gz, short_lin, previous_mask.astype(np.float64), short_candidate_mask,
+                    kappa_t=kappa_t, kappa_z=kappa_z, rho=rho, eps=eps, sigma=sigma,
+                    K_use=k_use, batch_size=pf.SOLVE_BATCH)
+                short_lam = np.asarray(short_lam, dtype=np.float64)
+                short_weights_block = np.asarray(short_weights[valid_global], dtype=np.float64)
+                short_energy_block = np.asarray(short_energy[valid_global], dtype=np.float64)
+                short_best_slot = np.argmax(short_weights_block, axis=1)
+                short_distances = np.asarray(queried.dist16[local_valid], dtype=np.float64)
+                short_target_costs = np.asarray(table.cand_C_succ[candidate_positions], dtype=np.float64)
+                short_candidate_demos = np.searchsorted(
+                    offsets_array, table.cand_index[candidate_positions], side="right") - 1
+                old_keep = np.asarray(short_valid[valid_global], dtype=bool)
+                if np.any(old_keep):
+                    short_map_available = np.isfinite(short_energy_block[:, 16])
+                    short_target_raw = short_lam @ short_zbar.astype(np.float64)
+                    short_target_raw = short_target_raw * sigma_z + mu_z
+                    add_radius_metrics(short_bucket,
+                        valid_rows=valid_global[old_keep],
+                        nearest_only=short_nearest_only[old_keep],
+                        candidate_mask=short_candidate_mask[old_keep],
+                        best_slot=short_best_slot[old_keep],
+                        distances=short_distances[old_keep], lam64=short_lam[old_keep],
+                        target_costs=short_target_costs[old_keep],
+                        query_demo=episode_id[valid_global[old_keep]],
+                        candidate_demos=short_candidate_demos[old_keep],
+                        map_weights=np.where(short_map_available[old_keep],
+                            short_weights_block[old_keep, 16], np.nan),
+                        self_cost=self_successor_cost[valid_global[old_keep]],
+                        target_raw=short_target_raw[old_keep])
                 best_slot = np.argmax(out_weights, axis=1)
                 target_costs = np.asarray(table.cand_C_succ[candidate_positions], dtype=np.float64)
                 candidate_demos = np.searchsorted(

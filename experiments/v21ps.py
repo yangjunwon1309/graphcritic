@@ -8001,7 +8001,8 @@ def generate_ts0_report():
     evaluation_directory = output_path("TS_E_300000_s0")
     evaluation_summary = read_json(evaluation_directory / "summary.json")
     episodes = _read_jsonl(evaluation_directory / "episodes.jsonl")
-    if len(episodes) != 50 or [int(item["seed"]) for item in episodes] != list(range(50)):
+    recorded_seeds = [int(item["seed"]) for item in episodes]
+    if len(episodes) != 50 or sorted(recorded_seeds) != list(range(50)):
         raise RuntimeError("TS_E_300000_s0 must contain exactly seeds 0–49")
 
     decisions = [decision for episode in episodes for decision in episode.get("decisions", [])]

@@ -771,9 +771,10 @@ tmid_memory_max_bytes() {
 workers_for() {
     local stage="$1" memory="$2"
     if [[ "$stage" == TM_E_* ]]; then
-        # v2.1rc measured the largest worker baseline on Square WO: M0=910671872 B,
-        # Mw=756238336 B. Keep the same conservative PSS-based worker rule.
-        awk -v m="$memory" 'BEGIN {w=int((0.8*m-910671872-300000000)/756238336); if(w<1)w=1; if(w>6)w=6; print w}'
+        # After the first TM evaluation exceeded its PSS limit at W=3, infer
+        # Mw from its observed tree PSS and the v2.1rc M0 baseline. Recompute
+        # W with that measured worker footprint for resumed TM evaluations.
+        awk -v m="$memory" 'BEGIN {w=int((0.8*m-910671872-300000000)/1036223829); if(w<1)w=1; if(w>6)w=6; print w}'
         return
     fi
     if [[ "$stage" == PS_E_* || "$stage" == PM_E_* || "$stage" == ON_collect_* || \

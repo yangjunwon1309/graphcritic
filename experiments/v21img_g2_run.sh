@@ -45,11 +45,11 @@ case "${1:-}" in
   --dry-run) printf '%s\n' 'distance-check sqwo' 'distance-check sqwb' 'tables sqwo' 'tables sqwb' 'phi baseline sqwo/sqwb' 'phi initial sqwo/sqwb' \
     'psi (pool 7x7 on demand)' 'search' 'graph and labels (B)' 'eval_teacher (C after B)' \
     'fixed φ; cφ × cψ sweep for each eligible ψ' 'C up to four times' 'report' ;;
-  distance-check|tables|phi|phi-score|psi-task|graph-fit|graph-bridges|graph-tau|sweep-psi-fit|sweep-base|sweep-task|sweep-materialize)
+  distance-check|tables|phi|phi-score|psi-task|graph-fit|graph-bridges|graph-tau|sweep-psi-fit|sweep-base|sweep-task|sweep-materialize|final-build)
     run_stage "$1-${2:-all}" "$EMB" "$SCRIPT" "$@" ;;
-  report)
-    run_stage report "$EMB" "$SCRIPT" "$@" ;;
-  psi|search|graph|labels|teacher|run)
+  report|final-report)
+    run_stage "$1" "$EMB" "$SCRIPT" "$@" ;;
+  psi|search|graph|labels|teacher|run|final-run)
     "$EMB" "$SCRIPT" "$@" ;;
   label-rows|goal-rows)
     action=$1

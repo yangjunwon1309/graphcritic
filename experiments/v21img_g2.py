@@ -1954,11 +1954,114 @@ def _pca_record_read_only(task: str, config: dict) -> dict | None:
     return read_json(path) if path.is_file() else None
 
 
+FINAL_C_PHI, FINAL_C_PSI, FINAL_TAU_PERCENTILE = .38, 1.5, 50
+
+
+def _fixed_graph_dir(task: str) -> Path:
+    return G2 / "final" / task / "graph"
+
+
+def final_build(task: str) -> None:
+    import numpy as np
+    from scipy.sparse import save_npz as save_sparse_npz
+
+    first = _graph_dir(2, task)
+    graphdir = _fixed_graph_dir(task)
+    config = _selection(2)["psi"]["config"]
+    base_path = _sweep_root(config) / task / "base_pairs.npz"
+    sources = FIXED_PHI_FILES + PSI_FILES + MOTION_FILES + (
+        "D_phi.npy", "D_psi.npy", "D_raw_phi.npy", "D_raw_psi.npy", "tau_quantiles.json")
+    inputs = [base_path, _attempt_root(2) / "selection.json", first.parent / "b3_rows.npy",
+              *(first / name for name in sources)]
+    outputs = [graphdir / name for name in (*sources, "bridges.npy", "edges_csr.npz", "node_cost.npy",
+                "cost_rows.npy", "candidates.npz", "tau_kappa.npz", "summary.json")]
+    parameters = {"c_phi": FINAL_C_PHI, "c_psi": FINAL_C_PSI, "tau_percentile": FINAL_TAU_PERCENTILE}
+    if _stage(graphdir, "final_graph", inputs, parameters, outputs) is not None:
+        return
+    started = time.perf_counter()
+    with np.load(base_path, allow_pickle=False) as saved:
+        base = {name: saved[name] for name in saved.files}
+    stats, (edges, node_cost, costs, candidate_trial, candidate_row) = _sweep_graph(
+        task, config, FINAL_C_PHI, FINAL_C_PSI, base)
+    _reuse_files(first, graphdir, sources)
+    save_npy(graphdir / "bridges.npy", base["pairs"][_filtered_pairs(base, FINAL_C_PHI, FINAL_C_PSI)])
+    save_sparse_npz(graphdir / "edges_csr.npz", edges)
+    save_npy(graphdir / "node_cost.npy", node_cost)
+    save_npy(graphdir / "cost_rows.npy", costs)
+    save_npz(graphdir / "candidates.npz", trial=candidate_trial, row=candidate_row)
+    _write_tau(task, first, graphdir, FINAL_TAU_PERCENTILE)
+    summary = {"task": task, **parameters, **stats}
+    write_json(graphdir / "summary.json", summary)
+    _finish(graphdir, "final_graph", inputs, parameters, outputs, summary, started)
+
+
+def final_run() -> None:
+    for task in TASKS:
+        graphdir = _fixed_graph_dir(task)
+        _run_stage("final-build", task)
+        labels(task, graphdir)
+        labels(task, graphdir, _graph_dir(2, task).parent / "b3_rows.npy")
+        checks = _goal_metrics(task, graphdir)
+        write_json(graphdir.parent / "b3.json", checks)
+        _append(G2 / "progress.md", f"- 최종 {task} B3 {json.dumps(checks)}")
+    for task in TASKS:
+        _run_stage("eval-teacher", task, "--graph-dir", str(_fixed_graph_dir(task)), "--grid", "2")
+
+
+def final_report() -> Path:
+    import numpy as np
+
+    output = ROOT / "docs/reports/v2.1img_graph_g2.md"
+    previous = output.read_text(encoding="utf-8")
+    heading = "\n## 최종 그래프\n"
+    if heading in previous:
+        raise RuntimeError("최종 그래프 section already exists")
+    previous_summary = read_json(_attempt_root(2) / "summary.json")
+    results = {}
+    for task in TASKS:
+        first = _graph_dir(2, task)
+        final = _fixed_graph_dir(task)
+        for name, graphdir in (("첫 그래프", first), ("최종 그래프", final)):
+            parent = graphdir.parent
+            summary_name = "sweep_graph.done.json" if graphdir == first else "summary.json"
+            bridges = read_json(graphdir / summary_name)
+            b3 = (previous_summary["tau_candidates"]["25"][task] if graphdir == first else
+                  read_json(parent / "b3.json"))
+            teacher_summary = read_json(parent / "eval_teacher/eval_teacher.done.json")["summary"]
+            if teacher_summary["seeds"] != list(range(1000, 1050)) or teacher_summary["episodes"] != 50:
+                raise RuntimeError(f"{task} {name} has incomplete teacher data")
+            with np.load(graphdir / "tau_kappa.npz", allow_pickle=False) as data:
+                tau = float(data["tau"])
+            results[task, name] = (bridges, b3, teacher_summary, tau,
+                                   _labels_summary(parent / "labels/summary.json"))
+    lines = ["", "## 최종 그래프", "",
+             "- 전체 150개 시연으로 맞춘 첫 그래프의 φ·ψ를 재사용했다.",
+             "- 고정값은 cφ=0.38, cψ=1.5, τ 50백분위다. 첫 그래프는 cφ=0.35, cψ=1.5, τ 25백분위다.",
+             "- 산출물은 `outputs/robomimic/v21img/graph_g2/final/<data>/`에 있다.",
+             "- B3는 두 그래프 모두 동일한 2,000행에서 최고 가중치 목표를 집계했다.",
+             "- 라벨 표는 전체 행 기준이며, 최근접 대체율은 그리퍼 조건을 적용한 대체와 적용하지 않은 대체를 합했다."]
+    lines += _report_table(("데이터", "그래프", "시연 내 브릿지", "시연 간 브릿지", "B1 정확도", "B2 C/C_own",
+                            "τ", "B3 이동 mm p50/p90", "B3 회전 ° p50/p90"),
+                           [(task, name, b["same_count"], b["cross_count"], b["B1"], b["B2"], tau,
+                             g["movement_mm_p50_p90"], g["rotation_deg_p50_p90"])
+                            for (task, name), (b, g, _, tau, _) in results.items()])
+    lines += _report_table(("데이터", "그래프", "후보 수 p50/p90", "최근접 대체율", "MAP 칸 생성률",
+                            "다른 시연 가중치 평균"),
+                           [(task, name, *values[-1]) for (task, name), values in results.items()])
+    lines += _report_table(("데이터", "그래프", "성공 / 50", "잡기 / 50", "성공 길이 p50", "8행 최대 거리/τ"),
+                           [(task, name, ev["successes"], ev["grasp_ever_count"], ev["success_length_p50"],
+                             ev["condition_check"]["max_distance_over_tau"])
+                            for (task, name), (_, _, ev, _, _) in results.items()])
+    output.write_text(previous.rstrip() + "\n" + "\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    return output
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("distance-check", "tables", "phi", "phi-score", "psi", "psi-task", "search",
                                              "graph", "graph-fit", "graph-bridges", "graph-tau", "labels", "teacher", "run", "sweep-psi-fit",
-                                             "sweep-base", "sweep-task", "sweep-materialize", "report"))
+                                             "sweep-base", "sweep-task", "sweep-materialize", "report",
+                                             "final-build", "final-run", "final-report"))
     parser.add_argument("task", choices=TASKS, nargs="?")
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--config", type=json.loads, default=INITIAL_PHI)
@@ -2000,6 +2103,12 @@ def main() -> int:
         run_all()
     elif args.command == "report":
         print(report())
+    elif args.command == "final-build":
+        final_build(args.task)
+    elif args.command == "final-run":
+        final_run()
+    elif args.command == "final-report":
+        print(final_report())
     elif args.command == "sweep-psi-fit":
         _final_psi(args.task, args.config, _sweep_root(args.config) / args.task / "features")
     elif args.command == "sweep-base":

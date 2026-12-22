@@ -504,6 +504,7 @@ def _model_predictor(task: str, model_kind: str):
 
 def _pose_teacher_policy(task: str, ctx: dict, model_kind: str):
     import numpy as np
+    import v21ab
     import v21gf_data as data
     from scipy.spatial.transform import Rotation
     predictor = _model_predictor(task, model_kind)
@@ -531,6 +532,36 @@ def _pose_teacher_policy(task: str, ctx: dict, model_kind: str):
                   "m": int(m), "zbar": zbar.astype(float).tolist()}
         return np.clip(action, -1.0, 1.0), detail
     return choose
+
+
+def _close_eval_pool(pool, *, terminate: bool = False) -> None:
+    """Close only this evaluator's workers, tolerating queued variable-length messages."""
+    import time
+    if terminate:
+        for process in pool.procs:
+            if process.is_alive():
+                process.terminate()
+    else:
+        for _ in pool.procs:
+            pool.tasks.put(None)
+        stopped = set()
+        deadline = time.monotonic() + 180.0
+        while len(stopped) < pool.workers and time.monotonic() < deadline:
+            try:
+                message = pool.messages.get(timeout=1.0)
+            except Exception:
+                continue
+            if message and message[0] == "stopped":
+                stopped.add(int(message[1]))
+    for process in pool.procs:
+        process.join(timeout=20.0)
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=10.0)
+    pool.stop_monitor.set()
+    pool.monitor.join(timeout=5.0)
+    for queue in (pool.tasks, pool.messages, *pool.replies):
+        queue.close()
 
 
 def _eval(task: str, model_kind: str) -> dict:
@@ -574,9 +605,14 @@ def _eval(task: str, model_kind: str) -> dict:
                 print(f"{task} {model_kind} {len(done)}/50 seed={row['seed']} success={int(row['success'])}", flush=True)
             elif kind in ("worker_error", "task_error"):
                 raise RuntimeError(json.dumps(payload, ensure_ascii=False))
+    except BaseException:
+        if pool is not None:
+            _close_eval_pool(pool, terminate=True)
+            pool = None
+        raise
     finally:
         if pool is not None:
-            pool.close()
+            _close_eval_pool(pool)
     rows = [done[seed] for seed in expected]
     success_lengths = [int(row["length"]) for row in rows if bool(row["success"])]
     grasp_count = 0

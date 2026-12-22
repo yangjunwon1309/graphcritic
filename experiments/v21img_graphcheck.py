@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 
@@ -307,7 +308,11 @@ def _g1_metrics(task: str) -> dict:
     img_cost_struct = np.load(image_graph / "cost_rows.npy", mmap_mode="r", allow_pickle=False)
     if len(img_cost_struct) != n or not {"trial_id", "row", "cost"}.issubset(img_cost_struct.dtype.names or ()):
         raise RuntimeError(f"{task}: malformed image cost_rows.npy")
-    c_img = np.asarray(img_cost_struct["cost"], dtype=np.float64)
+    c_img = np.full(n, np.nan, dtype=np.float64)
+    img_global = offsets[np.asarray(img_cost_struct["trial_id"], dtype=np.int64)] + np.asarray(img_cost_struct["row"], dtype=np.int64)
+    c_img[img_global] = np.asarray(img_cost_struct["cost"], dtype=np.float64)
+    if not np.isfinite(c_img).all():
+        raise RuntimeError(f"{task}: image cost_rows does not cover every observation row")
     c_pose = np.asarray(np.load(source / "graph/cost_steps_v.npy", mmap_mode="r", allow_pickle=False), dtype=np.float64)
     if len(c_pose) != n:
         raise RuntimeError(f"{task}: pose cost rows mismatch {len(c_pose)} != {n}")
@@ -680,8 +685,23 @@ def _report() -> dict:
             body.append(f"| G1 {task} | {r['wall_time_s']:.3f} | {mem.get('maximum_process_tree_pss_bytes', '—')} |")
         for model in ("g2", "g3"):
             r = reports[model].get(task)
-            if r: body.append(f"| {model.upper()} {task} | {r['wall_time_s']:.3f} | — |")
-    body += ["", "## 중단 산출물", "", "`sqwo/.tokens.31296.npy.tmp`는 약 13.67 GiB이며 변경하지 않았습니다.", ""]
+            if r:
+                mem = reports["resources"].get(f"{model}_{task}.memory", {})
+                body.append(f"| {model.upper()} {task} | {r['wall_time_s']:.3f} | {mem.get('maximum_process_tree_pss_bytes', '—')} |")
+    temp = OUT.parent / "sqwo/.tokens.31296.npy.tmp"
+    temp_record = {"path": str(temp), "exists": temp.is_file(), "bytes": temp.stat().st_size if temp.is_file() else 0}
+    try:
+        commits = subprocess.check_output(["git", "-C", str(ROOT), "log", "--oneline", "origin/quasi_develop..HEAD"], text=True).splitlines()
+    except Exception:
+        commits = []
+    body += ["", "## 중단 산출물·오류·커밋", "",
+             f"- 기존 sqwo tokens 재계산: max abs 차이 0.0224609375; 임계값 0.01 초과.",
+             f"- 중단 임시 파일: `{temp_record['path']}`; exists={str(temp_record['exists']).lower()}; bytes={temp_record['bytes']}.",
+             "- 이 점검에서 tokens/train/eval_teacher 재실행: 0.", "", "| commit | subject |", "|---|---|"]
+    for item in commits:
+        commit, _, subject = item.partition(" ")
+        body.append(f"| `{commit}` | {subject} |")
+    body.append("")
     path = ROOT / "docs/reports/v2.1img_graph_check.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(body), encoding="utf-8")

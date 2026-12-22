@@ -394,71 +394,47 @@ def _score_embedding(task: str, feature_rows, node_global, node_trial, train_dem
     cand_rows = np.asarray(node_global[candidates], dtype=np.int64)
     cand_trial = np.asarray(node_trial[candidates], dtype=np.int64)
 
-    def one_group(queries):
-        selected = np.full((len(queries), 5), -1, dtype=np.int64)
+    def nearest(features, queries):
+        selected = np.empty((len(queries), 5), dtype=np.int64)
+        candidate_features = np.asarray(features[cand_rows], dtype=np.float64)
         for lo in range(0, len(queries), 64):
-            hi = min(len(queries), lo + 64)
-            q = np.asarray(queries[lo:hi], dtype=np.int64)
-            dist = cdist(np.asarray(feature_rows[q], dtype=np.float32),
-                         np.asarray(feature_rows[cand_rows], dtype=np.float32), metric="euclidean")
-            allowed = (cand_trial[None, :] != row_trial[q, None]) & \
-                      (np.abs(np.asarray(grip_q[q], dtype=np.float64)[:, None] -
-                              np.asarray(grip_q[cand_rows], dtype=np.float64)[None, :]) < 0.24)
-            dist[~allowed] = np.inf
-            if np.any(np.sum(allowed, axis=1) < 5):
-                raise RuntimeError("A query has fewer than five eligible image/pose neighbors")
-            ix = np.argpartition(dist, 4, axis=1)[:, :5]
-            val = np.take_along_axis(dist, ix, axis=1)
-            order = np.argsort(val, axis=1, kind="stable")
-            selected[lo:hi] = cand_rows[np.take_along_axis(ix, order, axis=1)]
-        left = np.repeat(np.asarray(queries, dtype=np.int64), 5)
-        right = selected.reshape(-1)
-        correct = _pair_good(states, u, left, right).reshape(-1, 5)
-        opened = np.asarray(states[np.asarray(queries, dtype=np.int64), 7] >= 0.02)
-        result = {}
-        for name, mask in (("open", opened), ("closed", ~opened)):
-            result[name] = float(np.mean(correct[mask])) if np.any(mask) else None
-        return result
+            q = queries[lo:lo + 64]
+            distances = cdist(features[q], candidate_features)
+            allowed = (cand_trial[None] != row_trial[q, None]) & (
+                np.abs(grip_q[q, None] - grip_q[cand_rows][None]) < 0.24)
+            distances[~allowed] = np.inf
+            if np.any(allowed.sum(axis=1) < 5):
+                raise RuntimeError("A query has fewer than five eligible neighbors")
+            # Stable sorting also defines the order for identical cached features.
+            selected[lo:lo + len(q)] = cand_rows[np.argsort(distances, axis=1, kind="stable")[:, :5]]
+        return selected
 
-    held_feature = one_group(query_hold)
-    # The pose baseline uses the identical candidates, query rows, and grip filter.
-    pose_rows = np.asarray(normalized, dtype=np.float32)
-    def pose_group(queries):
-        selected = np.full((len(queries), 5), -1, dtype=np.int64)
-        for lo in range(0, len(queries), 64):
-            hi = min(len(queries), lo + 64)
-            q = np.asarray(queries[lo:hi], dtype=np.int64)
-            dist = cdist(pose_rows[q], pose_rows[cand_rows], metric="euclidean")
-            allowed = (cand_trial[None, :] != row_trial[q, None]) & \
-                      (np.abs(np.asarray(grip_q[q], dtype=np.float64)[:, None] -
-                              np.asarray(grip_q[cand_rows], dtype=np.float64)[None, :]) < 0.24)
-            dist[~allowed] = np.inf
-            ix = np.argpartition(dist, 4, axis=1)[:, :5]
-            val = np.take_along_axis(dist, ix, axis=1)
-            order = np.argsort(val, axis=1, kind="stable")
-            selected[lo:hi] = cand_rows[np.take_along_axis(ix, order, axis=1)]
-        correct = _pair_good(states, u, np.repeat(np.asarray(queries, dtype=np.int64), 5), selected.reshape(-1)).reshape(-1, 5)
-        opened_group = np.asarray(states[np.asarray(queries, dtype=np.int64), 7] >= 0.02)
-        rates = {name: float(np.mean(correct[mask])) if np.any(mask) else None
-                 for name, mask in (("open", opened_group), ("closed", ~opened_group))}
-        return rates
-    pose_rate = pose_group(query_hold)
-    train_pose_rate = pose_group(query_train)
+    def measure(queries, selected):
+        correct = _pair_good(states, u, np.repeat(queries, 5), selected.ravel()).reshape(-1, 5)
+        opened = states[queries, 7] >= .02
+        return {group: float(correct[mask].mean())
+                for group, mask in (("open", opened), ("closed", ~opened))}
+
+    def one_group(queries):
+        return measure(queries, nearest(feature_rows, queries))
+
+    held_neighbors = nearest(feature_rows, query_hold)
+    held_feature = measure(query_hold, held_neighbors)
+    pose_path = task_root(task) / "pose_scores.json"
+    if not pose_path.is_file():
+        write_json(pose_path, {"heldout": measure(query_hold, nearest(normalized, query_hold)),
+                               "train": measure(query_train, nearest(normalized, query_train))})
+    reference = read_json(pose_path)
+    pose_rate, train_pose_rate = reference["heldout"], reference["train"]
+    differences = _pair_differences(states, u, query_hold, held_neighbors[:, 0])
+    opened = states[query_hold, 7] >= .02
+    neighbor_differences = {
+        group: {name: np.percentile(values[mask], [50, 90]).tolist()
+                for name, values in differences.items()}
+        for group, mask in (("open", opened), ("closed", ~opened))
+    }
 
     train_feature = one_group(query_train)
-    # Progress-only reference: one randomly selected train demo, nearest u row.
-    rng = np.random.default_rng(1)
-    progress_ids = np.empty(len(query_hold), dtype=np.int64)
-    for ix, query in enumerate(query_hold):
-        qtrial = int(row_trial[query])
-        others = np.asarray([t for t in train_demos if int(t) != qtrial], dtype=np.int64)
-        target_trial = int(rng.choice(others))
-        rows = cand_rows[cand_trial == target_trial]
-        progress_ids[ix] = rows[int(np.argmin(np.abs(np.asarray(u[rows]) - float(u[query]))))]
-    progress_correct = _pair_good(states, u, query_hold, progress_ids)
-    opened = np.asarray(states[np.asarray(query_hold, dtype=np.int64), 7] >= 0.02)
-    progress_rate = {name: float(np.mean(progress_correct[mask])) if np.any(mask) else None
-                     for name, mask in (("open", opened), ("closed", ~opened))}
     ratio = {name: (held_feature[name] / pose_rate[name] if pose_rate[name] else None)
              for name in ("open", "closed")}
     train_ratio = {name: (train_feature[name] / train_pose_rate[name] if train_pose_rate[name] else None)
@@ -467,7 +443,7 @@ def _score_embedding(task: str, feature_rows, node_global, node_trial, train_dem
     return {"heldout_feature_correct_fraction": held_feature, "heldout_pose_correct_fraction": pose_rate,
             "heldout_ratio_over_pose": ratio, "train_feature_correct_fraction": train_feature,
             "train_pose_correct_fraction": train_pose_rate,"train_ratio_over_pose_reference": train_ratio,
-            "progress_only_correct_fraction": progress_rate,
+            "nearest_external_differences": neighbor_differences,
             "score": min(values) if values else None,
             "heldout_query_count": len(query_hold), "train_query_count": len(query_train)}
 
@@ -671,6 +647,7 @@ def phi(task: str, config: dict | None = None, *, baseline: bool = False,
     torch.set_num_threads(1); torch.set_num_interop_threads(1)
     torch.manual_seed(0); torch.cuda.manual_seed_all(0)
     device = torch.device("cuda:0")
+    torch.cuda.reset_peak_memory_stats(device)
     pooled_agent_path, pooled_wrist_path = pool_paths
     # Load the saved fp16 pools once onto CUDA; only selected batches become fp32.
     agent_np = np.load(pooled_agent_path, mmap_mode="r", allow_pickle=False)
@@ -701,7 +678,6 @@ def phi(task: str, config: dict | None = None, *, baseline: bool = False,
         same_rows = torch.from_numpy(np.asarray(np.load(same_row_path, mmap_mode="r", allow_pickle=False), dtype=np.int64)).to(device)
         same_ds = torch.from_numpy(np.asarray(np.load(same_d_path, mmap_mode="r", allow_pickle=False), dtype=np.float32)).to(device)
         u_t = torch.as_tensor(np.asarray(u, dtype=np.float32), device=device)
-        trial_t = torch.as_tensor(row_trial, device=device, dtype=torch.long)
         eligible_t = torch.as_tensor(eligible, device=device, dtype=torch.long)
         offsets_t = torch.as_tensor(offsets, device=device, dtype=torch.long)
         gen = torch.Generator(device=device); gen.manual_seed(0)
@@ -714,22 +690,14 @@ def phi(task: str, config: dict | None = None, *, baseline: bool = False,
         optimizer = torch.optim.Adam(model.parameters(), lr=LR, betas=(0.9,0.999), weight_decay=0.0)
     else:
         optimizer = torch.optim.AdamW(model.parameters(), lr=LR, betas=(0.9,0.999), weight_decay=float(config["weight_decay"]))
-    records=[]; metrics_by_step={}; loss_sum=pose_sum=progress_sum=0.0; count=0
+    records=[]; metrics_by_step={}
     eligible_np = np.asarray(eligible, dtype=np.int64)
-    def sample_progress(demo_ids, anchors):
+    def sample_progress(demo_ids):
         lengths = offsets_t[demo_ids + 1] - offsets_t[demo_ids]
-        lo = offsets_t[demo_ids]
-        cand = lo + torch.floor(torch.rand((BATCH,),device=device,generator=gen) *
-                                lengths).long()
-        for _ in range(256):
-            gap = torch.abs(u_t[cand] - u_t[anchors])
-            bad = gap < 0.25
-            if not bool(torch.any(bad).item()): return cand
-            rand = torch.rand((int(bad.sum().item()),),device=device,generator=gen)
-            cand[bad] = lo[bad] + torch.floor(rand * lengths[bad]).long()
-        raise RuntimeError("progress-negative rejection sampling exceeded 256 attempts")
+        draws = torch.rand((BATCH, 2), device=device, generator=gen)
+        return offsets_t[demo_ids, None] + (draws * lengths[:, None]).long()
 
-    pose_total = 0
+    metrics_device = torch.zeros(5, device=device)
     for step in range(1, train_steps + 1):
         if baseline:
             ii, jj, neg, _ = _sample_aligned_batch(rng, rows_by_tid, u, eligible_np)
@@ -767,10 +735,8 @@ def phi(task: str, config: dict | None = None, *, baseline: bool = False,
             else:
                 pose_rows=torch.empty((BATCH,0),device=device,dtype=torch.long)
                 pose_valid=torch.empty((BATCH,0),device=device,dtype=torch.bool)
-            progress_rows=torch.cat((sample_progress(anchor_tid,anchors).reshape(BATCH,1),
-                                     sample_progress(anchor_tid,anchors).reshape(BATCH,1),
-                                     sample_progress(positive_tid,anchors).reshape(BATCH,1),
-                                     sample_progress(positive_tid,anchors).reshape(BATCH,1)),dim=1)
+            progress_rows = torch.cat((sample_progress(anchor_tid), sample_progress(positive_tid)), dim=1)
+            progress_valid = (u_t[progress_rows] - u_t[anchors, None]).abs() >= .25
             ids_t=torch.cat((anchors[:,None],positive_rows[:,None],pose_rows,progress_rows),dim=1).reshape(-1)
             feat=_feature_chunk(agent,wrist,ids_t,norm_means,norm_stds)
             z=model(feat).reshape(BATCH,2+int(config["M"])+4,128)
@@ -780,23 +746,34 @@ def phi(task: str, config: dict | None = None, *, baseline: bool = False,
             pose_sn=pose_sn.masked_fill(~pose_valid,float("-inf"))
             progress_z=z[:,2+int(config["M"]):]
             progress_sn=-torch.sum((zi[:,None,:]-progress_z)**2,dim=2)
-        logits=torch.cat((sp[:,None],pose_sn,progress_sn),dim=1)/TEMPERATURE
-        loss=F.cross_entropy(logits,torch.zeros(BATCH,device=device,dtype=torch.long))
-        optimizer.zero_grad(set_to_none=True);loss.backward();optimizer.step()
-        loss_sum+=float(loss.detach().cpu());count+=1
-        if not baseline:
-            pose_ok=pose_sn.max(dim=1).values
-            pose_count=torch.isfinite(pose_ok).sum()
-            pose_sum+=float(((sp>pose_ok)&torch.isfinite(pose_ok)).float().sum().detach().cpu())
-            pose_total+=int(pose_count.detach().cpu())
-        progress_sum+=float((sp>progress_sn.max(dim=1).values).float().sum().detach().cpu())
-        if step%LOG_EVERY==0:
-            record={"step":step,"loss":loss_sum/count,
-                    "positive_beats_pose_negative_fraction":(pose_sum/max(1,pose_total) if not baseline else None),
-                    "positive_beats_progress_negative_fraction":progress_sum/(count*BATCH)}
-            records.append(record);print(json.dumps({"task":task,"phi":_setting_key(config) if not baseline else "baseline_g1",**record}),flush=True)
-            loss_sum=pose_sum=progress_sum=0.0;count=0;pose_total=0
-        if step in CHECKPOINTS:
+            progress_sn = progress_sn.masked_fill(~progress_valid, -torch.inf)
+        logits = torch.cat((sp[:, None], pose_sn, progress_sn), dim=1) / TEMPERATURE
+        losses = F.cross_entropy(logits, torch.zeros(BATCH, device=device, dtype=torch.long), reduction="none")
+        valid = torch.isfinite(logits[:, 1:]).any(dim=1)
+        loss = losses.sum() / valid.sum().clamp_min(1)
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        optimizer.step()
+        with torch.no_grad():
+            progress_max = progress_sn.max(dim=1).values
+            progress_valid = torch.isfinite(progress_max)
+            if not baseline:
+                pose_max = pose_sn.max(dim=1).values
+                pose_valid = torch.isfinite(pose_max)
+                metrics_device[1] += ((sp > pose_max) & pose_valid).sum()
+                metrics_device[2] += pose_valid.sum()
+            metrics_device[0] += loss
+            metrics_device[3] += ((sp > progress_max) & progress_valid).sum()
+            metrics_device[4] += progress_valid.sum()
+        if step % LOG_EVERY == 0:
+            loss_total, pose_wins, pose_count, progress_wins, progress_count = metrics_device.tolist()
+            record = {"step": step, "loss": loss_total / LOG_EVERY,
+                      "positive_beats_pose_negative_fraction": pose_wins / pose_count if pose_count else None,
+                      "positive_beats_progress_negative_fraction": progress_wins / progress_count if progress_count else None}
+            records.append(record)
+            print(json.dumps({"task": task, "phi": _setting_key(config), **record}), flush=True)
+            metrics_device.zero_()
+        if step in CHECKPOINTS and (not final or step == train_steps):
             ckpt_path=output_dir/"head_final.pt" if final else output_dir/f"checkpoint_{step}.pt"
             tmp=ckpt_path.with_name(f".{ckpt_path.name}.{os.getpid()}.tmp")
             with tmp.open("xb") as stream:
@@ -812,6 +789,10 @@ def phi(task: str, config: dict | None = None, *, baseline: bool = False,
                 phi_rows=_model_output_rows(model,agent,wrist,norm_means,norm_stds,len(states),device)
                 score=_score_head(task,phi_rows,node_global,nodes_trial,score_demos,query_hold,query_train,
                                   states,normalized,u,grip)
+                from boost.perception.policy_learning.tcn_head import _effective_rank
+                train_phi = phi_rows[fit_row_mask]
+                score["effective_rank"] = _effective_rank(train_phi)
+                score["low_std_dimensions"] = int(np.count_nonzero(train_phi.std(axis=0) < 1e-4))
                 metrics_by_step[str(step)]=score
                 print(json.dumps({"task":task,"phi_step":step,"score":score["score"]}),flush=True)
     best_step=(train_steps if final else max((int(step) for step in metrics_by_step),
@@ -820,7 +801,8 @@ def phi(task: str, config: dict | None = None, *, baseline: bool = False,
     summary={"task":task,"config":config,"fit_demo_ids":np.asarray(fit_demos).tolist(),
              "eligible_phase_complete_demo_ids":eligible.tolist(),"metrics_by_checkpoint":metrics_by_step,
              "s_star":best_step,"score":score.get("score"),"selected_metrics":score,
-             "training_log":records,"wall_time_s":time.perf_counter()-started}
+             "training_log":records,"peak_cuda_bytes":torch.cuda.max_memory_allocated(),
+             "wall_time_s":time.perf_counter()-started}
     if not final:
         with (output_dir/"train_log.csv").open("x",newline="",encoding="utf-8") as stream:
             names=("step","loss","positive_beats_pose_negative_fraction","positive_beats_progress_negative_fraction")
@@ -1182,12 +1164,53 @@ def _check_queries(offsets):
     return np.random.default_rng(0).choice(eligible, size=2000, replace=False)
 
 
+INITIAL_PHI = {"grid": 2, "M": 12, "K": 5, "weight_decay": 0.0, "hidden": [512, 256]}
+
+
+def _append(path: Path, line: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(line + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def phi_score(config: dict, baseline: bool) -> dict:
+    key = "baseline_g1" if baseline else _setting_key(config)
+    journal = G2 / "search.jsonl"
+    if journal.is_file():
+        for line in journal.read_text(encoding="utf-8").splitlines():
+            record = json.loads(line)
+            if record["key"] == key:
+                return record
+    results = {task: read_json(task_root(task) / "phi" / key / "summary.json") for task in TASKS}
+    scores = {step: min(results[task]["metrics_by_checkpoint"][str(step)]["score"] for task in TASKS)
+              for step in CHECKPOINTS}
+    best = max(CHECKPOINTS, key=scores.__getitem__)
+    record = {"key": key, "config": config, "s_star": best, "score": scores[best],
+              "step_scores": scores,
+              "metrics": {task: results[task]["metrics_by_checkpoint"][str(best)] for task in TASKS},
+              "wall_time_s": sum(result["wall_time_s"] for result in results.values())}
+    _append(journal, json.dumps(record, sort_keys=True, allow_nan=False))
+    _append(G2 / "progress.md", f"- φ {key} score={scores[best]:.6f} s*={best} " +
+            json.dumps(record["metrics"], sort_keys=True))
+    print(json.dumps(record, sort_keys=True), flush=True)
+    return record
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("distance-check", "tables"))
-    parser.add_argument("task", choices=TASKS)
+    parser.add_argument("command", choices=("distance-check", "tables", "phi", "phi-score"))
+    parser.add_argument("task", choices=TASKS, nargs="?")
+    parser.add_argument("--baseline", action="store_true")
+    parser.add_argument("--config", type=json.loads, default=INITIAL_PHI)
     args = parser.parse_args()
-    {"distance-check": distance_check, "tables": tables}[args.command](args.task)
+    if args.command in ("distance-check", "tables"):
+        {"distance-check": distance_check, "tables": tables}[args.command](args.task)
+    elif args.command == "phi":
+        phi(args.task, args.config, baseline=args.baseline)
+    else:
+        phi_score(args.config, args.baseline)
     return 0
 
 

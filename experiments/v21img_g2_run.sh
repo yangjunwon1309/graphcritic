@@ -37,7 +37,7 @@ run_stage() {
 
 case "${1:-}" in
   --dry-run) printf '%s\n' 'distance-check sqwo' 'distance-check sqwb' 'tables sqwo' 'tables sqwb' ;;
-  distance-check|tables)
-    run_stage "$1-$2" "$EMB" "$SCRIPT" "$@" ;;
+  distance-check|tables|phi|phi-score)
+    run_stage "$1-${2:-all}" "$EMB" "$SCRIPT" "$@" ;;
   *) echo "usage: $0 [--dry-run | distance-check TASK | tables TASK]" >&2; exit 2 ;;
 esac

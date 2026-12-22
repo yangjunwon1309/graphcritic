@@ -1218,9 +1218,58 @@ def phi_score(config: dict, baseline: bool) -> dict:
     return record
 
 
+PHI_AXES = (("grid", (2, 7)), ("M", (12, 28, 60)), ("K", (5, 1, 10)),
+            ("weight_decay", (0.0, .01, .1)), ("hidden", ([512, 256], [1024, 512])))
+
+
+def _phi_history() -> dict:
+    path = G2 / "search.jsonl"
+    if not path.is_file():
+        return {}
+    records = (json.loads(line) for line in path.read_text(encoding="utf-8").splitlines())
+    return {record["key"]: record for record in records}
+
+
+def _ensure_phi(config: dict, records: dict) -> dict:
+    key = _setting_key(config)
+    if key not in records:
+        _ensure_grid(config["grid"])
+        for task in TASKS:
+            destination = task_root(task) / "phi" / key
+            if not (destination / "phi.done.json").is_file():
+                _run_stage("phi", task, "--config", json.dumps(config))
+        _run_stage("phi-score", "--config", json.dumps(config))
+        records.update(_phi_history())
+    return records[key]
+
+
+def search(bar: float, current: dict) -> tuple[dict, dict]:
+    records = _phi_history()
+    incumbent = _ensure_phi(current, records)
+    eligible = [r for r in records.values() if r["key"] != "baseline_g1" and r["score"] >= bar]
+    if eligible:
+        return max(eligible, key=lambda r: r["score"]), current
+    while True:
+        changed = False
+        for name, values in PHI_AXES:
+            options = [_ensure_phi({**current, name: value}, records)
+                       for value in values if value != current[name]]
+            best = max(options, key=lambda r: r["score"])
+            if best["score"] >= bar:
+                return best, best["config"]
+            if best["score"] >= incumbent["score"] + .01:
+                incumbent = best
+                current = best["config"]
+                changed = True
+        if not changed:
+            best = max((r for r in records.values() if r["key"] != "baseline_g1"),
+                       key=lambda r: r["score"])
+            return best, current
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("distance-check", "tables", "phi", "phi-score", "psi", "psi-task"))
+    parser.add_argument("command", choices=("distance-check", "tables", "phi", "phi-score", "psi", "psi-task", "search"))
     parser.add_argument("task", choices=TASKS, nargs="?")
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--config", type=json.loads, default=INITIAL_PHI)
@@ -1234,6 +1283,10 @@ def main() -> int:
         phi_score(args.config, args.baseline)
     elif args.command == "psi-task":
         psi_task(args.task, args.config)
+    elif args.command == "search":
+        record, current = search(args.bar, args.config)
+        write_json(G2 / "phi_selection.json", {"selected": record, "current": current, "bar": args.bar})
+        _append(G2 / "progress.md", f"- A φ={record['key']} score={record['score']:.6f} s*={record['s_star']} bar={args.bar:.6f}")
     else:
         record = psi(args.bar)
         write_json(G2 / "psi_selection.json", record)

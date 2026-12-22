@@ -39,7 +39,7 @@ case "${1:-}" in
   --dry-run) printf '%s\n' 'distance-check sqwo' 'distance-check sqwb' 'tables sqwo' 'tables sqwb' ;;
   distance-check|tables|phi|phi-score|psi-task)
     run_stage "$1-${2:-all}" "$EMB" "$SCRIPT" "$@" ;;
-  psi)
+  psi|search)
     "$EMB" "$SCRIPT" "$@" ;;
   pooled7)
     run_stage "pooled7-$2" "$SIM" "$ROOT/experiments/v21img_sim.py" embed "$2" \

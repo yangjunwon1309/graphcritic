@@ -647,6 +647,7 @@ def phi(task: str, config: dict | None = None, *, baseline: bool = False,
     torch.set_num_threads(1); torch.set_num_interop_threads(1)
     torch.manual_seed(0); torch.cuda.manual_seed_all(0)
     device = torch.device("cuda:0")
+    torch.cuda.init()
     torch.cuda.reset_peak_memory_stats(device)
     pooled_agent_path, pooled_wrist_path = pool_paths
     # Load the saved fp16 pools once onto CUDA; only selected batches become fp32.

@@ -90,7 +90,14 @@ def _input_list(kind):
             names = ("embed", "graph", "labels", "goals", "gtheta", "eval_teacher")
         else:
             names = ("embed", "graph", "labels", "goals", "gtheta", "eval_teacher", "tokens", "train_final", "train_bc")
-        paths.extend(OUT / task / f"{name}.done.json" for name in names)
+        for name in names:
+            if name in ("graph", "labels", "goals", "gtheta"):
+                paths.append(OUT / task / name / f"{name}.done.json")
+            elif name in ("train_final", "train_bc"):
+                policy = name.removeprefix("train_")
+                paths.append(OUT / task / policy / f"{name}.done.json")
+            else:
+                paths.append(OUT / task / f"{name}.done.json")
         if kind == "final":
             paths.extend(OUT / task / f"eval_{policy}_{step}.done.json"
                          for policy in ("final", "bc") for step in CHECKPOINTS)
@@ -209,10 +216,19 @@ def _report(kind):
                 raise RuntimeError(f"completed report output missing or changed: {path}")
         print(json.dumps({"stage":stage,"status":"skipped","document":str(doc)},sort_keys=True),flush=True)
         return
-    if output.exists() or doc.exists():
-        raise RuntimeError(f"partial report output exists without done marker: {output} / {doc}")
+    existing = [path for path in (output, doc) if path.exists()]
+    if existing:
+        mismatched = [str(path) for path in existing if path.read_text(encoding="utf-8") != body + "\n"]
+        missing = [str(path) for path in (output, doc) if not path.is_file()]
+        if mismatched or missing:
+            raise RuntimeError(
+                f"partial report output exists without done marker and does not match generated report: "
+                f"existing_mismatch={mismatched}, missing={missing}"
+            )
     output.parent.mkdir(parents=True,exist_ok=True);doc.parent.mkdir(parents=True,exist_ok=True)
     for path in (output,doc):
+        if path.is_file():
+            continue
         temporary=path.with_name(f".{path.name}.{__import__('os').getpid()}.tmp")
         temporary.write_text(body+"\n",encoding="utf-8")
         temporary.replace(path)

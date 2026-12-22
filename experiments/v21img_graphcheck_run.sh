@@ -15,6 +15,10 @@ export PYTHONPATH="$ROOT:$ROOT/experiments:$ROOT/third_party/dqc:$ROOT/third_par
 run_stage() {
   local name=$1 interpreter=$2; shift 2
   local cap log metrics abort
+  local -a stage_env=()
+  if [[ $name == g2_* || $name == g3_* ]]; then
+    stage_env+=("V21AB_WORKERS=${V21AB_WORKERS:-6}")
+  fi
   cap=$(awk '/^MemAvailable:/ {printf "%.0f", $2 * 1024 * 0.80; exit}' /proc/meminfo)
   [[ $cap -gt 0 ]] || { echo "cannot read MemAvailable" >&2; return 2; }
   log="$OUT/logs/${name}.time-v.txt"
@@ -24,7 +28,7 @@ run_stage() {
   systemd-run --user --scope -p "MemoryMax=${cap}B" \
     env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 XLA_PYTHON_CLIENT_PREALLOCATE=false \
       GRAPHCRITIC_ROOT="$ROOT" V21IMG_ROOT="$ROOT/outputs/robomimic/v21img" \
-      V21IMG_MEMORY_MAX_BYTES="$cap" PYTHONPATH="$PYTHONPATH" \
+      V21IMG_MEMORY_MAX_BYTES="$cap" PYTHONPATH="$PYTHONPATH" "${stage_env[@]}" \
       "$SIM" "$WATCH" --stage "$name" --memory-cap-bytes "$cap" \
         --abort-json "$abort" --metrics-json "$metrics" -- \
         /usr/bin/time -v "$interpreter" "$@" >"$log" 2>&1

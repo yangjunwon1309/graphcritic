@@ -1551,6 +1551,7 @@ def run_all() -> dict:
         raise RuntimeError("existing 150-demo head does not match the fixed φ selection")
     attempt = 2
     c_attempts = 0
+    previous_c_cross = None
     eligible_psi = []
     published_attempt = None
     passed = False
@@ -1561,10 +1562,18 @@ def run_all() -> dict:
             continue
         eligible_psi.append(pca["key"])
         results = _sweep_for_pca(pca)
-        remaining = sorted((row for row in results if row["passed"]),
+        eligible = [row for row in results if row["passed"]]
+        remaining = sorted((row for row in eligible if previous_c_cross is None
+                            or 2 * row["cross_min"] <= previous_c_cross),
                            key=lambda row: row["cross_min"], reverse=True)
+        if eligible and not remaining:
+            _append(G2 / "progress.md", f"- C 제외 ψ={pca['key']} "
+                    f"최소 브릿지={min(row['cross_min'] for row in eligible)} "
+                    f"상한={previous_c_cross // 2}")
         while remaining and c_attempts < 4:
             candidate = remaining[0]
+            while (_attempt_root(attempt) / "superseded.json").is_file():
+                attempt += 1
             print(json.dumps({"psi": pca["key"], "attempt": attempt, "selection": candidate}), flush=True)
             root = _attempt_root(attempt)
             selection = {"phi": fixed, "psi": pca, "bar": .8, "c_phi": candidate["c_phi"],
@@ -1580,6 +1589,7 @@ def run_all() -> dict:
             published_attempt = attempt - 1
             c_attempts += 1
             passed = teacher(published_attempt)["passed"]
+            previous_c_cross = candidate["cross_min"]
             if passed:
                 break
             remaining = [row for row in remaining[1:] if row["cross_min"] * 2 <= candidate["cross_min"]]
@@ -1596,7 +1606,9 @@ def run_all() -> dict:
     reason = "passed" if passed else "C_attempt_limit" if c_attempts == 4 else "psi_exhausted"
     gate = {"passed": passed, "reason": reason, "fixed_phi": fixed["key"], "fixed_s_star": fixed["s_star"],
             "eligible_psi": eligible_psi, "attempts": attempt - 1, "C_attempts": c_attempts,
-            "published_attempt": published_attempt}
+            "published_attempt": published_attempt,
+            "superseded_attempts": [int(path.parent.name.split("_")[1])
+                                    for path in sorted(G2.glob("attempt_*/superseded.json"))]}
     write_json(gate_path, gate)
     _append(G2 / "progress.md", f"- Gate {json.dumps(gate, sort_keys=True)}")
     return gate

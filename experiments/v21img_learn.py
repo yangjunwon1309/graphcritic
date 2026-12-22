@@ -1,0 +1,912 @@
+#!/usr/bin/env python3
+"""EMB-side stages for DIRECT v2.1img Square."""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import socket
+import struct
+import sys
+import time
+
+ROOT = Path(os.environ.get("GRAPHCRITIC_ROOT", Path(__file__).resolve().parents[1])).resolve()
+BOOST = Path("/home/yjw/graphcritic/outputs/robomimic/v21img/boost_src")
+sys.path[:0] = [str(ROOT), str(ROOT / "experiments"), str(ROOT / "third_party/dqc"),
+                str(ROOT / "third_party/qc"), str(ROOT / "third_party/fql"), str(BOOST)]
+OUT = Path(os.environ.get("V21IMG_ROOT", ROOT / "outputs/robomimic/v21img")).resolve()
+SOURCE = {
+    "sqwo": ROOT / "outputs/robomimic/square_mh/v21gf_o",
+    "sqwb": ROOT / "outputs/robomimic/square_mh/v21gf_wb",
+}
+SUBSET = {
+    "sqwo": ROOT / "outputs/robomimic/square_mh/v21/data/gsr_subset.hdf5",
+    "sqwb": ROOT / "outputs/robomimic/square_mh/v21wb/data/wb_subset.hdf5",
+}
+CAMERAS = ("agentview", "robot0_eye_in_hand")
+STEPS = 100_000
+BATCH = 256
+CHECKPOINTS = (25_000, 50_000, 75_000, 100_000)
+
+
+def _task_dir(task: str) -> Path:
+    if task not in SOURCE:
+        raise ValueError(f"unsupported Square dataset {task}")
+    return OUT / task
+
+
+def _sha(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    temp.replace(path)
+
+
+def _write_npy(path: Path, value) -> None:
+    import numpy as np
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as stream:
+        np.save(stream, value, allow_pickle=False)
+
+
+def _write_npz(path: Path, **values) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as stream:
+        import numpy as np
+        np.savez_compressed(stream, **values)
+
+
+def _input_paths(task: str) -> list[Path]:
+    source = SOURCE[task]
+    graph = source / "graph"
+    paths = [SUBSET[task], source / "constants.json", *(graph / f"{name}.npy" for name in
+             ("states", "actions", "offsets", "val_demo"))]
+    return paths
+
+
+def _done(stage_dir: Path, stage: str, inputs: list[Path], config: dict,
+          outputs: list[Path]) -> dict | None:
+    marker = stage_dir / f"{stage}.done.json"
+    if not marker.is_file():
+        if stage_dir.exists() and any(stage_dir.iterdir()):
+            raise RuntimeError(f"incomplete stage output exists; refusing overwrite: {stage_dir}")
+        return None
+    value = _json(marker)
+    expected_inputs = {}
+    for path in inputs:
+        if path.is_file():
+            expected_inputs[str(path)] = _sha(path)
+            continue
+        cleanup_summary = path.parent / "cleanup_summary.json"
+        archived_sha = None
+        if path.name == "tokens.npy" and cleanup_summary.is_file():
+            archived_sha = _json(cleanup_summary).get("token_sha256_before_delete")
+        saved_sha = value.get("inputs_sha256", {}).get(str(path))
+        if archived_sha is None or archived_sha != saved_sha:
+            raise RuntimeError(f"completed {stage} input missing or hash mismatch: {path}")
+        expected_inputs[str(path)] = saved_sha
+    if value.get("inputs_sha256") != expected_inputs or value.get("config") != config:
+        raise RuntimeError(f"completed {stage} marker input/config mismatch: {marker}")
+    for path in outputs:
+        digest = value.get("outputs_sha256", {}).get(str(path))
+        if not path.is_file() or digest != _sha(path):
+            raise RuntimeError(f"completed {stage} output missing or hash mismatch: {path}")
+    return value
+
+
+def _finish(stage_dir: Path, stage: str, inputs: list[Path], config: dict,
+            outputs: list[Path], summary: dict, started: float) -> dict:
+    value = {"stage": stage, "inputs_sha256": {str(p): _sha(p) for p in inputs},
+             "config": config, "outputs_sha256": {str(p): _sha(p) for p in outputs},
+             "summary": summary, "wall_time_s": time.perf_counter() - started}
+    _write_json(stage_dir / f"{stage}.done.json", value)
+    print(json.dumps({"stage": stage, "status": "complete", "summary": summary,
+                      "wall_time_s": value["wall_time_s"]}, sort_keys=True), flush=True)
+    return value
+
+
+def _load_source(task: str):
+    import numpy as np
+    source = SOURCE[task]
+    graph = source / "graph"
+    states = np.load(graph / "states.npy", mmap_mode="r", allow_pickle=False)
+    actions = np.load(graph / "actions.npy", mmap_mode="r", allow_pickle=False)
+    offsets = np.asarray(np.load(graph / "offsets.npy", mmap_mode="r", allow_pickle=False), dtype=np.int64)
+    val_demo = np.asarray(np.load(graph / "val_demo.npy", mmap_mode="r", allow_pickle=False), dtype=bool)
+    constants = _json(source / "constants.json")
+    return states, actions, offsets, val_demo, constants
+
+
+def _phases(actions, offsets):
+    import numpy as np
+    from boost.perception.object_pose_graph.grasp import stable_close_phase
+    result = np.zeros(len(actions), dtype=np.uint8)
+    transitions_by_demo = []
+    for tid, (lo, hi) in enumerate(zip(offsets[:-1], offsets[1:])):
+        lo, hi = int(lo), int(hi)
+        closed, transitions = stable_close_phase(-np.asarray(actions[lo:hi, 6]), threshold=0.0)
+        idx = np.flatnonzero(closed)
+        if not len(idx):
+            result[lo:hi] = 0
+            transitions_by_demo.append({"trial": tid, "close": None, "open": None})
+            continue
+        start = int(idx[0])
+        opened = np.flatnonzero(~closed[start:])
+        end = start + int(opened[0]) if len(opened) else hi - lo
+        result[lo:lo + start] = 0
+        result[lo + start:lo + end] = 1
+        result[lo + end:hi] = 2
+        transitions_by_demo.append({"trial": tid, "close": start, "open": end if end < hi-lo else None,
+                                    "stable_transitions": transitions})
+    return result, transitions_by_demo
+
+
+def _alignment_coordinates(phase, offsets):
+    import numpy as np
+    u_rows = np.full(len(phase), np.nan, dtype=np.float64)
+    eligible, counts_by_trial, missing = [], [], {}
+    for tid, (lo0, hi0) in enumerate(zip(offsets[:-1], offsets[1:])):
+        lo, hi = int(lo0), int(hi0)
+        local_phase = np.asarray(phase[lo:hi], dtype=np.uint8)
+        counts = [int(np.count_nonzero(local_phase == value)) for value in range(3)]
+        counts_by_trial.append(counts)
+        if any(count == 0 for count in counts):
+            missing[str(tid)] = [value for value, count in enumerate(counts) if count == 0]
+            continue
+        for value in range(3):
+            rows = np.flatnonzero(local_phase == value)
+            start, end = int(rows[0]), int(rows[-1])
+            u_rows[lo + rows] = value + (rows.astype(np.float64) - start) / max(1, end - start)
+        eligible.append(tid)
+    if len(eligible) < 2:
+        raise RuntimeError("aligned head has fewer than two demos with all three phases")
+    return u_rows, np.asarray(eligible, dtype=np.int64), counts_by_trial, missing
+
+
+def _motion_arrays(states, actions, offsets, node_trial, node_row):
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+    n = len(states)
+    zhat = np.zeros((n, 7), dtype=np.float32)
+    mprev = np.zeros(n, dtype=np.float32)
+    future = np.zeros((n, 7), dtype=np.float32)
+    future_valid = np.zeros(n, dtype=bool)
+    previous_valid = np.zeros(n, dtype=bool)
+    for lo0, hi0 in zip(offsets[:-1], offsets[1:]):
+        lo, hi = int(lo0), int(hi0)
+        previous_valid[lo + 1:hi] = True
+        current_r = Rotation.from_quat(np.asarray(states[lo:hi, 3:7], dtype=np.float64))
+        for t in range(lo, hi):
+            local = t - lo
+            if local >= 5:
+                old = current_r[local-5]
+                zhat[t, :3] = old.inv().apply(states[t, :3] - states[t-5, :3])
+                zhat[t, 3:6] = (old.inv() * current_r[local]).as_rotvec()
+                zhat[t, 6] = actions[t-1, 6]
+                mprev[t] = 1.0
+            if local + 5 < hi - lo:
+                r0 = current_r[local]
+                future[t, :3] = r0.inv().apply(states[t+5, :3] - states[t, :3])
+                future[t, 3:6] = (r0.inv() * current_r[local+5]).as_rotvec()
+                future[t, 6] = actions[t+4, 6]
+                future_valid[t] = True
+    node_z = np.zeros((len(node_trial), 7), dtype=np.float32)
+    node_valid = np.zeros(len(node_trial), dtype=bool)
+    for k, (tid, row) in enumerate(zip(node_trial, node_row)):
+        lo = int(offsets[int(tid)])
+        index = lo + int(row)
+        if future_valid[index]:
+            node_z[k] = future[index]
+            node_valid[k] = True
+    valid_z = node_z[node_valid].astype(np.float64)
+    if not len(valid_z):
+        raise RuntimeError("graph has no node with a five-frame successor")
+    z_mean = valid_z.mean(axis=0)
+    z_std = valid_z.std(axis=0)
+    z_std[z_std < 1e-6] = 1.0
+    use = np.flatnonzero(future_valid & previous_valid)
+    distances = np.linalg.norm((future[use].astype(np.float64) -
+        np.column_stack((np.zeros((len(use), 6)), actions[use-1, 6])))/z_std, axis=1)
+    distances = distances[distances > 1e-8]
+    if not len(distances):
+        raise RuntimeError("cannot compute kappa_z")
+    kappa_z = float(np.median(5.0 / distances))
+    return zhat, mprev, node_z, node_valid, z_mean, z_std, kappa_z
+
+
+def graph(task: str) -> dict:
+    import numpy as np
+    import torch
+    from torch.nn import functional as F
+    from boost.perception.image_graph_theia_t.graph import _cost_rows, _graph_costs
+    from boost.perception.image_graph_theia_t.graph_gsr import _local_tolerances
+    from boost.perception.policy_learning.dual import (
+        _dual_bridges, _brute_check, _inequality_check, COMPONENTS,
+    )
+    from boost.perception.policy_learning.graph_train import _knn, _row_tau_kappa
+    from boost.perception.policy_learning.dual_nolw import AlignNoLeftHead
+    from boost.perception.policy_learning.tcn_head import (
+        BATCH as ALIGN_BATCH, CHECKPOINT_STEPS as ALIGN_CHECKPOINTS,
+        LEARNING_RATE as ALIGN_LR, LOG_INTERVAL as ALIGN_LOG, SEED as ALIGN_SEED,
+        STEPS as ALIGN_STEPS, TEMPERATURE as ALIGN_TEMP, _effective_rank,
+    )
+    from boost.perception.policy_learning.tcn_variants import _sample_aligned_batch
+
+    started = time.perf_counter()
+    root = _task_dir(task)
+    out = root / "graph"
+    out.mkdir(parents=True, exist_ok=True)
+    stage_dir = out
+    source_paths = _input_paths(task) + [root / n for n in
+        ("pooled_agent.npy", "pooled_wrist.npy", "proprio.npy", "hand_p.npy", "hand_R.npy", "grip_q.npy")]
+    g1_reference = Path("/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v1/dual_nolw/a1.5/graph/summary.json")
+    if g1_reference.is_file():
+        source_paths.append(g1_reference)
+    config = {"nodes": "each demo rows 0,5,10,...,last", "align_steps": 20_000,
+              "align_batch": 128, "align_lr": 3e-4, "align_temperature": 0.1,
+              "c_psi_candidates": [1.0, 1.25, 1.5, 2.0, 3.0], "bridge_weight": 5.0}
+    outputs = [out / n for n in ("nodes.npz", "psi_rows.npy", "psi_nodes.npy", "phi_rows.npy",
+        "phi_nodes.npy", "D_raw_psi.npy", "D_psi.npy", "D_raw_phi.npy", "D_phi.npy",
+        "edges_csr.npz", "node_cost.npy", "cost_rows.npy", "candidates.npz", "tau_kappa.json",
+        "z_stats.npz", "node_z.npy", "node_z_valid.npy", "head_norm.npz", "head_final.pt",
+        "head_log.csv", "pca_agentview.npz", "pca_wrist.npz", "summary.json")]
+    cached = _done(stage_dir, "graph", source_paths, config, outputs)
+    if cached is not None:
+        return cached["summary"]
+    if any(path.exists() for path in outputs):
+        raise RuntimeError("partial graph output exists without a valid done marker")
+    states, actions, offsets, val_demo, constants = _load_source(task)
+    pooled_agent = np.load(root / "pooled_agent.npy", mmap_mode="r", allow_pickle=False)
+    pooled_wrist = np.load(root / "pooled_wrist.npy", mmap_mode="r", allow_pickle=False)
+    hand_p = np.load(root / "hand_p.npy", mmap_mode="r", allow_pickle=False)
+    hand_R = np.load(root / "hand_R.npy", mmap_mode="r", allow_pickle=False)
+    grip_q = np.load(root / "grip_q.npy", mmap_mode="r", allow_pickle=False)
+    n = len(states)
+    if any(len(x) != n for x in (actions, pooled_agent, pooled_wrist, hand_p, hand_R, grip_q)):
+        raise RuntimeError("S1 row arrays do not match source states/actions")
+    phase, transition_rows = _phases(actions, offsets)
+    node_trial_list, node_row_list, node_order_list, node_phase_list, node_grip_list = [], [], [], [], []
+    for tid, (lo, hi) in enumerate(zip(offsets[:-1], offsets[1:])):
+        count = int(hi-lo)
+        picked = np.unique(np.r_[np.arange(0, count, 5, dtype=np.int64), count-1])
+        global_ids = int(lo) + picked
+        node_trial_list.extend([tid] * len(picked)); node_row_list.extend(picked.tolist())
+        node_order_list.extend(range(len(picked))); node_phase_list.extend(phase[global_ids].tolist())
+        node_grip_list.extend(grip_q[global_ids].tolist())
+    node_trial = np.asarray(node_trial_list, dtype=np.int32)
+    node_row = np.asarray(node_row_list, dtype=np.int64)
+    node_order = np.asarray(node_order_list, dtype=np.int64)
+    node_phase = np.asarray(node_phase_list, dtype=np.uint8)
+    node_grip = np.asarray(node_grip_list, dtype=np.float32)
+    trial_names = np.asarray([f"demo_{i}" for i in range(len(offsets)-1)])
+
+    from sklearn.decomposition import PCA
+    psi_rows_parts, psi_nodes_parts, pca_stats = [], [], []
+    node_global = np.asarray(offsets[node_trial], dtype=np.int64) + node_row
+    for values in (pooled_agent, pooled_wrist):
+        xn = np.asarray(values[node_global], dtype=np.float32)
+        xr = np.asarray(values, dtype=np.float32)
+        mean = xn.mean(axis=0, dtype=np.float64)
+        std = xn.std(axis=0, dtype=np.float64); std[std < 1e-8] = 1.0
+        pca = PCA(n_components=64, svd_solver="randomized", random_state=0)
+        pn = pca.fit_transform((xn-mean)/std).astype(np.float32)
+        pr = pca.transform((xr-mean)/std).astype(np.float32)
+        center = pn.mean(axis=0, dtype=np.float64).astype(np.float32)
+        psi_nodes_parts.append(pn-center); psi_rows_parts.append(pr-center)
+        pca_stats.append((mean.astype(np.float32), std.astype(np.float32),
+                          pca.components_.astype(np.float32), center,
+                          pca.explained_variance_ratio_.astype(np.float32)))
+    psi_rows = np.concatenate(psi_rows_parts, axis=1).astype(np.float32)
+    psi_nodes = np.concatenate(psi_nodes_parts, axis=1).astype(np.float32)
+
+    raw_pooled = np.concatenate((np.asarray(pooled_agent, dtype=np.float32),
+                                 np.asarray(pooled_wrist, dtype=np.float32)), axis=1)
+    input_mean = np.stack([raw_pooled[:, i*768:(i+1)*768].mean(axis=0, dtype=np.float64)
+                           for i in range(2)]).astype(np.float32)
+    input_std = np.stack([raw_pooled[:, i*768:(i+1)*768].std(axis=0, dtype=np.float64)
+                          for i in range(2)]).astype(np.float32)
+    input_std[input_std < 1e-6] = 1.0
+    normalized = np.concatenate([(raw_pooled[:, i*768:(i+1)*768]-input_mean[i])/input_std[i]
+                                 for i in range(2)], axis=1).astype(np.float32)
+    if not torch.cuda.is_available():
+        raise RuntimeError("alignment head requires CUDA")
+    torch.set_num_threads(1); torch.set_num_interop_threads(1)
+    torch.manual_seed(0); torch.cuda.manual_seed_all(0)
+    device = torch.device("cuda:0")
+    model = AlignNoLeftHead().to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=ALIGN_LR, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0)
+    row_trial = np.repeat(np.arange(len(offsets)-1, dtype=np.int32), np.diff(offsets))
+    row_ids = np.concatenate([np.arange(int(hi-lo), dtype=np.int64) for lo, hi in zip(offsets[:-1], offsets[1:])])
+    metadata_u, train_ids, phase_counts, missing_phase = _alignment_coordinates(phase, offsets)
+    rows_by_tid = {int(tid): np.arange(int(offsets[tid]), int(offsets[tid+1]), dtype=np.int64) for tid in train_ids}
+    features_t = torch.from_numpy(normalized).to(device=device, dtype=torch.float32)
+    rng = np.random.default_rng(0)
+    records, loss_sum, align_sum, count = [], 0.0, 0.0, 0
+    for step in range(1, ALIGN_STEPS + 1):
+        ii, jj, negatives, _ = _sample_aligned_batch(rng, rows_by_tid, metadata_u, train_ids)
+        selected = np.concatenate((ii, jj, negatives.reshape(-1)))
+        z = model(features_t[torch.as_tensor(selected, device=device)])
+        zi, zj = z[:ALIGN_BATCH], z[ALIGN_BATCH:2*ALIGN_BATCH]
+        zn = z[2*ALIGN_BATCH:].reshape(ALIGN_BATCH, 4, 128)
+        sp = -torch.sum((zi-zj)**2, dim=1)
+        sn = -torch.sum((zi[:,None,:]-zn)**2, dim=2)
+        loss = F.cross_entropy(torch.cat((sp[:,None], sn), dim=1)/ALIGN_TEMP,
+                               torch.zeros(ALIGN_BATCH, dtype=torch.long, device=device))
+        optimizer.zero_grad(set_to_none=True); loss.backward(); optimizer.step()
+        loss_sum += float(loss.detach().cpu()); align_sum += float((sp > sn.max(dim=1).values).float().mean().detach().cpu()); count += 1
+        if step % 1000 == 0:
+            records.append({"step": step, "loss": loss_sum/count,
+                            "positive_beats_max_negative_fraction": align_sum/count})
+            loss_sum = align_sum = 0.0; count = 0
+        if step in ALIGN_CHECKPOINTS:
+            print(f"{task} graph align_head step={step}/{ALIGN_STEPS}", flush=True)
+    model.eval()
+    with torch.no_grad():
+        phi_rows = np.concatenate([model(features_t[lo:min(n,lo+2048)]).cpu().numpy()
+                                   for lo in range(0,n,2048)]).astype(np.float32)
+    phi_nodes = phi_rows[node_global].copy()
+    train_z = phi_rows[np.isin(row_trial, train_ids)]
+    dim_std = train_z.std(axis=0, dtype=np.float64)
+    from boost.perception.policy_learning.tcn_head import _effective_rank
+    erank = _effective_rank(train_z)
+    lowstd = int(np.sum(dim_std < 1e-4))
+    if lowstd >= 64 or erank < 8:
+        raise RuntimeError(f"alignment collapse hard check failed: low_std={lowstd} rank={erank}")
+    nodes = {"trial": node_trial, "row": node_row, "node_order": node_order,
+             "phase": node_phase, "right_gripper_q": node_grip, "trial_names": trial_names}
+    knn_psi, _ = _knn(psi_nodes); raw_psi, d_psi = _local_tolerances(psi_nodes, knn_psi, nodes)
+    knn_phi, _ = _knn(phi_nodes); raw_phi, d_phi = _local_tolerances(phi_nodes, knn_phi, nodes)
+    zhat, mprev, node_z, node_z_valid, z_mean, z_std, kappa_z = _motion_arrays(
+        states, actions, offsets, node_trial, node_row)
+    nodes["node_z_valid"] = node_z_valid
+    tau_kappa = _row_tau_kappa(phi_rows, row_trial, row_ids)
+    target_g1 = 0.772
+    g1_ref = Path("/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v1/dual_nolw/a1.5/graph/summary.json")
+    g1_node_count = g1_bridge_count = None
+    if g1_ref.is_file():
+        g1 = _json(g1_ref)
+        g1_node_count = g1.get("node_count")
+        bridge_stats = g1.get("bridge_stats", {})
+        g1_bridge_count = bridge_stats.get("cross_trial_bridge_count")
+        target_g1 = bridge_stats.get("cross_trial_bridge_node_fraction", target_g1)
+    c_values = [1.5]
+    first_pairs, first_result = None, None
+    pair_details = []
+    for c_psi in c_values:
+        arrays = {"nodes": nodes, "align_features": phi_nodes, "align_tolerance": d_phi,
+                  "physical_features": psi_nodes, "physical_tolerance": d_psi,
+                  "node_grip": node_grip}
+        pairs, rho, reject, limiting, workers, eligible = _dual_bridges(arrays, c_psi)
+        cross = pairs[node_trial[pairs[:,0]] != node_trial[pairs[:,1]]] if len(pairs) else pairs
+        linked = np.unique(cross.reshape(-1)) if len(cross) else np.zeros(0, dtype=np.int64)
+        fraction = len(linked)/max(1,len(node_trial))
+        pair_details.append({"c_psi": c_psi, "bridge_count": int(len(pairs)),
+                             "cross_trial_bridge_node_fraction": float(fraction)})
+        first_pairs, first_result = (pairs, (rho,reject,limiting,workers,eligible,arrays))
+        if abs(fraction-target_g1) <= 0.15:
+            break
+    else:
+        c_values = [1.0,1.25,1.5,2.0,3.0]
+        pair_details = []
+        candidates = []
+        for c_psi in c_values:
+            arrays = {"nodes": nodes, "align_features": phi_nodes, "align_tolerance": d_phi,
+                      "physical_features": psi_nodes, "physical_tolerance": d_psi,
+                      "node_grip": node_grip}
+            pairs, rho, reject, limiting, workers, eligible = _dual_bridges(arrays, c_psi)
+            cross = pairs[node_trial[pairs[:,0]] != node_trial[pairs[:,1]]] if len(pairs) else pairs
+            linked = np.unique(cross.reshape(-1)) if len(cross) else np.zeros(0, dtype=np.int64)
+            fraction = len(linked)/max(1,len(node_trial))
+            detail = {"c_psi": c_psi, "bridge_count": int(len(pairs)),
+                      "cross_trial_bridge_node_fraction": float(fraction)}
+            pair_details.append(detail)
+            candidates.append((abs(fraction-target_g1), c_psi, pairs, rho, reject, limiting, workers, eligible, arrays))
+        _, chosen, first_pairs, rho, reject, limiting, workers, eligible, arrays = min(candidates, key=lambda x:(x[0],x[1]))
+        first_result = (rho,reject,limiting,workers,eligible,arrays)
+    chosen = float(pair_details[0]["c_psi"] if len(pair_details)==1 else min(pair_details,key=lambda x:abs(x["cross_trial_bridge_node_fraction"]-target_g1))["c_psi"])
+    if first_result is None: raise RuntimeError("no image graph candidate was evaluated")
+    rho,reject,limiting,workers,eligible,arrays = first_result
+    brute = _brute_check(arrays, first_pairs, chosen)
+    inequality = _inequality_check(arrays, first_pairs, chosen)
+    if not brute.get("exact_match") or not inequality:
+        raise RuntimeError(f"graph hard bridge checks failed: brute={brute} inequality={inequality}")
+    graph_obj, node_cost, _ = _graph_costs({"node_row": node_row, "node_trial": node_trial}, first_pairs)
+    cost_rows, candidate_trial, candidate_row, cost_stats = _cost_rows({
+        "row_trial": row_trial, "row_ids": row_ids, "node_trial": node_trial,
+        "node_row": node_row, "trial_names": trial_names, "trial_sizes": np.diff(offsets)}, node_cost)
+    hard = {"brute_check": brute, "inequality_check": bool(inequality),
+            "all_costs_finite": bool(cost_stats["all_costs_finite"]),
+            "all_costs_le_own": bool(cost_stats["all_costs_le_own"])}
+    if not all((brute.get("exact_match"), inequality, hard["all_costs_finite"], hard["all_costs_le_own"])):
+        raise RuntimeError(f"graph hard cost check failed: {hard}")
+    cross = first_pairs[node_trial[first_pairs[:,0]] != node_trial[first_pairs[:,1]]] if len(first_pairs) else first_pairs
+    linked = np.unique(cross.reshape(-1)) if len(cross) else np.zeros(0,dtype=np.int64)
+    summary = {"node_count": int(len(node_row)), "demo_count": int(len(offsets)-1), "row_count": int(n),
+        "bridge_count": int(len(first_pairs)), "same_demo_bridge_count": int(len(first_pairs)-len(cross)),
+        "cross_demo_bridge_count": int(len(cross)), "cross_trial_bridge_node_fraction": float(len(linked)/max(1,len(node_row))),
+        "c_psi": chosen, "c_psi_candidates": pair_details, "g1_reference_node_count": g1_node_count,
+        "g1_reference_cross_trial_bridge_count": g1_bridge_count, "g1_reference_cross_trial_bridge_node_fraction": target_g1,
+        "first_rejection_counts": [int(x) for x in reject], "rho_limiting_counts": [int(x) for x in limiting],
+        "workers": int(workers), "brute_check": brute, "inequality_check": bool(inequality),
+        "row_cost": cost_stats, "tau": float(tau_kappa["tau_cross_trial_16th_neighbor_p90"]),
+        "kappa": float(tau_kappa["kappa_median_5_over_f_delta_5"]), "kappa_z": kappa_z,
+        "align_head": {"loss_log": records, "low_std_dimensions": lowstd, "effective_rank": float(erank),
+                       "std_p10_p50_p90": np.percentile(dim_std,[10,50,90]).tolist(), "hard_check": "pass"},
+        "z_normalization": {"mean": z_mean.tolist(), "std": z_std.tolist()},
+        "alignment_phase_counts_by_trial": phase_counts,
+        "alignment_missing_phase_trials": missing_phase,
+        "alignment_eligible_trial_count": int(len(train_ids)),
+        "hard_checks": hard}
+    temp = out / f".graph.tmp.{os.getpid()}"
+    temp.mkdir()
+    try:
+        _write_npz(temp/"nodes.npz", **nodes)
+        for name, value in (("psi_rows.npy",psi_rows),("psi_nodes.npy",psi_nodes),("phi_rows.npy",phi_rows),
+                            ("phi_nodes.npy",phi_nodes),("D_raw_psi.npy",raw_psi),("D_psi.npy",d_psi),
+                            ("D_raw_phi.npy",raw_phi),("D_phi.npy",d_phi),("node_cost.npy",node_cost),
+                            ("cost_rows.npy",cost_rows),("node_z.npy",node_z),("node_z_valid.npy",node_z_valid),
+                            ("zhat.npy",zhat),("mprev.npy",mprev),("phase.npy",phase)):
+            _write_npy(temp/name,value)
+        from scipy.sparse import save_npz
+        save_npz(temp/"edges_csr.npz",graph_obj)
+        _write_npz(temp/"candidates.npz",trial=candidate_trial,row=candidate_row)
+        _write_npz(temp/"tau_kappa.npz",tau=np.asarray(summary["tau"]),kappa=np.asarray(summary["kappa"]),kappa_z=np.asarray(kappa_z))
+        _write_npz(temp/"z_stats.npz",mean=z_mean,std=z_std)
+        _write_npz(temp/"head_norm.npz",mean=input_mean,std=input_std)
+        for i, label in enumerate(("agentview","wrist")):
+            mean,std,components,center,variance=pca_stats[i]
+            _write_npz(temp/f"pca_{label}.npz",mean=mean,std=std,components=components,center=center,explained_variance_ratio=variance)
+        with (temp/"head_final.pt").open("xb") as stream: torch.save(model.state_dict(),stream)
+        with (temp/"head_log.csv").open("x",newline="",encoding="utf-8") as stream:
+            writer=csv.DictWriter(stream,fieldnames=("step","loss","positive_beats_max_negative_fraction"))
+            writer.writeheader(); writer.writerows(records)
+        _write_json(temp/"summary.json",summary)
+        for path in temp.iterdir():
+            os.replace(path,out/path.name)
+    finally:
+        try: temp.rmdir()
+        except OSError: pass
+    outputs = [out / p.name for p in out.iterdir() if p.is_file() and p.name != "graph.done.json"]
+    result = _finish(out,"graph",source_paths,config,outputs,summary,started)
+    return summary
+
+
+def labels(task: str) -> dict:
+    import numpy as np
+    import torch
+    from boost.perception.policy_learning.v2_labels_abs_fullE import _fullE_targets
+    started=time.perf_counter()
+    root=_task_dir(task); graph_dir=root/"graph"; out=root/"labels"
+    out.mkdir(parents=True,exist_ok=True)
+    source_paths=_input_paths(task)+[graph_dir/n for n in ("nodes.npz","phi_rows.npy","phi_nodes.npy","node_cost.npy","node_z.npy","node_z_valid.npy","z_stats.npz","tau_kappa.npz")]
+    config={"function":"v2_labels_abs_fullE._fullE_targets unmodified","query_rows":"all",
+            "fallback":"G1 fullE rule","label_slots":65,"goal_shape":8}
+    names=("candidate_ids.npy","weights.npy","map_weights.npy","map_slot.npy","candidate_count.npy","energy.npy","summary.json")
+    outputs=[out/n for n in names]
+    cached=_done(out,"labels",source_paths,config,outputs)
+    if cached is not None:return cached["summary"]
+    if any(p.exists() for p in outputs):raise RuntimeError("partial labels output exists")
+    states,actions,offsets,val_demo,constants=_load_source(task)
+    with np.load(graph_dir/"nodes.npz",allow_pickle=False) as saved:nodes={k:saved[k].copy() for k in saved.files}
+    phi=np.load(graph_dir/"phi_rows.npy",mmap_mode="r",allow_pickle=False)
+    phi_nodes=np.load(graph_dir/"phi_nodes.npy",mmap_mode="r",allow_pickle=False)
+    node_cost=np.load(graph_dir/"node_cost.npy",mmap_mode="r",allow_pickle=False)
+    node_z=np.load(graph_dir/"node_z.npy",mmap_mode="r",allow_pickle=False)
+    node_valid=np.load(graph_dir/"node_z_valid.npy",mmap_mode="r",allow_pickle=False)
+    with np.load(graph_dir/"z_stats.npz") as zf:z_mean,z_std=zf["mean"],zf["std"]
+    with np.load(graph_dir/"tau_kappa.npz") as tf:tau,kappa,kappa_z=float(tf["tau"]),float(tf["kappa"]),float(tf["kappa_z"])
+    row_trial=np.repeat(np.arange(len(offsets)-1,dtype=np.int32),np.diff(offsets))
+    row_ids=np.concatenate([np.arange(int(hi-lo),dtype=np.int64) for lo,hi in zip(offsets[:-1],offsets[1:])])
+    zhat=np.load(graph_dir/"zhat.npy",mmap_mode="r",allow_pickle=False)
+    mprev=np.load(graph_dir/"mprev.npy",mmap_mode="r",allow_pickle=False)
+    grip=np.load(_task_dir(task)/"grip_q.npy",mmap_mode="r",allow_pickle=False)
+    result=_fullE_targets(np.asarray(phi,dtype=np.float32),row_trial,row_ids,np.asarray(grip,dtype=np.float64),
+        np.asarray(zhat,dtype=np.float32),np.asarray(mprev,dtype=np.float32),np.asarray(phi_nodes,dtype=np.float32),
+        nodes,np.asarray(node_cost,dtype=np.float64),np.asarray(node_z,dtype=np.float32),np.asarray(node_valid,dtype=bool),
+        np.zeros((len(node_cost),10),dtype=np.float32),np.asarray(z_mean,dtype=np.float64),np.asarray(z_std,dtype=np.float64),
+        tau,kappa,kappa_z,torch.device("cuda:0" if torch.cuda.is_available() else "cpu"))
+    counts=np.asarray(result["candidate_count"],dtype=np.int64)
+    primary=np.asarray(result["candidate_count_primary"],dtype=np.int64)
+    before_cap=np.asarray(result["candidate_count_before_cap"],dtype=np.int64)
+    summary={"row_count":len(row_trial),"candidate_count_p50_p90":np.percentile(counts,[50,90]).tolist(),
+        "candidate_count_mean":float(np.mean(counts)),
+        "candidate_count_primary_p50_p90":np.percentile(primary,[50,90]).tolist(),
+        "candidate_count_before_cap_p50_p90":np.percentile(before_cap,[50,90]).tolist(),
+        "fallback_grip_count":int(result["fallback_grip_count"]),
+        "fallback_nearest_count":int(result["fallback_nearest_count"]),
+        "other_candidate_fraction":float(result["other_candidate_fraction"]),
+        "other_weight_mass_mean":float(result["other_weight_mass_mean"]),
+        "max_weight_other_trial_fraction":float(result["max_weight_other_trial_fraction"]),
+        "map_slot_fraction":float(result["map_slot_fraction"]),
+        "solver_fallback_count":int(result["solver_fallback_count"]),
+        "solver_not_converged_count":int(result["solver_not_converged_count"])}
+    temp=out/f".labels.tmp.{os.getpid()}";temp.mkdir()
+    try:
+        for name,key in (("candidate_ids.npy","candidate_ids"),("weights.npy","weights"),
+            ("map_weights.npy","map_weights"),("map_slot.npy","map_slot"),
+            ("candidate_count.npy","candidate_count"),("energy.npy","energy")):
+            _write_npy(temp/name,result[key])
+        _write_json(temp/"summary.json",summary)
+        for p in temp.iterdir():os.replace(p,out/p.name)
+    finally:
+        try:temp.rmdir()
+        except OSError:pass
+    _finish(out,"labels",source_paths,config,outputs,summary,started)
+    return summary
+
+
+def _rpc_read(conn):
+    import numpy as np
+    header=json.loads(conn.recv_bytes().decode("utf-8")); arrays=[]
+    for desc in header.get("arrays",[]):
+        raw=conn.recv_bytes(); dtype=np.dtype(desc["dtype"])
+        arr=np.frombuffer(raw,dtype=dtype).reshape(desc["shape"]).copy(); arrays.append(arr)
+    return header,arrays
+
+
+def _rpc_write(conn, header: dict, arrays=()):
+    import numpy as np
+    descr=[]; normalized=[]
+    for arr in arrays:
+        value=np.ascontiguousarray(arr)
+        descr.append({"dtype":value.dtype.str,"shape":list(value.shape)})
+        normalized.append(value)
+    header=dict(header);header["arrays"]=descr
+    conn.send_bytes(json.dumps(header,separators=(",",":"),allow_nan=False).encode("utf-8"))
+    for value in normalized:conn.send_bytes(memoryview(value).cast("B"))
+
+
+def _load_rpc_context(task: str, operation: str):
+    import numpy as np
+    import torch
+    from boost.perception.image_graph_theia_t.embedding import load_theia_model
+    context={"tiny":None,"base":None}
+    if operation in ("pooled","teacher") or operation.startswith("eval_"):
+        context["tiny"]=load_theia_model()
+    if operation=="tokens" or operation.startswith("eval_final_") or operation.startswith("eval_bc_"):
+        from boost.perception.policy_learning.v3_stages import _load_base_model
+        context["base"]=_load_base_model()
+    if operation=="teacher":
+        from boost.perception.policy_learning.dual_nolw import AlignNoLeftHead
+        root=_task_dir(task);graph_dir=root/"graph"
+        head=AlignNoLeftHead().cuda()
+        head.load_state_dict(torch.load(graph_dir/"head_final.pt",map_location="cuda",weights_only=True));head.eval()
+        context["head"]=head
+        context["nodes"]={k:v for k,v in np.load(graph_dir/"nodes.npz",allow_pickle=False).items()}
+        context["phi_nodes"]=np.load(graph_dir/"phi_nodes.npy",mmap_mode="r",allow_pickle=False)
+        context["node_cost"]=np.load(graph_dir/"node_cost.npy",mmap_mode="r",allow_pickle=False)
+        context["node_z"]=np.load(graph_dir/"node_z.npy",mmap_mode="r",allow_pickle=False)
+        context["node_z_valid"]=np.load(graph_dir/"node_z_valid.npy",mmap_mode="r",allow_pickle=False)
+        with np.load(graph_dir/"head_norm.npz") as z:context["head_mean"],context["head_std"]=z["mean"],z["std"]
+        with np.load(graph_dir/"z_stats.npz") as z:context["z_mean"],context["z_std"]=z["mean"],z["std"]
+        with np.load(graph_dir/"tau_kappa.npz") as z:context["tau"],context["kappa"],context["kappa_z"]=float(z["tau"]),float(z["kappa"]),float(z["kappa_z"])
+    if operation.startswith("eval_final_") or operation.startswith("eval_bc_"):
+        policy="final" if operation.startswith("eval_final_") else "bc"
+        step=int(operation.rsplit("_",1)[1]);root=_task_dir(task);graph_dir=root/"graph"
+        from boost.perception.policy_learning.v3_head import HeadTokenPool
+        from boost.perception.policy_learning.flow_model import ConditionalFlowVectorField
+        pool=HeadTokenPool().cuda().eval(); flow=ConditionalFlowVectorField(225 if policy=="final" else 217,8 if policy=="final" else 112).cuda().eval()
+        ckpt=torch.load(root/policy/f"ema_{step}.pt",map_location="cuda",weights_only=True)
+        pool.load_state_dict(ckpt["pool"]);flow.load_state_dict(ckpt["flow"])
+        context.update({"pool":pool,"flow":flow,"policy":policy,"step":step,"task":task})
+        with np.load(graph_dir/"pca_wrist.npz") as z:context["pca_wrist"]={k:z[k] for k in z.files}
+        with np.load(root/policy/"norm.npz") as z:context["norm"]={k:z[k] for k in z.files}
+        with np.load(graph_dir/"z_stats.npz") as z:context["z_stats"]={k:z[k] for k in z.files}
+    return context
+
+
+def _condition_check(context: dict, arrays: list) -> dict:
+    import numpy as np
+    import torch
+    from boost.perception.image_graph_theia_t.embedding import _forward_batch
+    images, proprio, rows = arrays[:3]
+    rows = np.asarray(rows, dtype=np.int64).reshape(-1)
+    images = np.asarray(images, dtype=np.uint8)
+    prop = np.asarray(proprio, dtype=np.float32)
+    token = torch.from_numpy(images[:, 0]).to("cuda", dtype=torch.uint8)
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+        tokens = context["base"].forward_feature(token)
+    h = context["pool"](tokens.float())
+    wrist_pool = _forward_batch(context["tiny"], [frame for frame in images[:, 1]])
+    p = context["pca_wrist"]
+    wrist = ((wrist_pool.astype(np.float32) - p["mean"]) / p["std"]) @ p["components"].T - p["center"]
+    norm = context["norm"]
+    prop_norm = (prop - norm["proprio_mean"]) / norm["proprio_std"]
+    actual_parts = [h, torch.as_tensor(wrist, device="cuda"), torch.as_tensor(prop_norm, device="cuda")]
+    root = _task_dir(context["task"])
+    expected_token_map = np.load(root / "tokens.npy", mmap_mode="r", allow_pickle=False)
+    cached_tokens = torch.from_numpy(np.asarray(expected_token_map[rows], dtype=np.float32)).to("cuda")
+    with torch.inference_mode():
+        expected_h = context["pool"](cached_tokens)
+    psi = np.load(root / "graph/psi_rows.npy", mmap_mode="r", allow_pickle=False)
+    wrist_raw = np.asarray(psi[rows, 64:128], dtype=np.float32)
+    expected_wrist = (wrist_raw - norm["wrist_mean"]) / norm["wrist_std"]
+    proprio_cache = np.load(root / "proprio.npy", mmap_mode="r", allow_pickle=False)
+    expected_prop = (np.asarray(proprio_cache[rows], dtype=np.float32) - norm["proprio_mean"]) / norm["proprio_std"]
+    expected_parts = [expected_h, torch.as_tensor(expected_wrist, device="cuda"),
+                      torch.as_tensor(expected_prop, device="cuda")]
+    if context["policy"] == "final":
+        zstats = context["z_stats"]
+        zhat = np.load(root / "graph/zhat.npy", mmap_mode="r", allow_pickle=False)
+        mprev = np.load(root / "graph/mprev.npy", mmap_mode="r", allow_pickle=False)
+        m = np.asarray(mprev[rows], dtype=np.float32).reshape(-1, 1)
+        zbar = (np.asarray(zhat[rows], dtype=np.float32) - zstats["mean"]) / zstats["std"]
+        zbar = np.where(m > 0, zbar, 0.0)
+        actual_parts.extend((torch.as_tensor(zbar, device="cuda"), torch.as_tensor(m, device="cuda")))
+        expected_parts.extend((torch.as_tensor(zbar, device="cuda"), torch.as_tensor(m, device="cuda")))
+    actual = torch.cat(actual_parts, dim=1)
+    expected = torch.cat(expected_parts, dim=1)
+    delta = float(torch.max(torch.abs(actual - expected)).item())
+    return {"condition_max_abs_delta": delta, "rows": rows.tolist(),
+            "condition_dim": int(actual.shape[1]), "passed": bool(delta <= 1e-2)}
+
+
+def _server_request(task: str, operation: str, context: dict, arrays: list):
+    import numpy as np
+    import torch
+    if operation=="pooled":
+        from boost.perception.image_graph_theia_t.embedding import _forward_batch
+        return {},[_forward_batch(context["tiny"],[x for x in arrays[0]])]
+    if operation=="tokens":
+        images=arrays[0]
+        image=torch.from_numpy(images).to("cuda",dtype=torch.uint8)
+        with torch.inference_mode(),torch.autocast("cuda",dtype=torch.float16):value=context["base"].forward_feature(image)
+        if tuple(value.shape[1:])!=(196,768):raise RuntimeError(f"base token shape {tuple(value.shape)}")
+        return {},[value.float().cpu().numpy().astype(np.float16)]
+    if operation=="teacher":
+        from boost.perception.image_graph_theia_t.embedding import _forward_batch
+        from boost.perception.policy_learning.v2_labels_abs_fullE import _fullE_targets
+        pooled=_forward_batch(context["tiny"],[arrays[0][0],arrays[0][1]])
+        with torch.inference_mode():
+            raw=np.concatenate([np.asarray(pooled[i],dtype=np.float32) for i in range(2)])
+            feat=np.concatenate([(raw[i*768:(i+1)*768]-context["head_mean"][i])/context["head_std"][i] for i in range(2)])[None]
+            phi=context["head"](torch.as_tensor(feat,device="cuda",dtype=torch.float32)).cpu().numpy()
+        zhat,mprev,grip=arrays[1],arrays[2],arrays[3]
+        result=_fullE_targets(phi,np.asarray([-1],np.int32),np.asarray([0],np.int64),np.asarray([float(grip[0])]),
+            np.asarray(zhat,dtype=np.float32).reshape(1,7),np.asarray([float(mprev[0])],dtype=np.float32),
+            np.asarray(context["phi_nodes"],dtype=np.float32),context["nodes"],np.asarray(context["node_cost"],dtype=np.float64),
+            np.asarray(context["node_z"],dtype=np.float32),np.asarray(context["node_z_valid"],dtype=bool),
+            np.zeros((len(context["node_cost"]),10),dtype=np.float32),np.asarray(context["z_mean"],dtype=np.float64),
+            np.asarray(context["z_std"],dtype=np.float64),context["tau"],context["kappa"],context["kappa_z"],torch.device("cuda"))
+        header={"candidate_count":int(result["candidate_count"][0]),"map_slot":bool(result["map_slot"][0])}
+        return header,[result["candidate_ids"],result["map_weights"],result["weights"],result["energy"]]
+    if operation.startswith("eval_final_") or operation.startswith("eval_bc_"):
+        from boost.perception.image_graph_theia_t.embedding import _forward_batch
+        from boost.perception.policy_learning.v3_head import HeadTokenPool
+        from boost.perception.policy_learning.flow_model import flow_sample
+        images,proprio,zhat,mprev,meta=arrays
+        images=np.asarray(images,dtype=np.uint8)
+        agent=images
+        # Base-token input is the first camera, while Theia-tiny pooled wrist is used for PCA.
+        token=torch.from_numpy(agent[:,0]).to("cuda",dtype=torch.uint8)
+        with torch.inference_mode(),torch.autocast("cuda",dtype=torch.float16):tokens=context["base"].forward_feature(token)
+        h=context["pool"](tokens.float())
+        wrist_pool=_forward_batch(context["tiny"],[x for x in agent[:,1]])
+        p=context["pca_wrist"]
+        wrist=((wrist_pool.astype(np.float32)-p["mean"])/p["std"])@p["components"].T-p["center"]
+        norm=context["norm"]
+        pnorm=(proprio.astype(np.float32)-norm["proprio_mean"])/norm["proprio_std"]
+        if context["policy"]=="final":
+            zstats=context["z_stats"]
+            zbar=(zhat.astype(np.float32)-zstats["mean"])/zstats["std"]
+            zbar=np.where(mprev[:,None]>0,zbar,0.0)
+            cond=torch.cat((h,torch.as_tensor(wrist,device="cuda"),torch.as_tensor(pnorm,device="cuda"),
+                torch.as_tensor(zbar,device="cuda"),torch.as_tensor(mprev[:,None],device="cuda")),dim=1)
+            seed=int(meta[0,0]);decision=int(meta[0,1])
+            noise=np.random.default_rng([seed,decision]).standard_normal((1,8)).astype(np.float32)
+            init=torch.as_tensor(noise,device="cuda")
+            out=flow_sample(context["flow"],cond,steps=10,initial=init).cpu().numpy().astype(np.float32)
+            return {},[out]
+        cond=torch.cat((h,torch.as_tensor(wrist,device="cuda"),torch.as_tensor(pnorm,device="cuda")),dim=1)
+        seed=int(meta[0,0]);decision=int(meta[0,1])
+        noise=np.random.default_rng([seed,decision]).standard_normal((1,112)).astype(np.float32)
+        out=flow_sample(context["flow"],cond,steps=10,initial=torch.as_tensor(noise,device="cuda")).cpu().numpy().astype(np.float32)
+        return {},[out.reshape(1,16,7)]
+    raise ValueError(operation)
+
+
+def serve(task: str, operation: str, socket_path: str) -> int:
+    import torch
+    torch.set_num_threads(1);torch.set_num_interop_threads(1)
+    if not torch.cuda.is_available():raise RuntimeError("EMB RPC requires CUDA")
+    path=Path(socket_path)
+    try:path.unlink()
+    except FileNotFoundError:pass
+    path.parent.mkdir(parents=True,exist_ok=True)
+    listener=__import__("multiprocessing.connection",fromlist=["Listener"]).Listener(str(path),family="AF_UNIX")
+    context=_load_rpc_context(task,operation)
+    print(json.dumps({"rpc_ready":str(path),"operation":operation,"gpu":torch.cuda.get_device_name(0)}),flush=True)
+    try:
+        while True:
+            conn=listener.accept()
+            try:
+                while True:
+                    header,arrays=_rpc_read(conn)
+                    if header.get("op")=="shutdown":
+                        _rpc_write(conn,{"ok":True});return 0
+                    try:
+                        if header.get("op")=="condition_check":
+                            result,outputs=_condition_check(context,arrays),[]
+                        else:
+                            result,outputs=_server_request(task,operation,context,arrays)
+                        _rpc_write(conn,{"ok":True,**result},outputs)
+                    except BaseException as exc:
+                        _rpc_write(conn,{"ok":False,"error_type":type(exc).__name__,"error":str(exc)})
+                        raise
+            except (EOFError,ConnectionResetError):
+                pass
+            finally:conn.close()
+    finally:
+        listener.close()
+        try:path.unlink()
+        except FileNotFoundError:pass
+
+
+def train(task: str, policy: str) -> dict:
+    import numpy as np
+    import torch
+    from boost.perception.policy_learning.v3_head import HeadTokenPool, token_grid_affine_crop
+    from boost.perception.policy_learning.flow_model import ConditionalFlowVectorField
+    from boost.perception.policy_learning.v3_stages import _learning_rate, _ema_decay, _flow_loss, _write_checkpoint_once
+    root=_task_dir(task);out=root/policy;out.mkdir(parents=True,exist_ok=True)
+    tokens_path=root/"tokens.npy";graph_dir=root/"graph";states,actions,offsets,val_demo,constants=_load_source(task)
+    labels_dir=root/"labels"
+    sources=_input_paths(task)+[tokens_path,root/"proprio.npy",graph_dir/"psi_rows.npy",
+        graph_dir/"zhat.npy",graph_dir/"mprev.npy"]
+    if policy=="final":sources += [labels_dir/n for n in ("goals.npy","weights.npy")]
+    config={"policy":policy,"pool":"HeadTokenPool","flow":"ConditionalFlowVectorField",
+        "condition_dim":225 if policy=="final" else 217,"output_dim":8 if policy=="final" else 112,
+        "steps":100000,"batch":256,"seed":0,"checkpoints":list(CHECKPOINTS),
+        "token_access":"sorted random memmap gather, fp16 to device","crop":"G1 token-grid affine crop"}
+    outputs=[out/f"ema_{s}.pt" for s in CHECKPOINTS]+[out/"norm.npz",out/"summary.json"]
+    cached=_done(out,f"train_{policy}",sources,config,outputs)
+    if cached is not None:return cached["summary"]
+    if any(p.exists() for p in outputs):raise RuntimeError(f"partial train output exists for {task}/{policy}")
+    if not tokens_path.is_file():raise FileNotFoundError(tokens_path)
+    torch.set_num_threads(1);torch.set_num_interop_threads(1);torch.manual_seed(0);torch.cuda.manual_seed_all(0)
+    if not torch.cuda.is_available():raise RuntimeError("flow training requires CUDA")
+    device=torch.device("cuda:0");torch.cuda.reset_peak_memory_stats(device)
+    tokens=np.load(tokens_path,mmap_mode="r",allow_pickle=False)
+    if tokens.shape!=(len(states),196,768) or tokens.dtype!=np.float16:raise RuntimeError(f"tokens shape/dtype {tokens.shape}/{tokens.dtype}")
+    psi=np.load(graph_dir/"psi_rows.npy",mmap_mode="r",allow_pickle=False)
+    proprio=np.load(root/"proprio.npy",mmap_mode="r",allow_pickle=False)
+    zhat=np.load(graph_dir/"zhat.npy",mmap_mode="r",allow_pickle=False);mprev=np.load(graph_dir/"mprev.npy",mmap_mode="r",allow_pickle=False)
+    wrist_raw=np.asarray(psi[:,64:128],dtype=np.float32)
+    wrist_mean=wrist_raw.mean(axis=0,dtype=np.float64).astype(np.float32);wrist_std=wrist_raw.std(axis=0,dtype=np.float64).astype(np.float32);wrist_std[wrist_std<1e-6]=1
+    prop_raw=np.asarray(proprio,dtype=np.float32)
+    prop_mean=prop_raw.mean(axis=0,dtype=np.float64).astype(np.float32);prop_std=prop_raw.std(axis=0,dtype=np.float64).astype(np.float32);prop_std[prop_std<1e-6]=1
+    wrist_gpu=torch.as_tensor((wrist_raw-wrist_mean)/wrist_std,device=device,dtype=torch.float32)
+    prop_gpu=torch.as_tensor((prop_raw-prop_mean)/prop_std,device=device,dtype=torch.float32)
+    zstats=np.load(graph_dir/"z_stats.npz")
+    zmean=torch.as_tensor(zstats["mean"],device=device,dtype=torch.float32);zstd=torch.as_tensor(zstats["std"],device=device,dtype=torch.float32)
+    zhat_gpu=torch.as_tensor(np.asarray(zhat,dtype=np.float32),device=device);mprev_gpu=torch.as_tensor(np.asarray(mprev,dtype=np.float32),device=device)
+    pool=HeadTokenPool().to(device);flow=ConditionalFlowVectorField(config["condition_dim"],config["output_dim"]).to(device)
+    optimizer=torch.optim.Adam([*pool.parameters(),*flow.parameters()],lr=0.0,betas=(0.9,0.999),eps=1e-8,weight_decay=0.0)
+    ema_pool={k:v.detach().clone() for k,v in pool.state_dict().items()};ema_flow={k:v.detach().clone() for k,v in flow.state_dict().items()}
+    generator=torch.Generator(device=device);generator.manual_seed(0);beta_dist=torch.distributions.Beta(torch.tensor(1.5,device=device),torch.tensor(1.0,device=device))
+    if policy=="final":
+        goals=np.load(labels_dir/"goals.npy",mmap_mode="r",allow_pickle=False);weights=np.load(labels_dir/"weights.npy",mmap_mode="r",allow_pickle=False)
+        goals_gpu=torch.as_tensor(np.asarray(goals,dtype=np.float32),device=device);weights_gpu=torch.as_tensor(np.asarray(weights,dtype=np.float32),device=device)
+        target_chunks=None;mask_gpu=None
+    else:
+        goals_gpu=weights_gpu=None
+        n=len(actions);target_chunks=np.zeros((len(states),16,7),dtype=np.float32);valid=np.zeros((len(states),16),dtype=np.float32)
+        for lo,hi in zip(offsets[:-1],offsets[1:]):
+            lo=int(lo);hi=int(hi)
+            for r in range(lo,hi):
+                count=min(16,hi-r);target_chunks[r,:count]=actions[r:r+count];target_chunks[r,count:]=actions[hi-1];valid[r,:count]=1
+        targets_gpu=torch.as_tensor(target_chunks.reshape(len(states),112),device=device)
+        mask_gpu=torch.as_tensor(np.repeat(valid,7,axis=1),device=device)
+    loss_records=[];started=time.perf_counter();interval=time.perf_counter();last=0
+    for step in range(1,STEPS+1):
+        picks=torch.randint(len(states),(BATCH,),device=device,generator=generator)
+        ids=picks.detach().cpu().numpy().astype(np.int64)
+        order=np.argsort(ids,kind="stable");sorted_tokens=np.asarray(tokens[ids[order]],dtype=np.float16)
+        batch_np=np.empty_like(sorted_tokens);batch_np[order]=sorted_tokens
+        token_batch=torch.from_numpy(batch_np.copy()).to(device=device,dtype=torch.float32)
+        scale=0.85+0.15*torch.rand(BATCH,device=device,generator=generator);span=1.0-scale
+        cx=(2*torch.rand(BATCH,device=device,generator=generator)-1)*span;cy=(2*torch.rand(BATCH,device=device,generator=generator)-1)*span
+        token_aug=token_grid_affine_crop(token_batch,torch.stack((scale,cx,cy),dim=1));h=pool(token_aug)
+        cond_parts=[h,wrist_gpu[picks],prop_gpu[picks]]
+        if policy=="final":
+            mb=mprev_gpu[picks,None];zb=(zhat_gpu[picks]-zmean)/zstd;zb=torch.where(mb>0,zb,torch.zeros_like(zb));cond_parts += [zb*mb,mb]
+            probs=weights_gpu[picks];cum=torch.cumsum(probs,dim=1);u=torch.rand((BATCH,1),device=device,generator=generator)*cum[:,-1:]
+            slots=torch.sum(cum<=u,dim=1).clamp(max=64);target=goals_gpu[picks,slots]
+        else:target=targets_gpu[picks]
+        cond=torch.cat(cond_parts,dim=1);noise=torch.randn(target.shape,device=device,generator=generator);beta=beta_dist.sample((BATCH,1));times=0.999*(1-beta)
+        mixed=(1-times)*noise+times*target;prediction=flow(cond,mixed,times)
+        if policy=="bc":
+            row=torch.mean((prediction-(target-noise))**2,dim=1)
+            mask=mask_gpu[picks];loss=(torch.sum(((prediction-(target-noise))**2)*mask,dim=1)/torch.clamp(mask.sum(dim=1),min=1)).mean();mse=loss
+        else:loss,mse=_flow_loss(prediction,target,noise)
+        if not torch.isfinite(loss):raise RuntimeError(f"nonfinite {policy} loss at {step}")
+        optimizer.zero_grad(set_to_none=True);loss.backward()
+        for group in optimizer.param_groups:group["lr"]=_learning_rate(step-1)
+        optimizer.step();decay=_ema_decay(step-1)
+        with torch.no_grad():
+            for k,v in pool.state_dict().items():ema_pool[k].mul_(decay).add_(v,alpha=1-decay)
+            for k,v in flow.state_dict().items():ema_flow[k].mul_(decay).add_(v,alpha=1-decay)
+        if step==1000 or step%5000==0:
+            secs=(time.perf_counter()-interval)/(step-last);remain=(time.perf_counter()-started)/step*(STEPS-step)
+            loss_records.append({"step":step,"loss":float(loss.detach().cpu()),"mse":float(mse.detach().cpu()),"step_seconds":secs,"eta_seconds":remain})
+            print(f"{task} {policy} step={step}/{STEPS} mse={float(mse.detach().cpu()):.8g} step_seconds={secs:.5f} eta_seconds={remain:.1f}",flush=True)
+            interval=time.perf_counter();last=step
+        if step in CHECKPOINTS:
+            path=out/f"ema_{step}.pt"
+            state={"pool":{k:v.detach().cpu().clone() for k,v in ema_pool.items()},"flow":{k:v.detach().cpu().clone() for k,v in ema_flow.items()}}
+            _write_checkpoint_once(path,state)
+            check=torch.load(path,map_location="cpu",weights_only=True)
+            if set(check)!={"pool","flow"}:raise RuntimeError(f"checkpoint readback keys {list(check)}")
+            print(f"{task} {policy} checkpoint={step} bytes={path.stat().st_size} sha256={_sha(path)} readback=pass",flush=True)
+    norm_path=out/"norm.npz";_write_npz(norm_path,wrist_mean=wrist_mean,wrist_std=wrist_std,proprio_mean=prop_mean,proprio_std=prop_std)
+    summary={"policy":policy,"row_count":len(states),"train_rows":len(states),"steps":STEPS,"batch":BATCH,
+             "condition_dim":config["condition_dim"],"output_dim":config["output_dim"],"loss_and_timing":loss_records,
+             "wall_time_s":time.perf_counter()-started,"device":torch.cuda.get_device_name(0),
+             "gpu_peak_allocated_bytes":int(torch.cuda.max_memory_allocated(device)),"gpu_peak_reserved_bytes":int(torch.cuda.max_memory_reserved(device)),
+             "checkpoint_sha256":{str(s):_sha(out/f"ema_{s}.pt") for s in CHECKPOINTS}}
+    _write_json(out/"summary.json",summary)
+    outputs=[out/f"ema_{s}.pt" for s in CHECKPOINTS]+[norm_path,out/"summary.json"]
+    _finish(out,f"train_{policy}",sources,config,outputs,summary,started)
+    return summary
+
+
+def cleanup(task: str) -> dict:
+    import torch
+    root=_task_dir(task);path=root/"tokens.npy";started=time.perf_counter()
+    output=root/"cleanup_summary.json"
+    eval_markers=[root/f"eval_{policy}_{step}.done.json" for policy in ("final","bc") for step in CHECKPOINTS]
+    inputs=_input_paths(task)+[root/"tokens_summary.json",root/"graph/nodes.npz"]+eval_markers
+    for policy in ("final","bc"):
+        inputs += [root/policy/f"ema_{step}.pt" for step in CHECKPOINTS]
+    config={"delete_tokens_after_all_evaluations":True,"checkpoint_readback":list(CHECKPOINTS)}
+    cached=_done(root,"cleanup",inputs,config,[output])
+    if cached is not None:return cached["summary"]
+    if not path.is_file():raise FileNotFoundError(f"cleanup requires token cache: {path}")
+    missing=[str(marker) for marker in eval_markers if not marker.is_file()]
+    if missing:raise RuntimeError(f"cleanup requires all eight complete evaluation markers: {missing}")
+    for policy in ("final","bc"):
+        for step in CHECKPOINTS:
+            ck=root/policy/f"ema_{step}.pt"
+            state=torch.load(ck,map_location="cpu",weights_only=True)
+            if set(state)!={"pool","flow"}:raise RuntimeError(f"invalid checkpoint readback {ck}")
+    token_sha=_sha(path);bytes_before=path.stat().st_size
+    path.unlink()
+    summary={"task":task,"tokens_deleted":True,"bytes":bytes_before,"token_sha256_before_delete":token_sha,
+        "checkpoint_readback":"pass","eval_markers":[str(x) for x in eval_markers],
+        "wall_time_s":time.perf_counter()-started}
+    _write_json(output,summary);_finish(root,"cleanup",inputs,config,[output],summary,started)
+    return summary
+
+
+def main() -> int:
+    p=argparse.ArgumentParser();sub=p.add_subparsers(dest="command",required=True)
+    s=sub.add_parser("serve");s.add_argument("task",choices=tuple(SOURCE));s.add_argument("operation");s.add_argument("socket")
+    for name in ("graph","labels","train_final","train_bc","cleanup"):
+        q=sub.add_parser(name);q.add_argument("task",choices=tuple(SOURCE))
+    a=p.parse_args()
+    if a.command=="serve":return serve(a.task,a.operation,a.socket)
+    if a.command=="graph":graph(a.task)
+    elif a.command=="labels":labels(a.task)
+    elif a.command=="train_final":train(a.task,"final")
+    elif a.command=="train_bc":train(a.task,"bc")
+    elif a.command=="cleanup":print(json.dumps(cleanup(a.task),sort_keys=True))
+    return 0
+
+
+if __name__=="__main__":raise SystemExit(main())

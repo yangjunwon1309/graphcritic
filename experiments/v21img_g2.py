@@ -1614,11 +1614,350 @@ def run_all() -> dict:
     return gate
 
 
+def _format_value(value) -> str:
+    if value is None:
+        return "—"
+    if isinstance(value, (list, tuple)):
+        return " / ".join(_format_value(item) for item in value)
+    if isinstance(value, float):
+        return f"{value:.6g}"
+    return str(value)
+
+
+def _report_table(columns: tuple[str, ...], rows) -> list[str]:
+    return ["", "| " + " | ".join(columns) + " |", "|" + "|".join("---" for _ in columns) + "|",
+            *("| " + " | ".join(map(_format_value, row)) + " |" for row in rows), ""]
+
+
+def _labels_summary(path: Path) -> tuple:
+    value = read_json(path)
+    fallback = (value["fallback_grip_count"] + value["fallback_nearest_count"]) / value["row_count"]
+    return value["candidate_count_p50_p90"], fallback, value["map_slot_fraction"], value["other_weight_mass_mean"]
+
+
+def _old_image_subset(task: str, query) -> tuple:
+    import numpy as np
+
+    root = OUT / task
+    _states, _actions, offsets, _val, _normalized = _load(task)
+    with np.load(root / "graph/nodes.npz", allow_pickle=False) as nodes:
+        node_trial = nodes["trial"]
+        node_row = nodes["row"]
+        node_grip = nodes["right_gripper_q"]
+    with np.load(root / "graph/tau_kappa.npz", allow_pickle=False) as constants:
+        tau = float(constants["tau"])
+    trial = np.searchsorted(offsets, query, side="right") - 1
+    grip = np.load(root / "grip_q.npy", mmap_mode="r", allow_pickle=False)[query].astype(np.float64)
+    labels = root / "labels"
+    weights = np.load(labels / "weights.npy", mmap_mode="r", allow_pickle=False)[query]
+    ids = np.load(labels / "candidate_ids.npy", mmap_mode="r", allow_pickle=False)[query]
+    counts = np.load(labels / "candidate_count.npy", mmap_mode="r", allow_pickle=False)[query]
+    map_slot = np.load(labels / "map_slot.npy", mmap_mode="r", allow_pickle=False)[query]
+    first = ids[:, 0]
+    phi = np.load(root / "graph/phi_rows.npy", mmap_mode="r", allow_pickle=False)[query]
+    phi_node = np.load(root / "graph/phi_nodes.npy", mmap_mode="r", allow_pickle=False)[first]
+    distance = np.linalg.norm(phi.astype(np.float64) - phi_node, axis=1).astype(np.float32)
+    nonfuture = (node_trial[first] == trial) & (node_row[first] <= query - offsets[trial])
+    # FullE only falls back when every primary candidate is excluded. The first
+    # saved candidate then fails at least one primary condition.
+    fallback = (distance > tau) | (np.abs(grip - node_grip[first]) >= .24) | nonfuture
+    if np.any(fallback & (counts != 1)):
+        raise RuntimeError(f"{task}: saved image fallback cannot be reconstructed")
+    other = node_trial[ids] != trial[:, None]
+    return (np.percentile(counts, [50, 90]).tolist(), float(fallback.mean()), float(map_slot.mean()),
+            float(np.sum(weights[:, :ids.shape[1]] * other, axis=1, dtype=np.float64).mean()))
+
+
+def _teacher_fallback(path: Path) -> float | None:
+    explicit = []
+    for episode in sorted(path.glob("sim_truth_seed_*.json")):
+        for decision in read_json(episode)["decisions"]:
+            policy = decision.get("policy", {})
+            if isinstance(policy.get("fallback"), bool):
+                explicit.append(policy["fallback"])
+            elif "fallback_grip_count" in policy and "fallback_nearest_count" in policy:
+                explicit.append(bool(policy["fallback_grip_count"] + policy["fallback_nearest_count"]))
+    return sum(explicit) / len(explicit) if explicit else None
+
+
+def _previous_bridge_reference(task: str) -> dict:
+    import numpy as np
+    from scipy.sparse import load_npz, triu
+
+    states, _actions, offsets, _val, _normalized = _load(task)
+    u = np.load(task_root(task) / "tables/u.npy", allow_pickle=False)
+    old = OUT / task / "graph"
+    with np.load(old / "nodes.npz", allow_pickle=False) as nodes:
+        trial = nodes["trial"]
+        glob = offsets[trial] + nodes["row"]
+    edges = triu(load_npz(old / "edges_csr.npz"), k=1).tocoo()
+    image = _b1_metrics(states, u, glob, trial, np.column_stack((edges.row, edges.col)))
+    pose_root = SOURCE[task].parent / ("v21b" if task == "sqwo" else "v21wb") / "graph"
+    pose_nodes = np.load(pose_root / "node_rows.npy", allow_pickle=False)
+    pose_pairs = np.load(pose_root / "component_edges_upper.npy", allow_pickle=False)
+    pose_trial = np.searchsorted(offsets, pose_nodes, side="right") - 1
+    return {"image": image, "pose": _b1_metrics(states, u, pose_nodes, pose_trial, pose_pairs)}
+
+
+def _saved_successes(path: Path) -> tuple[int, int] | None:
+    if not path.is_file():
+        return None
+    data = (json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line)
+    selected = {int(row["seed"]): bool(row["success"]) for row in data if 1000 <= int(row["seed"]) <= 1049}
+    return sum(selected.values()), len(selected)
+
+
+def _publish_first_graph() -> dict:
+    attempt = 2
+    selection = _selection(attempt)
+    result = read_json(_attempt_root(attempt) / "summary.json")
+    if (selection["psi"]["key"], selection["c_phi"], selection["c_psi"],
+            result["chosen_tau_percentile"]) != ("g2_d64_vm0", .35, 1.5, 25):
+        raise RuntimeError("the first completed graph differs from the requested graph")
+    evaluations = {}
+    for task in TASKS:
+        base = _graph_dir(attempt, task).parent
+        record = read_json(base / "eval_teacher/eval_teacher.done.json")
+        evaluations[task] = record["summary"]
+        if evaluations[task]["episodes"] != 50 or evaluations[task]["seeds"] != list(range(1000, 1050)):
+            raise RuntimeError(f"{task} has incomplete teacher evaluation")
+    if evaluations["sqwo"]["successes"] != 20:
+        raise RuntimeError("the saved sqwo success count differs from 20/50")
+    for task in TASKS:
+        base = _graph_dir(attempt, task).parent
+        for name in ("graph", "labels", "goals", "eval_teacher"):
+            dest = task_root(task) / name
+            if not dest.exists():
+                dest.symlink_to(base / name, target_is_directory=True)
+    path = G2 / "gate.json"
+    value = {"passed": False, "reason": "user_selected_first_graph; sqwo_below_C_gate",
+             "published_attempt": attempt, "attempts": 1, "C_attempts": 1,
+             "teacher_dataset_runs": 2, "seeds": [1000, 1049],
+             "successes": {task: evaluations[task]["successes"] for task in TASKS},
+             "thresholds": {"sqwo": 21, "sqwb": 29}}
+    if not path.exists():
+        write_json(path, value)
+        _append(G2 / "progress.md", "- Gate " + json.dumps(value, sort_keys=True))
+    elif value != read_json(path):
+        raise RuntimeError("existing G2 gate differs from the recorded first-graph result")
+    return value
+
+
+def _resource_rows() -> list[tuple]:
+    import re
+    from collections import defaultdict
+
+    groups = defaultdict(lambda: {"runs": 0, "seconds": 0., "pss": 0, "gpu": [], "errors": 0})
+    for path in sorted((G2 / "logs").glob("*.memory.json")):
+        value = read_json(path)
+        name = path.name.removesuffix(".memory.json")
+        log = path.with_name(name + ".log").read_text(encoding="utf-8", errors="replace")
+        stage = value["stage"]
+        stage = re.sub(r"-(sqwo|sqwb|all|--attempt|--baseline)$", "", stage)
+        row = groups[stage]
+        row["runs"] += 1
+        row["pss"] = max(row["pss"], value["maximum_process_tree_pss_bytes"])
+        row["errors"] += int(value["exit_code"] != 0)
+        match = re.search(r"Elapsed \(wall clock\) time .*?: ([0-9:.]+)", log)
+        if match:
+            row["seconds"] += sum(float(part) * 60**index
+                                  for index, part in enumerate(reversed(match[1].split(":"))))
+        gpu_path = path.with_name(name + ".gpu-mib.txt")
+        if gpu_path.is_file():
+            row["gpu"].extend(int(line.strip()) for line in gpu_path.read_text().splitlines() if line.strip().isdigit())
+    return [(name, v["runs"], v["seconds"], v["pss"] / (1 << 30),
+             max(v["gpu"], default=None), v["errors"]) for name, v in sorted(groups.items())]
+
+
+def report() -> Path:
+    import numpy as np
+
+    gate = _publish_first_graph()
+    attempt = gate["published_attempt"]
+    selection = _selection(attempt)
+    phi_record, pca = selection["phi"], selection["psi"]
+    root = _attempt_root(attempt)
+    b3 = read_json(root / "summary.json")
+    older = read_json(OUT / "graph_check/report_summary.json")
+    sweep = read_json(_sweep_root(pca["config"]) / "summary.json")["results"]
+    chosen = next(row for row in sweep if (row["c_phi"], row["c_psi"]) ==
+                  (selection["c_phi"], selection["c_psi"]))
+    lines = ["# DIRECT v2.1img-g2", "",
+             "## 1. 최종 판정과 설정", "",
+             f"- **미통과**. sqwo **20/50**, 기준 21/50, 1회 미달. "
+             f"sqwb **{gate['successes']['sqwb']}/50**, 기준 29/50.",
+             f"- φ `{phi_record['key']}`, A 점수 {phi_record['score']:.9f}, s* {phi_record['s_star']:,}.",
+             f"- ψ `{pca['key']}`, A 점수 {pca['score']:.9f}, cφ {chosen['c_phi']}, "
+             f"cψ {chosen['c_psi']}, τ 백분위 {b3['chosen_tau_percentile']}.",
+             f"- 브릿지 30개 조합 × {len(list((G2 / 'sweep').glob('*/summary.json')))} ψ. "
+             "선택 그래프 1개 구성, C 데이터별 1회.", "",
+             "## 2. 기준 비교"]
+    previous = {task: _previous_bridge_reference(task) for task in TASKS}
+    criterion_rows = []
+    for task in TASKS:
+        old = older["g1"][task]
+        prior = previous[task]
+        result = b3["tau_candidates"]["25"][task]
+        image, pose = (old["labels"][key]["map_target"] for key in ("image", "pose"))
+        criterion_rows += [
+            (task, "A φ / ψ ≥ 0.80", [_phi_history()["baseline_g1"]["metrics"][task]["score"],
+                                        _pca_record_read_only(task, _pca_settings()[0])["score"]],
+             [phi_record["metrics"][task]["score"], pca["metrics"][task]["score"]], [1, 1]),
+            (task, "B1 정확도 / 수 ≥ 0.90 / 100",
+             [prior["image"]["correct_fraction"], prior["image"]["cross_bridge_count"]],
+             [chosen[task]["B1"], chosen[task]["cross_count"]],
+             [prior["pose"]["correct_fraction"], prior["pose"]["cross_bridge_count"]]),
+            (task, "B2 시작 C/C_own ≥ 0.70", old["costs"]["image"]["start_C_over_Cown_median"],
+             chosen[task]["B2"], old["costs"]["pose"]["start_C_over_Cown_median"]),
+            (task, "B3 이동 mm ≤ 30 / 80", image["translation_mm"], result["movement_mm_p50_p90"],
+             pose["translation_mm"]),
+            (task, "B3 회전 ° ≤ 10 / 40", image["rotation_deg"], result["rotation_deg_p50_p90"],
+             pose["rotation_deg"]),
+            (task, f"C 성공 ≥ {gate['thresholds'][task]} /50", older["gate"]["successes"][task],
+             gate["successes"][task], older["g2"][task]["successes"]),
+        ]
+    lines += _report_table(("데이터", "기준", "이전 이미지", "이번 이미지", "pose"), criterion_rows)
+    lines += ["## 3. φ 점수", "", "비율 순서는 sqwo 열림·닫힘, sqwb 열림·닫힘이다."]
+    records = _phi_history().values()
+    def measures(metrics: dict, field: str) -> list:
+        return [metrics[t][field][state] for t in TASKS for state in ("open", "closed")]
+    lines += _report_table(("설정", "점수", "2k / 5k / 10k / 20k", "s*", "보류 맞는 비율",
+                            "pose 비율", "보류 / pose", "학습 시연 맞는 비율", "유효 rank sqwo / sqwb"),
+                           [(r["key"], r["score"], [r["step_scores"][str(step)] for step in CHECKPOINTS], r["s_star"],
+                             measures(r["metrics"], "heldout_feature_correct_fraction"),
+                             measures(r["metrics"], "heldout_pose_correct_fraction"),
+                             measures(r["metrics"], "heldout_ratio_over_pose"),
+                             measures(r["metrics"], "train_feature_correct_fraction"),
+                             [r["metrics"][task]["effective_rank"] for task in TASKS]) for r in records])
+    lines += ["## 4. 저장된 ψ 점수"]
+    pca_rows = []
+    for config in _pca_settings():
+        key = _setting_key(config)
+        values = [_pca_record_read_only(task, config) for task in TASKS]
+        scores = [v["score"] if v else None for v in values]
+        if any(v is not None for v in scores):
+            pca_rows.append((key, *scores, min(scores) if all(v is not None for v in scores) else None,
+                             int((_sweep_root(config) / "summary.json").exists())))
+    lines += _report_table(("ψ", "sqwo", "sqwb", "결합 A", "30개 조합 계산"), pca_rows)
+    lines += ["## 5. 보류 시연 최근접 이웃", "", "각 셀은 p50 / p90이다."]
+    fields = ("d_p_rel_mm", "d_R_rel_deg", "d_p_nut_mm", "d_R_nut_deg", "d_w_mm", "d_u")
+    lines += _report_table(("데이터", "특징", "그리퍼", "Δp_rel mm", "ΔR_rel °", "Δp_nut mm",
+                            "ΔR_nut °", "Δw mm", "|Δu|"),
+                           [(task, label, phase, *(record["metrics"][task]["nearest_external_differences"][phase][k]
+                                                   for k in fields))
+                            for task in TASKS for label, record in (("φ", phi_record), ("ψ", pca))
+                            for phase in ("open", "closed")])
+    lines += ["## 6. cφ × cψ 및 τ", ""]
+    for config in _pca_settings():
+        path = _sweep_root(config) / "summary.json"
+        if path.is_file():
+            lines += _sweep_table(config, read_json(path)["results"])
+    lines += ["", "### 첫 그래프의 τ 비교", "",
+              "각 데이터에서 4.1의 동일한 질의 2,000개를 사용했다. "
+              "pose 점검은 최고 가중치 목표와 최고 가중치 MAP 비율을 저장했다. "
+              "pose의 후보 수·대체율·MAP 칸 생성률·다른 시연 가중치 평균은 기록에 없다."]
+    for task in TASKS:
+        prior = older["g1"][task]
+        query = np.load(root / task / "b3_rows.npy", allow_pickle=False)
+        if not np.array_equal(query, prior["query_rows"]):
+            raise RuntimeError(f"{task} B3 query rows differ from the graph check")
+        rows = []
+        for percentile in (25, 50, 75, 90):
+            metrics = b3["tau_candidates"][str(percentile)][task]
+            paths = root / task / f"p{percentile}" / "labels_subset/summary.json"
+            rows.append((percentile, metrics["tau"], *_labels_summary(paths),
+                         metrics["movement_mm_p50_p90"], metrics["rotation_deg_p50_p90"]))
+        image, pose = (prior["labels"][key]["map_target"] for key in ("image", "pose"))
+        rows += [("이전 이미지", None, *_old_image_subset(task, query), image["translation_mm"], image["rotation_deg"]),
+                 ("pose 점검", None, None, None, None, None, pose["translation_mm"], pose["rotation_deg"])]
+        lines += ["", f"#### {task}"]
+        lines += _report_table(("τ 백분위 / 참조", "τ", "후보 수 p50/p90", "최근접 대체율", "MAP 칸 생성률",
+                                "다른 시연 가중치 평균", "목표 이동 mm p50/p90", "목표 회전 ° p50/p90"), rows)
+        lines += [f"pose 최고 가중치 MAP 비율 {prior['labels']['pose']['map_slot_fraction']:.6f}."]
+    lines += ["", "### 전체 행 라벨 비교", "",
+              "최근접 대체율은 그리퍼 조건을 적용한 대체와 적용하지 않은 대체를 합한 비율이다."]
+    label_rows = [(task, label, read_json(path)["row_count"], *_labels_summary(path))
+                  for task in TASKS for label, path in
+                  (("이전 이미지", OUT / task / "labels/summary.json"),
+                   ("이번 이미지", root / task / "labels/summary.json"))]
+    lines += _report_table(("데이터", "그래프", "행 수", "후보 수 p50/p90", "최근접 대체율",
+                            "MAP 칸 생성률", "다른 시연 가중치 평균"), label_rows)
+    lines += ["## 7. 교사 평가", ""]
+    c_rows = []
+    fallback_rows = []
+    for task in TASKS:
+        current = root / task / "eval_teacher"
+        value = read_json(current / "summary.json")
+        c_rows.append((task, "기존 평가 재사용" if task == "sqwo" else "추가 평가",
+                       value["successes"], value["episodes"], value["success_length_p50"],
+                       value["grasp_ever_count"], value["grasp_ever_fraction"],
+                       value["condition_check"]["max_distance_over_tau"]))
+        f0, f1 = _teacher_fallback(OUT / task / "eval_teacher"), _teacher_fallback(current)
+        if f0 is not None or f1 is not None:
+            fallback_rows.append((task, f0, f1))
+    lines += _report_table(("데이터", "실행 상태", "성공", "전체", "성공 길이 p50",
+                            "잡기 도달", "잡기 도달 비율", "8행 최대 거리/τ"), c_rows)
+    if fallback_rows:
+        lines += _report_table(("데이터", "이전 결정 대체율", "이번 결정 대체율"), fallback_rows)
+    else:
+        lines += ["이전과 이번 교사 결정 로그에 최근접 대체 여부는 기록되지 않았다.", ""]
+    lines += ["## 8. 저장된 pose 교사 기록", ""]
+    ref = ROOT / "outputs/robomimic/v21ab"
+    ref_rows = []
+    for task in TASKS:
+        result = _saved_successes(ref / task / "teacher/eval/0_s1/episodes.jsonl")
+        if result is None:
+            result = _saved_successes(G2 / "reference" / task / "episodes.jsonl")
+        g3 = _saved_successes(OUT / "graph_check/g3" / task / "episodes.jsonl")
+        ref_rows.append((task, result, g3))
+    lines += _report_table(("데이터", "v2.1ab 성공/기록 수", "점검 G3 성공/기록 수"), ref_rows)
+    if any(row[1] is None for row in ref_rows):
+        lines += ["v2.1ab 원본 평가 기록은 노트북에 없었으며 데스크톱 SSH 인증이 거부됐다.", ""]
+    lines += ["## 9. 확인 및 자원"]
+    checks = []
+    for task in TASKS:
+        distance = read_json(task_root(task) / "tables/summary.json")
+        pool = read_json(task_root(task) / "pooled7_summary.json")
+        checks.append((task, distance["rows"], distance["distance_check"]["open_relative_rotation_deg_p50"],
+                       distance["distance_check"]["absolute_difference_deg"], distance["near_D_max_abs"],
+                       distance["sameu_D_max_abs"], pool["2x2_relative_error_max"],
+                       int(sha(_state_path(task)) == STATE_SHA[task])))
+    lines += _report_table(("데이터", "행 수", "기준 재현 회전 p50 °", "기준 차 °", "near_D 최대 오차",
+                            "sameu_D 최대 오차", "풀링 2×2 상대 오차 최대", "SHA 일치"), checks)
+    lines += _report_table(("단계", "범위 실행 수", "wall time 합계 s", "최대 PSS GiB", "최대 GPU MiB",
+                            "비정상 종료 수"), _resource_rows())
+    lines += [
+        "GPU 열은 2초 간격의 장치 메모리 기록이다. 이전 φ 학습은 체크포인트별 단계 기록에 CUDA 할당량을 저장했다.",
+        "", "### 결정 및 수정 기록", "",
+        "- 원래 상태 경로에 사본을 복원하고 두 SHA-256을 확인했다.",
+        "- φ CUDA 장치 초기화 순서를 수정해 baseline부터 이어서 실행했다.",
+        "- 실행 중 런처 파일 교체 시 종료 파싱 오류가 1회 발생했다. 마친 2×2 PCA를 재사용했다.",
+        "- cφ×cψ 검사는 가장 넓은 브릿지의 비율을 캐시하고 같은 쌍에서 줄였다.",
+        "- C 재시도 상한을 ψ 사이에도 적용했다. attempt_03 중간 결과는 보존했다.",
+        "- 사용자 지정으로 ψ와 브릿지 탐색을 종료하고 첫 그래프의 sqwb 평가만 추가했다.",
+        "- φ와 첫 ψ의 전체 150개 재학습 산출물, 4개 τ의 두 데이터 2,000행 라벨 및 목표를 재사용했다.",
+        "- 정책 학습 실행 횟수 0.",
+        "", "### 코드 커밋",
+    ]
+    commits = subprocess.check_output(["git", "log", "--format=%h%x09%s", "987b89a..HEAD"],
+                                      cwd=ROOT, text=True).splitlines()
+    lines += _report_table(("커밋", "제목"), (row.split("\t", 1) for row in reversed(commits)))
+    output = ROOT / "docs/reports/v2.1img_graph_g2.md"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    return output
+
+
+def _pca_record_read_only(task: str, config: dict) -> dict | None:
+    path = task_root(task) / "psi" / _setting_key(config) / "summary.json"
+    return read_json(path) if path.is_file() else None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("distance-check", "tables", "phi", "phi-score", "psi", "psi-task", "search",
                                              "graph", "graph-fit", "graph-bridges", "graph-tau", "labels", "teacher", "run", "sweep-psi-fit",
-                                             "sweep-base", "sweep-task", "sweep-materialize"))
+                                             "sweep-base", "sweep-task", "sweep-materialize", "report"))
     parser.add_argument("task", choices=TASKS, nargs="?")
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--config", type=json.loads, default=INITIAL_PHI)
@@ -1658,6 +1997,8 @@ def main() -> int:
         teacher(args.attempt)
     elif args.command == "run":
         run_all()
+    elif args.command == "report":
+        print(report())
     elif args.command == "sweep-psi-fit":
         _final_psi(args.task, args.config, _sweep_root(args.config) / args.task / "features")
     elif args.command == "sweep-base":

@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+SIM=$ROOT/.pixi/envs/bench/bin/python
+EMB=/home/yjw/BOOST/boost/perception/object_pose_graph/.pixi/envs/emb/bin/python
+OUT=$ROOT/outputs/robomimic/v21img
+G2=$OUT/graph_g2
+SCRIPT=$ROOT/experiments/v21img_g2.py
+WATCH=$ROOT/experiments/v21img_watch_pss.py
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export XLA_PYTHON_CLIENT_PREALLOCATE=false MUJOCO_GL=egl MUJOCO_EGL_DEVICE_ID=0
+export GRAPHCRITIC_ROOT=$ROOT V21IMG_ROOT=$OUT BOOST_DATASET=gray BOOST_GRAY_VARIANT=combined
+export PYTHONPATH="$OUT/boost_src:$ROOT:$ROOT/experiments:$ROOT/third_party/dqc:$ROOT/third_party/qc:$ROOT/third_party/fql"
+
+run_stage() {
+  local stage=$1
+  shift
+  local cap stamp path status=0
+  if (( $(df -B1 --output=avail "$OUT" | tail -1) < 5000000000 )); then
+    echo "Disk space below 5 GB" >&2
+    return 1
+  fi
+  cap=$(awk '/^MemAvailable:/ {printf "%.0f", $2 * 1024 * .80; exit}' /proc/meminfo)
+  stamp=$(date +%s%N)
+  path="$G2/logs/$stage.$stamp"
+  mkdir -p "$G2/logs"
+  printf '\n- %s START %s MemoryMax=%s\n' "$(date -Is)" "$stage" "$cap" | tee -a "$G2/progress.md"
+  systemd-run --user --scope -p "MemoryMax=${cap}B" \
+    env V21IMG_MEMORY_MAX_BYTES="$cap" \
+    "$SIM" "$WATCH" --stage "$stage" --memory-cap-bytes "$cap" \
+    --abort-json "$path.abort.json" --metrics-json "$path.memory.json" -- \
+    /usr/bin/time -v "$@" 2>&1 | tee "$path.log" || status=$?
+  printf -- '- %s END %s exit=%s\n' "$(date -Is)" "$stage" "$status" | tee -a "$G2/progress.md"
+  return "$status"
+}
+
+case "${1:-}" in
+  --dry-run) printf '%s\n' 'distance-check sqwo' 'distance-check sqwb' 'tables sqwo' 'tables sqwb' ;;
+  distance-check|tables)
+    run_stage "$1-$2" "$EMB" "$SCRIPT" "$@" ;;
+  *) echo "usage: $0 [--dry-run | distance-check TASK | tables TASK]" >&2; exit 2 ;;
+esac

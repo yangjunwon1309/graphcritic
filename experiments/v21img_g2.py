@@ -225,7 +225,6 @@ def _distance_numpy(states, re, rn, query: int, candidates):
 def tables(task: str) -> dict:
     import numpy as np
     import torch
-    from torch.nn import functional as F
     started = time.perf_counter()
     root = task_root(task) / "tables"
     root.mkdir(parents=True, exist_ok=True)
@@ -236,6 +235,7 @@ def tables(task: str) -> dict:
     cached = _stage(root, "tables", inputs, config, outputs)
     if cached is not None:
         return cached
+    verification = distance_check(task)
     if not torch.cuda.is_available():
         raise RuntimeError("pose-distance table requires CUDA")
     torch.set_num_threads(1); torch.set_num_interop_threads(1)
@@ -256,10 +256,10 @@ def tables(task: str) -> dict:
     near_dist = np.lib.format.open_memmap(root / "near_D.npy", mode="w+", dtype=np.float32, shape=(n, 150))
     same_row = np.lib.format.open_memmap(root / "sameu_row.npy", mode="w+", dtype=np.int32, shape=(n, 150))
     same_dist = np.lib.format.open_memmap(root / "sameu_D.npy", mode="w+", dtype=np.float32, shape=(n, 150))
-    offsets_t = torch.as_tensor(offsets, device=device, dtype=torch.long)
     u_t = torch.as_tensor(u, device=device, dtype=torch.float64)
-    for lo in range(0, n, 512):
-        hi = min(n, lo + 512)
+    block_rows = int(os.environ.get("V21IMG_G2_TABLE_BLOCK", "512"))
+    for lo in range(0, n, block_rows):
+        hi = min(n, lo + block_rows)
         ids = torch.arange(lo, hi, device=device)
         a_re, a_rn = re[ids], rn[ids]
         query_trial = np.searchsorted(offsets, np.arange(lo, hi), side="right") - 1
@@ -321,8 +321,9 @@ def tables(task: str) -> dict:
         raise RuntimeError(f"NumPy distance check failed: near={max_near} sameu={max_same}")
     summary={"task":task,"rows":n,"table_shape":[n,150],"self_trial_row":-1,
              "self_trial_distance":"inf","numpy_check_rows":200,"near_D_max_abs":max_near,
-             "sameu_D_max_abs":max_same,"phase_count_by_trial":_phase_u(task)[2],
-             "transitions_by_trial":_phase_u(task)[3]}
+             "sameu_D_max_abs":max_same,"phase_count_by_trial":_phase_counts,
+             "transitions_by_trial":_transitions, "distance_check":verification,
+             "actual_block_rows":block_rows,"peak_cuda_bytes":torch.cuda.max_memory_allocated()}
     save_json_path=root/"summary.json"
     write_json(save_json_path,summary)
     _finish(root,"tables",inputs,config,outputs,summary,started)
@@ -1141,3 +1142,54 @@ def graph(psi_config: dict, phi_config: dict, s_star: dict, attempt: int) -> dic
     summary["wall_time_s"] = time.perf_counter() - started
     write_json(G2 / f"attempt_{attempt:02d}" / "summary.json", summary)
     return summary
+
+
+def distance_check(task: str) -> dict:
+    import numpy as np
+    from scipy.spatial import cKDTree
+
+    states, _actions, offsets, _val, _norm = _load(task)
+    root = OUT / task / "graph"
+    with np.load(root / "nodes.npz", allow_pickle=False) as nodes:
+        node_trial = nodes["trial"]
+        node_rows = offsets[node_trial] + nodes["row"]
+    features = np.load(root / "phi_rows.npy", mmap_mode="r", allow_pickle=False)
+    node_features = np.load(root / "phi_nodes.npy", mmap_mode="r", allow_pickle=False)
+    queries = _check_queries(offsets)
+    trials = np.searchsorted(offsets, queries, side="right") - 1
+    k = int(np.bincount(node_trial).max()) + 1
+    _, candidates = cKDTree(node_features).query(features[queries], k=k, workers=1)
+    external = node_trial[candidates] != trials[:, None]
+    if not np.all(external.any(axis=1)):
+        raise RuntimeError(f"{task}: no external neighbor for a check query")
+    neighbors = node_rows[candidates[np.arange(len(queries)), external.argmax(axis=1)]]
+    _phase, u, _counts, _transitions = _phase_u(task)
+    differences = _pair_differences(states, u, queries, neighbors)
+    median = float(np.median(differences["d_R_rel_deg"][states[queries, 7] >= 0.02]))
+    expected = {"sqwo": 68.04, "sqwb": 71.76}[task]
+    result = {"task": task, "open_relative_rotation_deg_p50": median,
+              "expected_deg": expected, "absolute_difference_deg": abs(median - expected)}
+    print(json.dumps(result), flush=True)
+    if not result["absolute_difference_deg"] <= 0.1:
+        raise RuntimeError(f"{task}: distance formula check failed: {result}")
+    return result
+
+
+def _check_queries(offsets):
+    import numpy as np
+
+    eligible = np.concatenate([np.arange(lo, hi - 5) for lo, hi in zip(offsets[:-1], offsets[1:])])
+    return np.random.default_rng(0).choice(eligible, size=2000, replace=False)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("distance-check", "tables"))
+    parser.add_argument("task", choices=TASKS)
+    args = parser.parse_args()
+    {"distance-check": distance_check, "tables": tables}[args.command](args.task)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

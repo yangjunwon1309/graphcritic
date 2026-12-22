@@ -446,8 +446,8 @@ def _pose_goals_for_queries(task, q, obs, offsets):
     prior = q.copy()
     has_prior = q > offsets[demo]
     prior[has_prior] -= 1
-    state = np.asarray(data.state(np.asarray(raw_states[q], dtype=np.float64),
-                                  np.asarray(raw_states[prior], dtype=np.float64)), dtype=np.float64)
+    state = np.asarray(data.state(np.asarray(raw_states[q, :23], dtype=np.float64),
+                                  np.asarray(raw_states[prior, :23], dtype=np.float64)), dtype=np.float64)
     state[~has_prior, 23:] = 0.0
     state_norm = ((state - np.asarray(stats["mu_s"], dtype=np.float64)) /
                   np.asarray(stats["sigma_s"], dtype=np.float64)).astype(np.float32)

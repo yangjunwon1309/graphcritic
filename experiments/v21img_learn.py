@@ -39,6 +39,11 @@ def _task_dir(task: str) -> Path:
     return OUT / task
 
 
+def _state_path(task: str) -> Path:
+    """Use the canonical state array stored with the v21img task artifacts."""
+    return SOURCE[task] / "graph" / "states.npy"
+
+
 def _sha(path: Path) -> str:
     h = hashlib.sha256()
     with Path(path).open("rb") as stream:
@@ -75,8 +80,8 @@ def _write_npz(path: Path, **values) -> None:
 def _input_paths(task: str) -> list[Path]:
     source = SOURCE[task]
     graph = source / "graph"
-    paths = [SUBSET[task], source / "constants.json", *(graph / f"{name}.npy" for name in
-             ("states", "actions", "offsets", "val_demo"))]
+    paths = [SUBSET[task], source / "constants.json", _state_path(task),
+             *(graph / f"{name}.npy" for name in ("actions", "offsets", "val_demo"))]
     return paths
 
 
@@ -125,7 +130,7 @@ def _load_source(task: str):
     import numpy as np
     source = SOURCE[task]
     graph = source / "graph"
-    states = np.load(graph / "states.npy", mmap_mode="r", allow_pickle=False)
+    states = np.load(_state_path(task), mmap_mode="r", allow_pickle=False)
     actions = np.load(graph / "actions.npy", mmap_mode="r", allow_pickle=False)
     offsets = np.asarray(np.load(graph / "offsets.npy", mmap_mode="r", allow_pickle=False), dtype=np.int64)
     val_demo = np.asarray(np.load(graph / "val_demo.npy", mmap_mode="r", allow_pickle=False), dtype=bool)
@@ -230,7 +235,7 @@ def _motion_arrays(states, actions, offsets, node_trial, node_row):
     return zhat, mprev, node_z, node_valid, z_mean, z_std, kappa_z
 
 
-def graph(task: str) -> dict:
+def graph(task: str, graph_dir: Path | None = None) -> dict:
     import numpy as np
     import torch
     from torch.nn import functional as F
@@ -250,7 +255,7 @@ def graph(task: str) -> dict:
 
     started = time.perf_counter()
     root = _task_dir(task)
-    out = root / "graph"
+    out = Path(graph_dir) if graph_dir is not None else root / "graph"
     out.mkdir(parents=True, exist_ok=True)
     stage_dir = out
     source_paths = _input_paths(task) + [root / n for n in
@@ -487,14 +492,18 @@ def graph(task: str) -> dict:
     return summary
 
 
-def labels(task: str) -> dict:
+def labels(task: str, graph_dir: Path | None = None, rows_path: Path | None = None) -> dict:
     import numpy as np
     import torch
     from boost.perception.policy_learning.v2_labels_abs_fullE import _fullE_targets
     started=time.perf_counter()
-    root=_task_dir(task); graph_dir=root/"graph"; out=root/"labels"
+    root=_task_dir(task); graph_dir=Path(graph_dir) if graph_dir is not None else root/"graph"
+    out=graph_dir.parent/"labels" if graph_dir != root/"graph" else root/"labels"
+    if rows_path is not None:
+        out=graph_dir.parent/"labels_subset"
     out.mkdir(parents=True,exist_ok=True)
     source_paths=_input_paths(task)+[graph_dir/n for n in ("nodes.npz","phi_rows.npy","phi_nodes.npy","node_cost.npy","node_z.npy","node_z_valid.npy","z_stats.npz","tau_kappa.npz")]
+    if rows_path is not None: source_paths.append(rows_path)
     config={"function":"v2_labels_abs_fullE._fullE_targets unmodified","query_rows":"all",
             "fallback":"G1 fullE rule","label_slots":65,"goal_shape":8}
     names=("candidate_ids.npy","weights.npy","map_weights.npy","map_slot.npy","candidate_count.npy","energy.npy","summary.json")
@@ -516,6 +525,12 @@ def labels(task: str) -> dict:
     zhat=np.load(graph_dir/"zhat.npy",mmap_mode="r",allow_pickle=False)
     mprev=np.load(graph_dir/"mprev.npy",mmap_mode="r",allow_pickle=False)
     grip=np.load(_task_dir(task)/"grip_q.npy",mmap_mode="r",allow_pickle=False)
+    if rows_path is not None:
+        selected=np.asarray(np.load(rows_path,allow_pickle=False),dtype=np.int64)
+        if selected.ndim != 1 or np.any(selected < 0) or np.any(selected >= len(states)):
+            raise ValueError("invalid label row selection")
+        phi=phi[selected]; row_trial=row_trial[selected]; row_ids=row_ids[selected]
+        zhat=zhat[selected]; mprev=mprev[selected]; grip=grip[selected]
     result=_fullE_targets(np.asarray(phi,dtype=np.float32),row_trial,row_ids,np.asarray(grip,dtype=np.float64),
         np.asarray(zhat,dtype=np.float32),np.asarray(mprev,dtype=np.float32),np.asarray(phi_nodes,dtype=np.float32),
         nodes,np.asarray(node_cost,dtype=np.float64),np.asarray(node_z,dtype=np.float32),np.asarray(node_valid,dtype=bool),
@@ -572,21 +587,57 @@ def _rpc_write(conn, header: dict, arrays=()):
     for value in normalized:conn.send_bytes(memoryview(value).cast("B"))
 
 
-def _load_rpc_context(task: str, operation: str):
+def _pool_tiny_grid(model, images, grid: int):
+    """Pool Theia-tiny's 14x14 spatial tokens into a row-major grid."""
+    import numpy as np
+    import torch
+    from boost.perception.image_graph_theia_t.embedding import _forward_batch
+    if grid == 2:
+        return _forward_batch(model, [x for x in images])
+    if grid != 7:
+        raise ValueError(f"unsupported pooling grid: {grid}")
+    tensor = torch.from_numpy(np.stack(images)).to(device="cuda", dtype=torch.uint8)
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+        tokens = model.forward_feature(tensor)
+    if tokens.ndim != 3 or tuple(tokens.shape[1:]) != (196, 192):
+        raise RuntimeError(f"Theia-tiny grid-7 input shape mismatch: {tuple(tokens.shape)}")
+    spatial = tokens.float().reshape(len(images), 14, 14, 192)
+    parts = [spatial[:, row * 2:(row + 1) * 2, col * 2:(col + 1) * 2].mean(dim=(1, 2))
+             for row in range(7) for col in range(7)]
+    return torch.cat(parts, dim=1).cpu().numpy().astype(np.float16, copy=False)
+
+
+def _phi_head(input_dim: int, hidden: tuple[int, int]):
+    import torch.nn as nn
+    return nn.Sequential(nn.Linear(input_dim, hidden[0]), nn.ReLU(),
+                         nn.Linear(hidden[0], hidden[1]), nn.ReLU(),
+                         nn.Linear(hidden[1], 128))
+
+
+def _load_rpc_context(task: str, operation: str, graph_dir: Path | None = None,
+                      grid: int = 2):
     import numpy as np
     import torch
     from boost.perception.image_graph_theia_t.embedding import load_theia_model
-    context={"tiny":None,"base":None}
+    context={"tiny":None,"base":None,"grid":int(grid)}
+    root=_task_dir(task)
+    graph_dir=Path(graph_dir) if graph_dir is not None else root/"graph"
     if operation in ("pooled","teacher") or operation.startswith("eval_"):
         context["tiny"]=load_theia_model()
     if operation=="tokens" or operation.startswith("eval_final_") or operation.startswith("eval_bc_"):
         from boost.perception.policy_learning.v3_stages import _load_base_model
         context["base"]=_load_base_model()
     if operation=="teacher":
-        from boost.perception.policy_learning.dual_nolw import AlignNoLeftHead
-        root=_task_dir(task);graph_dir=root/"graph"
-        head=AlignNoLeftHead().cuda()
-        head.load_state_dict(torch.load(graph_dir/"head_final.pt",map_location="cuda",weights_only=True));head.eval()
+        config_path=graph_dir/"head_config.json"
+        if config_path.is_file():
+            head_config=_json(config_path)
+            hidden=tuple(map(int,head_config.get("hidden",[512,256])))
+            input_dim=int(head_config["input_dim"])
+        else:
+            hidden=(512,256);input_dim=1536
+        head=_phi_head(input_dim,hidden).cuda()
+        checkpoint=torch.load(graph_dir/"head_final.pt",map_location="cuda",weights_only=True)
+        head.load_state_dict(checkpoint.get("model", checkpoint));head.eval()
         context["head"]=head
         context["nodes"]={k:v for k,v in np.load(graph_dir/"nodes.npz",allow_pickle=False).items()}
         context["phi_nodes"]=np.load(graph_dir/"phi_nodes.npy",mmap_mode="r",allow_pickle=False)
@@ -598,7 +649,7 @@ def _load_rpc_context(task: str, operation: str):
         with np.load(graph_dir/"tau_kappa.npz") as z:context["tau"],context["kappa"],context["kappa_z"]=float(z["tau"]),float(z["kappa"]),float(z["kappa_z"])
     if operation.startswith("eval_final_") or operation.startswith("eval_bc_"):
         policy="final" if operation.startswith("eval_final_") else "bc"
-        step=int(operation.rsplit("_",1)[1]);root=_task_dir(task);graph_dir=root/"graph"
+        step=int(operation.rsplit("_",1)[1])
         from boost.perception.policy_learning.v3_head import HeadTokenPool
         from boost.perception.policy_learning.flow_model import ConditionalFlowVectorField
         pool=HeadTokenPool().cuda().eval(); flow=ConditionalFlowVectorField(225 if policy=="final" else 217,8 if policy=="final" else 112).cuda().eval()
@@ -657,12 +708,13 @@ def _condition_check(context: dict, arrays: list) -> dict:
             "condition_dim": int(actual.shape[1]), "passed": bool(delta <= 1e-2)}
 
 
-def _server_request(task: str, operation: str, context: dict, arrays: list):
+def _server_request(task: str, operation: str, context: dict, arrays: list,
+                    header: dict | None = None):
     import numpy as np
     import torch
     if operation=="pooled":
-        from boost.perception.image_graph_theia_t.embedding import _forward_batch
-        return {},[_forward_batch(context["tiny"],[x for x in arrays[0]])]
+        selected_grid = int((header or {}).get("grid", context.get("grid", 2)))
+        return {},[_pool_tiny_grid(context["tiny"],[x for x in arrays[0]], selected_grid)]
     if operation=="tokens":
         images=arrays[0]
         image=torch.from_numpy(images).to("cuda",dtype=torch.uint8)
@@ -672,10 +724,9 @@ def _server_request(task: str, operation: str, context: dict, arrays: list):
     if operation=="teacher":
         from boost.perception.image_graph_theia_t.embedding import _forward_batch
         from boost.perception.policy_learning.v2_labels_abs_fullE import _fullE_targets
-        pooled=_forward_batch(context["tiny"],[arrays[0][0],arrays[0][1]])
+        pooled=_pool_tiny_grid(context["tiny"],[arrays[0][0],arrays[0][1]],context.get("grid",2))
         with torch.inference_mode():
-            raw=np.concatenate([np.asarray(pooled[i],dtype=np.float32) for i in range(2)])
-            feat=np.concatenate([(raw[i*768:(i+1)*768]-context["head_mean"][i])/context["head_std"][i] for i in range(2)])[None]
+            feat=np.concatenate([(np.asarray(pooled[i],dtype=np.float32)-context["head_mean"][i])/context["head_std"][i] for i in range(2)])[None]
             phi=context["head"](torch.as_tensor(feat,device="cuda",dtype=torch.float32)).cpu().numpy()
         zhat,mprev,grip=arrays[1],arrays[2],arrays[3]
         result=_fullE_targets(phi,np.asarray([-1],np.int32),np.asarray([0],np.int64),np.asarray([float(grip[0])]),
@@ -721,7 +772,8 @@ def _server_request(task: str, operation: str, context: dict, arrays: list):
     raise ValueError(operation)
 
 
-def serve(task: str, operation: str, socket_path: str) -> int:
+def serve(task: str, operation: str, socket_path: str, *, grid: int = 2,
+          graph_dir: Path | None = None) -> int:
     import torch
     torch.set_num_threads(1);torch.set_num_interop_threads(1)
     if not torch.cuda.is_available():raise RuntimeError("EMB RPC requires CUDA")
@@ -730,7 +782,7 @@ def serve(task: str, operation: str, socket_path: str) -> int:
     except FileNotFoundError:pass
     path.parent.mkdir(parents=True,exist_ok=True)
     listener=__import__("multiprocessing.connection",fromlist=["Listener"]).Listener(str(path),family="AF_UNIX")
-    context=_load_rpc_context(task,operation)
+    context=_load_rpc_context(task,operation,graph_dir=graph_dir,grid=grid)
     print(json.dumps({"rpc_ready":str(path),"operation":operation,"gpu":torch.cuda.get_device_name(0)}),flush=True)
     try:
         while True:
@@ -744,7 +796,7 @@ def serve(task: str, operation: str, socket_path: str) -> int:
                         if header.get("op")=="condition_check":
                             result,outputs=_condition_check(context,arrays),[]
                         else:
-                            result,outputs=_server_request(task,operation,context,arrays)
+                            result,outputs=_server_request(task,operation,context,arrays,header)
                         _rpc_write(conn,{"ok":True,**result},outputs)
                     except BaseException as exc:
                         _rpc_write(conn,{"ok":False,"error_type":type(exc).__name__,"error":str(exc)})
@@ -897,12 +949,13 @@ def cleanup(task: str) -> dict:
 def main() -> int:
     p=argparse.ArgumentParser();sub=p.add_subparsers(dest="command",required=True)
     s=sub.add_parser("serve");s.add_argument("task",choices=tuple(SOURCE));s.add_argument("operation");s.add_argument("socket")
+    s.add_argument("--grid",type=int,choices=(2,7),default=2);s.add_argument("--graph-dir",type=Path)
     for name in ("graph","labels","train_final","train_bc","cleanup"):
-        q=sub.add_parser(name);q.add_argument("task",choices=tuple(SOURCE))
+        q=sub.add_parser(name);q.add_argument("task",choices=tuple(SOURCE));q.add_argument("--grid",type=int,choices=(2,7),default=2);q.add_argument("--graph-dir",type=Path);q.add_argument("--rows",type=Path)
     a=p.parse_args()
-    if a.command=="serve":return serve(a.task,a.operation,a.socket)
-    if a.command=="graph":graph(a.task)
-    elif a.command=="labels":labels(a.task)
+    if a.command=="serve":return serve(a.task,a.operation,a.socket,grid=a.grid,graph_dir=a.graph_dir)
+    if a.command=="graph":graph(a.task,a.graph_dir)
+    elif a.command=="labels":labels(a.task,a.graph_dir,a.rows)
     elif a.command=="train_final":train(a.task,"final")
     elif a.command=="train_bc":train(a.task,"bc")
     elif a.command=="cleanup":print(json.dumps(cleanup(a.task),sort_keys=True))

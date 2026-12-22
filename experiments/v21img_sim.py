@@ -117,8 +117,8 @@ def _finish(root: Path, stage: str, inputs: list[Path], config: dict,
 def _input_paths(task: str) -> list[Path]:
     src = SOURCE[task]
     graph = src / "graph"
-    return [SUBSET[task], src / "constants.json", *(graph / f"{n}.npy" for n in
-            ("states", "actions", "offsets", "val_demo"))]
+    return [SUBSET[task], src / "constants.json", graph / "states.npy",
+            *(graph / f"{n}.npy" for n in ("actions", "offsets", "val_demo"))]
 
 
 def _load_source(task: str):
@@ -213,8 +213,8 @@ class Rpc:
                 time.sleep(0.25)
         raise TimeoutError(f"EMB RPC socket did not become ready: {socket_path}: {last}")
 
-    def request(self, *arrays, op: str = "request"):
-        _rpc_send(self.conn, {"op": op}, arrays)
+    def request(self, *arrays, op: str = "request", grid: int = 2):
+        _rpc_send(self.conn, {"op": op, "grid": int(grid)}, arrays)
         return _rpc_recv(self.conn)
 
     def close(self):
@@ -232,7 +232,8 @@ class Rpc:
         self.socket_path.unlink(missing_ok=True)
 
 
-def _rpc_start(task: str, operation: str, emb: Path, learn: Path) -> Rpc:
+def _rpc_start(task: str, operation: str, emb: Path, learn: Path, *, grid: int = 2,
+               graph_dir: Path | None = None) -> Rpc:
     socket_path = Path("/tmp") / f"v21img_{task}_{operation}_{os.getpid()}.sock"
     socket_path.unlink(missing_ok=True)
     env = os.environ.copy()
@@ -243,7 +244,10 @@ def _rpc_start(task: str, operation: str, emb: Path, learn: Path) -> Rpc:
     env["PYTHONPATH"] = os.pathsep.join((str(ROOT), str(ROOT / "experiments"),
         str(ROOT / "third_party/dqc"), str(ROOT / "third_party/qc"), str(ROOT / "third_party/fql"),
         "/home/yjw/BOOST/boost/perception/object_pose_graph"))
-    process = subprocess.Popen([str(emb), str(learn), "serve", task, operation, str(socket_path)], env=env)
+    command = [str(emb), str(learn), "serve", task, operation, str(socket_path), "--grid", str(grid)]
+    if graph_dir is not None:
+        command += ["--graph-dir", str(graph_dir)]
+    process = subprocess.Popen(command, env=env)
     return Rpc(process, socket_path)
 
 
@@ -369,7 +373,118 @@ def _rendered_rows(task: str, row_ids, *, include_wrist: bool = True):
         env.close()
 
 
-def embed(task: str, emb: Path, learn: Path) -> dict:
+def _embed_grid7(task: str, emb: Path, learn: Path, destination: Path) -> dict:
+    """Create the requested 7x7 Tiny-token pools without touching G1 outputs."""
+    import h5py
+    import numpy as np
+    import v21oc_oracle_continuous_adv as oc
+    started = time.perf_counter()
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    states, _, offsets, _, _ = _load_source(task)
+    n = len(states)
+    outputs = [destination / "pooled7_agent.npy", destination / "pooled7_wrist.npy",
+               destination / "summary.json"]
+    inputs = _input_paths(task)
+    config = {"grid": 7, "pool": "Theia-tiny 14x14 to 7x7 row-major means",
+              "render": [224, 224], "dtype": "float16", "state_path": str(OUT / task / "states.npy"),
+              "check_rows": 16}
+    cached = _marker(destination, "pooled7", inputs, config, outputs)
+    if cached is not None:
+        return cached["summary"]
+    if _sha(SUBSET[task]) != EXPECTED_SUBSET_SHA[task]:
+        raise RuntimeError(f"{task} source subset SHA mismatch")
+    for path in (OUT / task / "pooled_agent.npy", OUT / task / "pooled_wrist.npy"):
+        if not path.is_file():
+            raise FileNotFoundError(path)
+    pool = _rpc_start(task, "pooled", emb, learn, grid=7)
+    temp = destination / f".pooled7.tmp.{os.getpid()}"
+    if temp.exists():
+        raise RuntimeError(f"stale pooled7 temporary directory exists: {temp}")
+    temp.mkdir()
+    agent_out = np.lib.format.open_memmap(temp / "pooled7_agent.npy", mode="w+",
+                                           dtype=np.float16, shape=(n, 49 * 192))
+    wrist_out = np.lib.format.open_memmap(temp / "pooled7_wrist.npy", mode="w+",
+                                           dtype=np.float16, shape=(n, 49 * 192))
+    old_agent = np.load(OUT / task / "pooled_agent.npy", mmap_mode="r", allow_pickle=False)
+    old_wrist = np.load(OUT / task / "pooled_wrist.npy", mmap_mode="r", allow_pickle=False)
+    check_rows = set(map(int, np.linspace(0, n - 1, 16, dtype=np.int64)))
+    check_rows_sorted = sorted(check_rows)
+    check_agent, check_wrist = {}, {}
+    cursor = 0
+    try:
+        with h5py.File(SUBSET[task], "r") as h5:
+            names = sorted(h5["data"].keys(), key=lambda x: int(x.removeprefix("demo_")))
+            for tid, name in enumerate(names):
+                demo = h5[f"data/{name}"]
+                lo, hi = int(offsets[tid]), int(offsets[tid + 1])
+                if len(demo["states"]) != hi - lo:
+                    raise RuntimeError(f"HDF5/source row mismatch {task}/{name}")
+                env = _env(task, offscreen=True)
+                try:
+                    env.reset(options={"seed": 0})
+                    batch_images, batch_rows = [], []
+                    for local in range(hi - lo):
+                        oc._reset_saved_state(env, demo["states"][local], local)
+                        batch_images.append(render_pair(env.env))
+                        batch_rows.append(lo + local)
+                        if len(batch_images) == 64 or local == hi - lo - 1:
+                            image_batch = np.stack(batch_images)
+                            _, agent_value = pool.request(image_batch[:, 0], grid=7)
+                            _, wrist_value = pool.request(image_batch[:, 1], grid=7)
+                            if agent_value[0].shape != (len(image_batch), 9408) or wrist_value[0].shape != (len(image_batch), 9408):
+                                raise RuntimeError(f"7x7 pool shape mismatch: {agent_value[0].shape}, {wrist_value[0].shape}")
+                            rows = np.asarray(batch_rows, dtype=np.int64)
+                            agent_out[rows] = agent_value[0]
+                            wrist_out[rows] = wrist_value[0]
+                            selected_local = [ix for ix, row in enumerate(batch_rows) if row in check_rows]
+                            if selected_local:
+                                _, old_a = pool.request(image_batch[selected_local, 0], grid=2)
+                                _, old_w = pool.request(image_batch[selected_local, 1], grid=2)
+                                for offset, ix in enumerate(selected_local):
+                                    row = batch_rows[ix]
+                                    check_agent[row] = np.asarray(old_a[0][offset], dtype=np.float32)
+                                    check_wrist[row] = np.asarray(old_w[0][offset], dtype=np.float32)
+                            batch_images.clear()
+                            batch_rows.clear()
+                    cursor = hi
+                finally:
+                    env.close()
+        agent_out.flush(); wrist_out.flush()
+    finally:
+        del agent_out, wrist_out
+        pool.close()
+    if cursor != n:
+        raise RuntimeError(f"7x7 embedding row coverage {cursor}/{n}")
+    relative_errors = []
+    for row in check_rows_sorted:
+        for computed, saved in ((check_agent[row], np.asarray(old_agent[row], dtype=np.float32)),
+                                (check_wrist[row], np.asarray(old_wrist[row], dtype=np.float32))):
+            numerator = float(np.linalg.norm(computed - saved))
+            denominator = max(float(np.linalg.norm(saved)), 1e-12)
+            relative_errors.append(numerator / denominator)
+    max_relative = max(relative_errors, default=float("inf"))
+    if len(relative_errors) != 32 or max_relative > 1e-2:
+        raise RuntimeError(f"2x2 pooling check failed: n={len(relative_errors)} max_relative={max_relative}")
+    summary = {"task": task, "rows": n, "pool_shape_per_camera": [n, 9408],
+               "dtype": "float16", "check_rows": check_rows_sorted,
+               "2x2_relative_error_max": max_relative,
+               "wall_time_s": time.perf_counter() - started}
+    _write_json(temp / "summary.json", summary)
+    for name in ("pooled7_agent.npy", "pooled7_wrist.npy", "summary.json"):
+        os.replace(temp / name, destination / name)
+    temp.rmdir()
+    _finish(destination, "pooled7", inputs, config, outputs, summary, started)
+    return summary
+
+
+def embed(task: str, emb: Path, learn: Path, *, grid: int = 2,
+          graph_dir: Path | None = None) -> dict:
+    if grid == 7:
+        destination = Path(graph_dir) if graph_dir is not None else OUT / task
+        return _embed_grid7(task, emb, learn, destination)
+    if grid != 2:
+        raise ValueError(f"unsupported pooling grid: {grid}")
     import cv2
     import h5py
     import numpy as np
@@ -479,15 +594,22 @@ def embed(task: str, emb: Path, learn: Path) -> dict:
     return summary
 
 
-def goals(task: str) -> dict:
+def goals(task: str, graph_dir: Path | None = None, rows_path: Path | None = None) -> dict:
     import numpy as np
     import v21gf_data as data
-    started=time.perf_counter();root=OUT/task;graph=root/"graph";labels=root/"labels";out=root/"goals"
+    started=time.perf_counter();root=OUT/task
+    graph=Path(graph_dir) if graph_dir is not None else root/"graph"
+    base=graph.parent
+    labels=base/("labels_subset" if rows_path is not None else "labels")
+    out=base/("goals_subset" if rows_path is not None else "goals")
     out.mkdir(parents=True,exist_ok=True)
-    states,actions,offsets,_,constants=_load_source(task);n=len(states)
+    states,actions,offsets,_,constants=_load_source(task)
+    selected=np.asarray(np.load(rows_path,allow_pickle=False),dtype=np.int64) if rows_path else np.arange(len(states),dtype=np.int64)
+    n=len(selected)
     inputs = _input_paths(task) + [labels / name for name in
         ("candidate_ids.npy", "weights.npy", "map_weights.npy", "map_slot.npy", "candidate_count.npy")]
     inputs += [graph / name for name in ("nodes.npz", "node_z_valid.npy")]
+    if rows_path is not None: inputs.append(rows_path)
     output=out/"goals.npy";summary_path=out/"summary.json"
     config={"candidate_goal":"v21gf_data.goal(current_state,row_j_plus_5,phase_closed from v21pm_cs._phase_rows)","shape":[n,65,8],"normalization":"constants mu_z/sigma_z"}
     cached=_marker(out,"goals",inputs,config,[output,summary_path])
@@ -512,10 +634,10 @@ def goals(task: str) -> dict:
             c=int(counts[r])
             if c<1 or c>64:raise RuntimeError(f"invalid candidate_count row={r}: {c}")
             cand=np.asarray(ids[r,:c],dtype=np.int64)
-            active.extend(cand.tolist());candidate_row.extend([int(r)]*c);candidate_node.extend(cand.tolist())
+            active.extend(cand.tolist());candidate_row.extend([int(selected[r])]*c);candidate_node.extend(cand.tolist())
         cand_global=node_global[np.asarray(candidate_node,dtype=np.int64)]
         target_rows=cand_global+5
-        if np.any(target_rows>=n):raise RuntimeError("candidate successor row outside dataset")
+        if np.any(target_rows>=len(states)):raise RuntimeError("candidate successor row outside dataset")
         raw_goal=data.goal(np.asarray(states[np.asarray(candidate_row,dtype=np.int64)],dtype=np.float64),
                            np.asarray(states[target_rows],dtype=np.float64)).astype(np.float32)
         raw_goal=(raw_goal-np.asarray(constants["mu_z"],dtype=np.float32))/np.asarray(constants["sigma_z"],dtype=np.float32)
@@ -531,10 +653,10 @@ def goals(task: str) -> dict:
             raw_weight=np.asarray(weights[r],dtype=np.float64)
             goal_raw=goal_file[r].astype(np.float64)*np.asarray(constants["sigma_z"])+np.asarray(constants["mu_z"])
             move=float(np.linalg.norm(np.sum(raw_weight[:,None]*goal_raw,axis=0)[:3]))
-            tid=int(np.searchsorted(offsets,int(r),side="right")-1)
-            if int(r)+5<int(offsets[tid+1]):
-                own_raw=data.goal(np.asarray(states[r:r+1],dtype=np.float64),
-                    np.asarray(states[r+5:r+6],dtype=np.float64))[0]
+            source_row=int(selected[r]);tid=int(np.searchsorted(offsets,source_row,side="right")-1)
+            if source_row+5<int(offsets[tid+1]):
+                own_raw=data.goal(np.asarray(states[source_row:source_row+1],dtype=np.float64),
+                    np.asarray(states[source_row+5:source_row+6],dtype=np.float64))[0]
                 move_ranges.append((move,float(np.linalg.norm(own_raw[:3]))))
     goal_file.flush();del goal_file
     os.replace(pending,output)
@@ -730,19 +852,22 @@ class _Workers:
         return {"workers":self.count,"stopped":len(stopped)}
 
 
-def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path)->dict:
+def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path,
+                graph_dir:Path|None=None,grid:int=2)->dict:
     import numpy as np
     import psutil
     import v21gf_data as data
     from scipy.spatial.transform import Rotation
     started=time.perf_counter();root=OUT/task
+    graph_dir=Path(graph_dir) if graph_dir is not None else root/"graph"
     stage="eval_teacher" if mode=="teacher" else f"eval_{mode}_{step}"
-    out=root/stage;out.mkdir(parents=True,exist_ok=True)
+    out=(graph_dir.parent/stage) if graph_dir != root/"graph" else root/stage
+    out.mkdir(parents=True,exist_ok=True)
     episode_file=out/"episodes.jsonl";summary_path=out/"summary.json"
     inputs=_input_paths(task)+[root/n for n in ("proprio.npy","hand_p.npy","hand_R.npy","grip_q.npy")]
-    inputs += [root/"graph/nodes.npz",root/"graph/phi_nodes.npy",root/"graph/node_cost.npy",
-        root/"graph/node_z.npy",root/"graph/node_z_valid.npy",root/"graph/psi_rows.npy",
-        root/"graph/z_stats.npz",root/"graph/tau_kappa.npz",root/"gtheta/summary.json"]
+    inputs += [graph_dir/name for name in ("nodes.npz","phi_nodes.npy","node_cost.npy",
+        "node_z.npy","node_z_valid.npy","psi_rows.npy","z_stats.npz","tau_kappa.npz")]
+    inputs += [root/"gtheta/summary.json"]
     if mode!="teacher":
         inputs += [root/"tokens_summary.json",root/"graph/pca_wrist.npz",root/mode/"norm.npz",root/mode/f"ema_{step}.pt"]
     inputs += [_gtheta_paths(task)/f"seed_{seed}.msgpack" for seed in range(5)]
@@ -750,13 +875,14 @@ def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path)->dict:
     else:stage_op="teacher"
     config={"mode":mode,"checkpoint":step,"seeds":list(SEEDS),"horizon":HORIZON,
         "decision_interval":5,"action_repeats":5,"flow_euler_steps":10,"gtheta_seed_ensemble":5,
-        "g1_commit":"391ececf7d68724519dd80883a307f0fee21f419"}
-    if (root/f"{stage}.done.json").is_file():
-        cached=_marker(root,stage,inputs,config,[episode_file,summary_path]);return cached["summary"]
+        "g1_commit":"391ececf7d68724519dd80883a307f0fee21f419",
+        "grid":int(grid),"graph_dir":str(graph_dir)}
+    if (out/f"{stage}.done.json").is_file():
+        cached=_marker(out,stage,inputs,config,[episode_file,summary_path]);return cached["summary"]
     if mode!="teacher":
-        rpc=_rpc_start(task,stage_op,emb,learn);predictor=_inverse_predictor(task)
+        rpc=_rpc_start(task,stage_op,emb,learn,grid=grid,graph_dir=graph_dir);predictor=_inverse_predictor(task)
     else:
-        rpc=_rpc_start(task,"teacher",emb,learn);predictor=_inverse_predictor(task)
+        rpc=_rpc_start(task,"teacher",emb,learn,grid=grid,graph_dir=graph_dir);predictor=_inverse_predictor(task)
     data.TASK="square";states,actions,offsets,val_demo,constants=_load_source(task)
     condition_check = None
     if mode != "teacher":
@@ -792,7 +918,7 @@ def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path)->dict:
         workers=pool
         for seed in pending:workers.tasks.put({"seed":int(seed)})
         remaining=len(pending);last_decision={}
-        with np.load(root/"graph/nodes.npz",allow_pickle=False) as z:nodes={k:z[k].copy() for k in z.files}
+        with np.load(graph_dir/"nodes.npz",allow_pickle=False) as z:nodes={k:z[k].copy() for k in z.files}
         node_global=offsets[nodes["trial"].astype(np.int64)]+nodes["row"].astype(np.int64)
         while remaining:
             message=workers.messages.get(timeout=600)
@@ -864,7 +990,7 @@ def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path)->dict:
             "W":worker_count,"formula":"clamp(floor((0.8*MemoryMax-M0-0.3GB)/Mw),1,6)"},
         "condition_check":condition_check,"wall_time_s":time.perf_counter()-started,"worker_shutdown":pool_stats}
     _write_json(summary_path,summary)
-    _finish(root,stage,inputs,config,[episode_file,summary_path],summary,started)
+    _finish(out,stage,inputs,config,[episode_file,summary_path],summary,started)
     return summary
 
 
@@ -919,22 +1045,27 @@ def tokens(task: str, emb: Path, learn: Path) -> dict:
     return summary
 
 
-def evaluate(task: str, action: str, emb: Path, learn: Path) -> dict:
-    if action=="eval_teacher":return _eval_stage(task,"teacher",None,emb,learn)
-    if action.startswith("eval_final_"):return _eval_stage(task,"final",int(action.rsplit("_",1)[1]),emb,learn)
-    if action.startswith("eval_bc_"):return _eval_stage(task,"bc",int(action.rsplit("_",1)[1]),emb,learn)
+def evaluate(task: str, action: str, emb: Path, learn: Path, *,
+             graph_dir: Path | None = None, grid: int = 2) -> dict:
+    if action=="eval_teacher":return _eval_stage(task,"teacher",None,emb,learn,graph_dir,grid)
+    if action.startswith("eval_final_"):return _eval_stage(task,"final",int(action.rsplit("_",1)[1]),emb,learn,graph_dir,grid)
+    if action.startswith("eval_bc_"):return _eval_stage(task,"bc",int(action.rsplit("_",1)[1]),emb,learn,graph_dir,grid)
     raise ValueError(action)
 
 
 def main() -> int:
-    parser=argparse.ArgumentParser();parser.add_argument("command");parser.add_argument("task",choices=tuple(SOURCE));parser.add_argument("emb",nargs="?",default=str(EMB_DEFAULT));parser.add_argument("learn",nargs="?",default=str(LEARN_DEFAULT));args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument("command");parser.add_argument("task",choices=tuple(SOURCE));parser.add_argument("emb",nargs="?",default=str(EMB_DEFAULT));parser.add_argument("learn",nargs="?",default=str(LEARN_DEFAULT))
+    parser.add_argument("--grid",type=int,choices=(2,7),default=2)
+    parser.add_argument("--graph-dir",type=Path)
+    parser.add_argument("--rows",type=Path)
+    args=parser.parse_args()
     command=args.command;emb=Path(args.emb);learn=Path(args.learn)
     if command=="input_gate":input_gate()
-    elif command=="embed":embed(args.task,emb,learn)
-    elif command=="goals":goals(args.task)
+    elif command=="embed":embed(args.task,emb,learn,grid=args.grid,graph_dir=args.graph_dir)
+    elif command=="goals":goals(args.task,args.graph_dir,args.rows)
     elif command=="gtheta":gtheta(args.task)
     elif command=="tokens":tokens(args.task,emb,learn)
-    elif command.startswith("eval_"):evaluate(args.task,command,emb,learn)
+    elif command.startswith("eval_"):evaluate(args.task,command,emb,learn,graph_dir=args.graph_dir,grid=args.grid)
     else:parser.error(f"unknown command: {command}")
     return 0
 

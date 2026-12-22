@@ -37,10 +37,19 @@ run_stage() {
 
 case "${1:-}" in
   --dry-run) printf '%s\n' 'distance-check sqwo' 'distance-check sqwb' 'tables sqwo' 'tables sqwb' ;;
-  distance-check|tables|phi|phi-score|psi-task)
+  distance-check|tables|phi|phi-score|psi-task|graph-fit|graph-bridges|graph-tau)
     run_stage "$1-${2:-all}" "$EMB" "$SCRIPT" "$@" ;;
-  psi|search)
+  psi|search|graph|labels)
     "$EMB" "$SCRIPT" "$@" ;;
+  label-rows|goal-rows)
+    action=$1
+    task=$2
+    shift 2
+    if [[ $action == label-rows ]]; then
+      run_stage "$action-$task" "$EMB" "$ROOT/experiments/v21img_learn.py" labels "$task" "$@"
+    else
+      run_stage "$action-$task" "$SIM" "$ROOT/experiments/v21img_sim.py" goals "$task" "$@"
+    fi ;;
   pooled7)
     run_stage "pooled7-$2" "$SIM" "$ROOT/experiments/v21img_sim.py" embed "$2" \
       "$EMB" "$ROOT/experiments/v21img_learn.py" --grid 7 --graph-dir "$G2/$2" ;;

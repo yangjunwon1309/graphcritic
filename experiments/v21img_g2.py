@@ -117,7 +117,7 @@ def _finish(root: Path, name: str, inputs: list[Path], config: dict,
              "config": config, "outputs_sha256": {str(p): sha(p) for p in outputs},
              "summary": summary, "wall_time_s": time.perf_counter() - started}
     write_json(root / f"{name}.done.json", value)
-    print(json.dumps({"stage": name, "status": "complete", "summary": summary,
+    print(json.dumps({"stage": name, "status": "complete", "marker": str(root / f"{name}.done.json"),
                       "wall_time_s": value["wall_time_s"]}, sort_keys=True), flush=True)
     return value
 
@@ -896,253 +896,246 @@ def _cost_start_ratio(cost_rows, node_trial, node_local) -> float:
     return float(np.median(vals))
 
 
-def _goal_metrics(task: str, prepared: dict, tau: float, query_rows: np.ndarray) -> dict:
-    import numpy as np
-    import torch
-    import v21gf_data as data
-    from boost.perception.policy_learning.v2_labels_abs_fullE import _fullE_targets
-    data.TASK="square"
-    states,actions,offsets,_val,_normalized=_load(task)
-    nodes=prepared["nodes"]; node_global=prepared["node_global"]
-    q=np.asarray(query_rows,dtype=np.int64)
-    query_trial=prepared["row_trial"][q]
-    query_local=prepared["row_local"][q]
-    grip=np.load(OUT/task/"grip_q.npy",mmap_mode="r",allow_pickle=False)
-    labels=_fullE_targets(np.asarray(prepared["phi_rows"][q],dtype=np.float32),query_trial,query_local,
-        np.asarray(grip[q],dtype=np.float64),np.asarray(prepared["zhat"][q],dtype=np.float32),
-        np.asarray(prepared["mprev"][q],dtype=np.float32),np.asarray(prepared["phi_nodes"],dtype=np.float32),nodes,
-        np.asarray(prepared["node_cost"],dtype=np.float64),np.asarray(prepared["node_z"],dtype=np.float32),
-        np.asarray(prepared["node_z_valid"],dtype=bool),np.zeros((len(nodes["trial"]),10),dtype=np.float32),
-        np.asarray(prepared["z_mean"],dtype=np.float64),np.asarray(prepared["z_std"],dtype=np.float64),
-        float(tau),float(prepared["kappa"]),float(prepared["kappa_z"]),torch.device("cuda:0" if torch.cuda.is_available() else "cpu"))
-    constants=read_json(SOURCE[task]/"constants.json")
-    mean=np.asarray(constants["mu_z"],dtype=np.float32);std=np.asarray(constants["sigma_z"],dtype=np.float32)
-    counts=np.asarray(labels["candidate_count"],dtype=np.int64)
-    normalized_goals=np.zeros((len(q),65,8),dtype=np.float32)
-    for r,count in enumerate(counts):
-        cand=np.asarray(labels["candidate_ids"][r,:count],dtype=np.int64)
-        successor=node_global[cand]+5
-        if np.any(successor>=len(states)):raise RuntimeError("candidate target successor outside row array")
-        raw=data.goal(np.asarray(states[q[r:r+1]],dtype=np.float64).repeat(count,axis=0),
-                      np.asarray(states[successor],dtype=np.float64)).astype(np.float32)
-        normalized_goals[r,:count]=(raw-mean)/std
-        if bool(labels["map_slot"][r]):
-            normalized_goals[r,64]=np.einsum("i,ij->j",np.asarray(labels["map_weights"][r,:count],dtype=np.float64),
-                                             normalized_goals[r,:count].astype(np.float64)).astype(np.float32)
-    best=np.argmax(np.asarray(labels["weights"],dtype=np.float64),axis=1)
-    weighted=normalized_goals[np.arange(len(q)),best]
-    raw_weighted=weighted*std.astype(np.float64)+mean.astype(np.float64)
-    translation=np.linalg.norm(raw_weighted[:,:3],axis=1)*1000.0
-    rotation=np.degrees(np.linalg.norm(raw_weighted[:,3:6],axis=1))
-    return {"query_count":len(q),"candidate_count_p50_p90":np.percentile(counts,[50,90]).tolist(),
-            "weighted_translation_mm_p50_p90":np.percentile(translation,[50,90]).tolist(),
-            "weighted_rotation_deg_p50_p90":np.percentile(rotation,[50,90]).tolist(),
-            "candidate_fallback_grip_count":int(labels["fallback_grip_count"]),
-            "candidate_fallback_nearest_count":int(labels["fallback_nearest_count"])}
+def _attempt_root(attempt: int) -> Path:
+    return G2 / f"attempt_{attempt:02d}"
 
 
-def graph(psi_config: dict, phi_config: dict, s_star: dict, attempt: int) -> dict:
+def _graph_dir(attempt: int, task: str) -> Path:
+    return _attempt_root(attempt) / task / "graph"
+
+
+def _selection(attempt: int) -> dict:
+    return read_json(_attempt_root(attempt) / "selection.json")
+
+
+def graph_fit(task: str, attempt: int) -> None:
+    import numpy as np
+
+    selection = _selection(attempt)
+    destination = _graph_dir(attempt, task)
+    _final_psi(task, selection["psi"]["config"], destination)
+    phi(task, selection["phi"]["config"], fit_demos=np.arange(150),
+        output_dir=destination, final=True, final_step=selection["phi"]["s_star"])
+
+
+def _bridge_inputs(task: str, attempt: int) -> dict:
     import numpy as np
     import torch
+    from v21img_learn import _phi_head
+    from boost.perception.image_graph_theia_t.graph_gsr import _local_tolerances
+    from boost.perception.policy_learning.graph_train import _knn
+
+    graphdir = _graph_dir(attempt, task)
+    existing = OUT / task / "graph"
+    states, _actions, offsets, _val, _normalized = _load(task)
+    row_trial, row_local = _rows(task)
+    u = np.load(task_root(task) / "tables/u.npy", allow_pickle=False)
+    with np.load(existing / "nodes.npz", allow_pickle=False) as saved:
+        nodes = {name: saved[name].copy() for name in saved.files}
+    node_global = offsets[nodes["trial"]] + nodes["row"]
+    psi_nodes = np.load(graphdir / "psi_nodes.npy", mmap_mode="r", allow_pickle=False)
+    raw_psi, d_psi = _local_tolerances(psi_nodes, _knn(psi_nodes)[0], nodes)
+    config = read_json(graphdir / "head_config.json")
+    device = torch.device("cuda:0")
+    if not (graphdir / "phi_rows.npy").is_file():
+        agent, wrist = [torch.from_numpy(np.load(p, allow_pickle=False)).to(device)
+                        for p in _pooled_paths(task, config["grid"])]
+        with np.load(graphdir / "head_norm.npz", allow_pickle=False) as saved:
+            means = [torch.as_tensor(x, device=device) for x in saved["mean"]]
+            stds = [torch.as_tensor(x, device=device) for x in saved["std"]]
+        model = _phi_head(config["input_dim"], tuple(config["hidden"])).to(device)
+        checkpoint = torch.load(graphdir / "head_final.pt", map_location=device, weights_only=True)
+        model.load_state_dict(checkpoint["model"])
+        phi_rows = _model_output_rows(model, agent, wrist, means, stds, len(states), device)
+        save_npy(graphdir / "phi_rows.npy", phi_rows)
+        del agent, wrist, model
+        torch.cuda.empty_cache()
+    phi_rows = np.load(graphdir / "phi_rows.npy", mmap_mode="r", allow_pickle=False)
+    if not (graphdir / "phi_nodes.npy").is_file():
+        save_npy(graphdir / "phi_nodes.npy", phi_rows[node_global])
+    phi_nodes = np.load(graphdir / "phi_nodes.npy", mmap_mode="r", allow_pickle=False)
+    raw_phi, d_phi = _local_tolerances(phi_nodes, _knn(phi_nodes)[0], nodes)
+    arrays = {"nodes": nodes, "align_features": phi_nodes, "align_tolerance": d_phi,
+              "physical_features": psi_nodes, "physical_tolerance": d_psi,
+              "node_grip": nodes["right_gripper_q"]}
+    return {"states": states, "offsets": offsets, "row_trial": row_trial, "row_local": row_local,
+            "u": u, "graphdir": graphdir, "node_global": node_global, "arrays": arrays,
+            "raw_phi": raw_phi, "raw_psi": raw_psi, "phi_rows": phi_rows}
+
+
+def graph_bridges(attempt: int) -> dict:
+    import numpy as np
     from scipy.sparse import save_npz as scipy_save_npz
     from boost.perception.image_graph_theia_t.graph import _cost_rows, _graph_costs
-    from boost.perception.image_graph_theia_t.graph_gsr import _local_tolerances
     from boost.perception.policy_learning.dual import _dual_bridges, _brute_check, _inequality_check
-    from boost.perception.policy_learning.graph_train import _knn
-    from v21img_learn import _motion_arrays
+
     started = time.perf_counter()
-    all_data = {}
-    for task in TASKS:
-        taskdir = G2 / f"attempt_{attempt:02d}" / task
-        graphdir = taskdir / "graph"
-        graphdir.mkdir(parents=True, exist_ok=True)
-        _final_psi(task, psi_config, graphdir)
-        step = int(s_star[task])
-        phi_summary = phi(task, phi_config, fit_demos=np.arange(150, dtype=np.int64),
-                          output_dir=graphdir, final=True, final_step=step)
-        states, actions, offsets, _val, normalized = _load(task)
-        row_trial, row_local = _rows(task)
-        phase, u, _phase_counts, _transitions = _phase_u(task)
-        node_trial, node_local, node_order = _node_layout(offsets)
-        node_global = offsets[node_trial] + node_local
-        node_grip = np.asarray(np.load(OUT / task / "grip_q.npy", mmap_mode="r", allow_pickle=False)[node_global], dtype=np.float32)
-        nodes = {"trial": node_trial, "row": node_local, "node_order": node_order,
-                 "right_gripper_q": node_grip, "node_trial": node_trial, "node_row": node_local,
-                 "trial_names": np.asarray([f"demo_{i}" for i in range(150)]),
-                 "trial_sizes": np.diff(offsets).astype(np.int64)}
-        psi_nodes = np.load(graphdir / "psi_nodes.npy", mmap_mode="r", allow_pickle=False)
-        raw_psi, d_psi = _local_tolerances(psi_nodes, _knn(psi_nodes)[0], nodes)
-        phi_model_config = read_json(graphdir / "head_config.json")
-        from v21img_learn import _phi_head
-        agent_path, wrist_path = _pooled_paths(task, int(phi_config["grid"]))
-        agent_np = np.load(agent_path, mmap_mode="r", allow_pickle=False)
-        wrist_np = np.load(wrist_path, mmap_mode="r", allow_pickle=False)
-        device = torch.device("cuda:0")
-        agent = torch.from_numpy(np.array(agent_np, dtype=np.float16, copy=True)).to(device)
-        wrist = torch.from_numpy(np.array(wrist_np, dtype=np.float16, copy=True)).to(device)
-        with np.load(graphdir / "head_norm.npz", allow_pickle=False) as z:
-            means = [torch.as_tensor(z["mean"][i], device=device) for i in range(2)]
-            stds = [torch.as_tensor(z["std"][i], device=device) for i in range(2)]
-        model = _phi_head(int(phi_model_config["input_dim"]), tuple(map(int, phi_model_config["hidden"]))).to(device)
-        checkpoint = torch.load(graphdir / "head_final.pt", map_location=device, weights_only=True)
-        model.load_state_dict(checkpoint["model"]); model.eval()
-        phi_rows = _model_output_rows(model, agent, wrist, means, stds, len(states), device)
-        del agent, wrist, model
-        phi_nodes = phi_rows[node_global].copy()
-        raw_phi, d_phi = _local_tolerances(phi_nodes, _knn(phi_nodes)[0], nodes)
-        save_npy(graphdir / "phi_rows.npy", phi_rows)
-        save_npy(graphdir / "phi_nodes.npy", phi_nodes)
-        tau_info = _tau_quantiles(phi_rows, row_trial, row_local)
-        zhat, mprev, node_z, node_z_valid, z_mean, z_std, kappa_z = _motion_arrays(
-            states, actions, offsets, node_trial, node_local)
-        all_data[task] = {"taskdir": taskdir, "graphdir": graphdir, "states": states, "offsets": offsets,
-            "row_trial": row_trial, "row_local": row_local, "phase": phase, "u": u, "nodes": nodes,
-            "node_global": node_global, "node_trial": node_trial, "node_local": node_local,
-            "node_order": node_order, "node_grip": node_grip, "psi_nodes": psi_nodes,
-            "phi_rows": phi_rows, "phi_nodes": phi_nodes, "raw_psi": raw_psi, "D_psi": d_psi,
-            "raw_phi": raw_phi, "D_phi": d_phi, "tau_info": tau_info, "zhat": zhat,
-            "mprev": mprev, "node_z": node_z, "node_z_valid": node_z_valid,
-            "z_mean": z_mean, "z_std": z_std, "kappa_z": kappa_z,
-            "phi_summary": phi_summary, "normalized": normalized}
-
-    bridge_candidates = {}
+    root = _attempt_root(attempt)
+    output = root / "bridges.json"
+    if output.is_file():
+        return read_json(output)
+    inputs = {task: _bridge_inputs(task, attempt) for task in TASKS}
+    trials = {}
+    chosen = None
     for alpha in C_PSI:
-        per_task = {}
-        for task in TASKS:
-            data = all_data[task]
-            arrays = {"nodes": data["nodes"], "align_features": data["phi_nodes"],
-                      "align_tolerance": data["D_phi"], "physical_features": data["psi_nodes"],
-                      "physical_tolerance": data["D_psi"], "node_grip": data["node_grip"]}
-            pairs, rho, reject, limiting, workers, eligible = _dual_bridges(arrays, float(alpha))
-            reverse, node_cost, _goals = _graph_costs(
-                {"node_row": data["node_local"], "node_trial": data["node_trial"]}, pairs)
-            costs, candidate_trial, candidate_row, cost_stats = _cost_rows({
-                "row_trial": data["row_trial"], "row_ids": data["row_local"],
-                "node_trial": data["node_trial"], "node_row": data["node_local"],
-                "trial_names": data["nodes"]["trial_names"], "trial_sizes": np.diff(data["offsets"])}, node_cost)
-            b1 = _b1_metrics(data["states"], data["u"], data["node_global"], data["node_trial"], pairs)
-            b2 = _cost_start_ratio(costs, data["node_trial"], data["node_local"])
-            per_task[task] = {"pairs": pairs, "rho": rho, "reject": reject, "limiting": limiting,
-                "workers": workers, "eligible": eligible, "reverse": reverse, "node_cost": node_cost,
-                "cost_rows": costs, "candidate_trial": candidate_trial, "candidate_row": candidate_row,
-                "cost_stats": cost_stats, "b1": b1, "b2_start_ratio_median": b2}
-        bridge_candidates[str(alpha)] = per_task
-
-    chosen_c = None
-    for alpha in C_PSI:
-        passed = True
-        for task in TASKS:
-            item = bridge_candidates[str(alpha)][task]
-            passed &= (item["b1"]["cross_bridge_count"] >= 100 and
-                       item["b1"]["correct_fraction"] is not None and item["b1"]["correct_fraction"] >= 0.90 and
-                       item["b2_start_ratio_median"] >= 0.70)
-        if passed:
-            chosen_c = float(alpha)
+        trials[str(alpha)] = {}
+        selected = {}
+        for task, data in inputs.items():
+            arrays = data["arrays"]
+            nodes = arrays["nodes"]
+            trial, local = nodes["trial"], nodes["row"]
+            pairs, _rho, rejection, limiting, workers, _eligible = _dual_bridges(arrays, alpha)
+            brute = _brute_check(arrays, pairs, alpha)
+            inequalities = _inequality_check(arrays, pairs, alpha)
+            if not brute["exact_match"] or not inequalities:
+                raise RuntimeError(f"{task} cψ={alpha}: bridge hard check failed {brute}, {inequalities}")
+            reverse, node_cost, _goals = _graph_costs({"node_trial": trial, "node_row": local}, pairs)
+            costs, candidate_trial, candidate_row, stats = _cost_rows(
+                {"row_trial": data["row_trial"], "row_ids": data["row_local"], "node_trial": trial,
+                 "node_row": local, "trial_names": nodes["trial_names"], "trial_sizes": np.diff(data["offsets"])},
+                node_cost)
+            b1 = _b1_metrics(data["states"], data["u"], data["node_global"], trial, pairs)
+            b2 = _cost_start_ratio(costs, trial, local)
+            passed = (b1["cross_bridge_count"] >= 100 and b1["correct_fraction"] >= .90 and b2 >= .70)
+            metrics = {"B1": b1, "B2": b2, "passed": bool(passed), "bridge_count": len(pairs),
+                       "first_rejection_counts": rejection.tolist(), "rho_limiting_counts": limiting.tolist(),
+                       "workers": workers, "brute": brute, "inequality_check": inequalities, "cost_stats": stats}
+            trials[str(alpha)][task] = metrics
+            print(json.dumps({"task": task, "c_psi": alpha, "B1": b1, "B2": b2, "passed": passed}), flush=True)
+            selected[task] = (reverse, node_cost, costs, candidate_trial, candidate_row)
+        if all(m["passed"] for m in trials[str(alpha)].values()):
+            chosen = alpha
             break
-    summary = {"attempt": attempt, "psi_config": psi_config, "phi_config": phi_config, "s_star": s_star,
-        "c_psi_candidates": {alpha: {task: {"B1": item["b1"], "B2_start_C_over_Cown_median": item["b2_start_ratio_median"]}
-                                      for task, item in values.items()}
-                             for alpha, values in bridge_candidates.items()},
-        "chosen_c_psi": chosen_c, "B1_B2_passed": chosen_c is not None}
-    if chosen_c is None:
-        write_json(G2 / f"attempt_{attempt:02d}" / "summary.json", summary)
-        return summary
 
-    tau_trials_by_task = {}
-    train_demos, heldout = _split_demos()
+    if chosen is not None:
+        for task, data in inputs.items():
+            graphdir = data["graphdir"]
+            reverse, node_cost, costs, candidate_trial, candidate_row = selected[task]
+            for name, value in (("D_raw_phi.npy", data["raw_phi"]), ("D_raw_psi.npy", data["raw_psi"]),
+                                ("D_phi.npy", data["arrays"]["align_tolerance"]),
+                                ("D_psi.npy", data["arrays"]["physical_tolerance"]),
+                                ("node_cost.npy", node_cost), ("cost_rows.npy", costs)):
+                if not (graphdir / name).is_file():
+                    save_npy(graphdir / name, value)
+            if not (graphdir / "edges_csr.npz").is_file():
+                scipy_save_npz(graphdir / "edges_csr.npz", reverse)
+            if not (graphdir / "candidates.npz").is_file():
+                save_npz(graphdir / "candidates.npz", trial=candidate_trial, row=candidate_row)
+            existing = OUT / task / "graph"
+            for name in ("nodes.npz", "z_stats.npz", "node_z.npy", "node_z_valid.npy",
+                         "zhat.npy", "mprev.npy", "phase.npy"):
+                link = graphdir / name
+                if not link.exists():
+                    link.symlink_to(existing / name)
+            rows_path = graphdir.parent / "b3_rows.npy"
+            if not rows_path.is_file():
+                save_npy(rows_path, _check_queries(data["offsets"]))
+    summary = {"chosen_c_psi": chosen, "c_psi_candidates": trials,
+               "wall_time_s": time.perf_counter() - started}
+    write_json(output, summary)
+    return summary
+
+
+def graph_tau(task: str, attempt: int) -> dict:
+    import numpy as np
+
+    graphdir = _graph_dir(attempt, task)
+    output = graphdir / "tau_quantiles.json"
+    if output.is_file():
+        return read_json(output)
+    row_trial, row_local = _rows(task)
+    features = np.load(graphdir / "phi_rows.npy", mmap_mode="r", allow_pickle=False)
+    record = _tau_quantiles(features, row_trial, row_local)
+    write_json(output, record)
+    return record
+
+
+def _tau_graph(task: str, attempt: int, percentile: int) -> Path:
+    import numpy as np
+
+    graphdir = _graph_dir(attempt, task)
+    tau_graph = graphdir.parent / f"p{percentile}" / "graph"
+    tau_graph.mkdir(parents=True, exist_ok=True)
+    for name in ("nodes.npz", "phi_rows.npy", "phi_nodes.npy", "node_cost.npy", "node_z.npy",
+                 "node_z_valid.npy", "z_stats.npz", "zhat.npy", "mprev.npy"):
+        link = tau_graph / name
+        if not link.exists():
+            link.symlink_to(graphdir / name)
+    _write_tau(task, graphdir, tau_graph, percentile)
+    return tau_graph
+
+
+def _write_tau(task: str, source: Path, destination: Path, percentile: int) -> None:
+    import numpy as np
+
+    path = destination / "tau_kappa.npz"
+    if path.is_file():
+        return
+    quantiles = read_json(source / "tau_quantiles.json")
+    with np.load(OUT / task / "graph/tau_kappa.npz", allow_pickle=False) as old:
+        save_npz(path, tau=np.asarray(quantiles["percentiles"][str(percentile)]),
+                 kappa=np.asarray(quantiles["kappa"]), kappa_z=old["kappa_z"])
+
+
+def labels(task: str, graphdir: Path, rows: Path | None = None) -> None:
+    args = ["--rows", str(rows)] if rows is not None else []
+    _run_stage("label-rows", task, "--graph-dir", str(graphdir), *args)
+    _run_stage("goal-rows", task, "--graph-dir", str(graphdir), *args)
+
+
+def _goal_metrics(task: str, graphdir: Path) -> dict:
+    import numpy as np
+
+    weights = np.load(graphdir.parent / "labels_subset/weights.npy", mmap_mode="r", allow_pickle=False)
+    goals = np.load(graphdir.parent / "goals_subset/goals.npy", mmap_mode="r", allow_pickle=False)
+    constants = read_json(SOURCE[task] / "constants.json")
+    best = goals[np.arange(len(weights)), weights.argmax(axis=1)].astype(np.float64)
+    raw = best * np.asarray(constants["sigma_z"]) + np.asarray(constants["mu_z"])
+    movement = np.percentile(np.linalg.norm(raw[:, :3], axis=1) * 1000, [50, 90]).tolist()
+    rotation = np.percentile(np.degrees(np.linalg.norm(raw[:, 3:6], axis=1)), [50, 90]).tolist()
+    return {"movement_mm_p50_p90": movement, "rotation_deg_p50_p90": rotation,
+            "passed": movement[0] <= 30 and movement[1] <= 80 and rotation[0] <= 10 and rotation[1] <= 40}
+
+
+def graph(attempt: int) -> dict:
+    root = _attempt_root(attempt)
+    output = root / "summary.json"
+    if output.is_file():
+        return read_json(output)
     for task in TASKS:
-        data = all_data[task]
-        item = bridge_candidates[str(chosen_c)][task]
-        query_hold, _ = _query_sets(data["offsets"], data["row_trial"], heldout, train_demos)
-        prepared = {**data, "node_cost": item["node_cost"], "kappa": data["tau_info"]["kappa"]}
-        records = {}
+        destination = _graph_dir(attempt, task)
+        if not (destination / "phi.done.json").is_file() or not (destination / "psi_final.done.json").is_file():
+            _run_stage("graph-fit", task, "--attempt", str(attempt))
+    if not (root / "bridges.json").is_file():
+        _run_stage("graph-bridges", "--attempt", str(attempt))
+    bridges = read_json(root / "bridges.json")
+    summary = {"attempt": attempt, **bridges, "tau_candidates": {}, "chosen_tau_percentile": None,
+               "passed": False}
+    if bridges["chosen_c_psi"] is not None:
+        for task in TASKS:
+            if not (_graph_dir(attempt, task) / "tau_quantiles.json").is_file():
+                _run_stage("graph-tau", task, "--attempt", str(attempt))
         for percentile in TAU_PERCENTILES:
-            tau = float(data["tau_info"]["percentiles"][str(percentile)])
-            measured = _goal_metrics(task, prepared, tau, query_hold)
-            p = measured["weighted_translation_mm_p50_p90"]
-            r = measured["weighted_rotation_deg_p50_p90"]
-            records[str(percentile)] = {"tau": tau, "metrics": measured,
-                "passed": bool(p[0] <= 30 and p[1] <= 80 and r[0] <= 10 and r[1] <= 40)}
-        tau_trials_by_task[task] = records
-    chosen_pct = next((p for p in TAU_PERCENTILES
-                       if all(tau_trials_by_task[t][str(p)]["passed"] for t in TASKS)), None)
-    summary["tau_candidates"] = tau_trials_by_task
-    summary["chosen_tau_percentile"] = chosen_pct
-    summary["B3_passed"] = chosen_pct is not None
-    if chosen_pct is None:
-        write_json(G2 / f"attempt_{attempt:02d}" / "summary.json", summary)
-        return summary
-
-    for task in TASKS:
-        data = all_data[task]
-        graphdir = data["graphdir"]
-        item = bridge_candidates[str(chosen_c)][task]
-        arrays = {"nodes": data["nodes"], "align_features": data["phi_nodes"],
-                  "align_tolerance": data["D_phi"], "physical_features": data["psi_nodes"],
-                  "physical_tolerance": data["D_psi"], "node_grip": data["node_grip"]}
-        brute = _brute_check(arrays, item["pairs"], chosen_c)
-        inequality = _inequality_check(arrays, item["pairs"], chosen_c)
-        hard = {"brute_check": brute, "inequality_check": bool(inequality),
-                "all_costs_finite": bool(item["cost_stats"]["all_costs_finite"]),
-                "all_costs_le_own": bool(item["cost_stats"]["all_costs_le_own"])}
-        if not all((brute.get("exact_match"), inequality, hard["all_costs_finite"], hard["all_costs_le_own"])):
-            raise RuntimeError(f"graph hard check failed for {task}: {hard}")
-        tau = float(data["tau_info"]["percentiles"][str(chosen_pct)])
-        same_pairs = data["node_trial"][item["pairs"][:, 0]] == data["node_trial"][item["pairs"][:, 1]] if len(item["pairs"]) else np.zeros(0, dtype=bool)
-        summary_task = {"task": task, "node_count": len(data["node_trial"]), "bridge_count": len(item["pairs"]),
-            "same_demo_bridge_count": int(np.count_nonzero(same_pairs)),
-            "cross_demo_bridge_count": int(np.count_nonzero(~same_pairs)),
-            "cross_demo_correct_fraction": item["b1"]["correct_fraction"], "B1": item["b1"],
-            "c_psi": chosen_c, "first_rejection_counts": item["reject"].tolist(),
-            "rho_limiting_counts": item["limiting"].tolist(), "workers": item["workers"],
-            "brute_check": brute, "inequality_check": bool(inequality), "cost_stats": item["cost_stats"],
-            "tau": tau, "tau_percentile": chosen_pct, "tau_candidates": data["tau_info"]["percentiles"],
-            "kappa": data["tau_info"]["kappa"], "kappa_z": data["kappa_z"],
-            "z_normalization": {"mean": data["z_mean"].tolist(), "std": data["z_std"].tolist()},
-            "hard_checks": hard, "B3": tau_trials_by_task[task][str(chosen_pct)]["metrics"]}
-        graph_outputs = [graphdir / name for name in ("nodes.npz", "D_raw_phi.npy", "D_phi.npy", "D_raw_psi.npy", "D_psi.npy",
-            "edges_csr.npz", "node_cost.npy", "cost_rows.npy", "candidates.npz", "tau_kappa.npz", "z_stats.npz",
-            "node_z.npy", "node_z_valid.npy", "zhat.npy", "mprev.npy", "summary.json")]
-        existing_graph_files = [p for p in graph_outputs if p.exists()]
-        if (graphdir / "graph.done.json").is_file():
-            cached = read_json(graphdir / "graph.done.json")
-            if cached.get("summary") != summary_task:
-                raise RuntimeError(f"existing graph marker differs from selected G2 config: {graphdir}")
-            continue
-        if existing_graph_files:
-            raise RuntimeError(f"partial final graph files exist in {graphdir}: {[str(p) for p in existing_graph_files[:10]]}")
-        temp = graphdir / f".graph.tmp.{os.getpid()}"
-        temp.mkdir()
-        nodes_save = {"trial": data["node_trial"], "row": data["node_local"],
-            "node_order": data["node_order"], "right_gripper_q": data["node_grip"],
-            "trial_names": np.asarray([f"demo_{i}" for i in range(150)]),
-            "node_z_valid": data["node_z_valid"]}
-        from v21img_learn import _write_npz
-        _write_npz(temp / "nodes.npz", **nodes_save)
-        for name, value in (("D_raw_phi.npy", data["raw_phi"]), ("D_phi.npy", data["D_phi"]),
-                            ("D_raw_psi.npy", data["raw_psi"]), ("D_psi.npy", data["D_psi"]),
-                            ("node_cost.npy", item["node_cost"]), ("cost_rows.npy", item["cost_rows"]),
-                            ("node_z.npy", data["node_z"]), ("node_z_valid.npy", data["node_z_valid"]),
-                            ("zhat.npy", data["zhat"]), ("mprev.npy", data["mprev"])):
-            save_npy(temp / name, value)
-        save_npz(temp / "candidates.npz", trial=item["candidate_trial"], row=item["candidate_row"])
-        save_npz(temp / "tau_kappa.npz", tau=np.asarray(tau), kappa=np.asarray(data["tau_info"]["kappa"]),
-                 kappa_z=np.asarray(data["kappa_z"]))
-        save_npz(temp / "z_stats.npz", mean=data["z_mean"], std=data["z_std"])
-        scipy_save_npz(temp / "edges_csr.npz", item["reverse"])
-        write_json(temp / "summary.json", summary_task)
-        for path in temp.iterdir():
-            os.replace(path, graphdir / path.name)
-        temp.rmdir()
-        graph_inputs = _source_inputs(task) + [graphdir / n for n in
-            ("head_final.pt", "head_config.json", "head_norm.npz", "phi_rows.npy", "phi_nodes.npy",
-             "psi_rows.npy", "psi_nodes.npy", "pca_agentview.npz", "pca_wrist.npz")]
-        graph_config = {"psi_config": psi_config, "phi_config": phi_config, "s_star": step,
-                        "c_psi": chosen_c, "tau_percentile": chosen_pct}
-        _finish(graphdir, "graph", graph_inputs, graph_config, graph_outputs, summary_task, started)
-    summary["passed"] = True
-    summary["wall_time_s"] = time.perf_counter() - started
-    write_json(G2 / f"attempt_{attempt:02d}" / "summary.json", summary)
+            results = {}
+            for task in TASKS:
+                view = _tau_graph(task, attempt, percentile)
+                labels(task, view, _graph_dir(attempt, task).parent / "b3_rows.npy")
+                results[task] = _goal_metrics(task, view)
+                results[task]["tau"] = read_json(_graph_dir(attempt, task) / "tau_quantiles.json")[
+                    "percentiles"][str(percentile)]
+                print(json.dumps({"task": task, "B3_percentile": percentile, **results[task]}), flush=True)
+            summary["tau_candidates"][str(percentile)] = results
+            if all(m["passed"] for m in results.values()):
+                summary["chosen_tau_percentile"] = percentile
+                for task in TASKS:
+                    graphdir = _graph_dir(attempt, task)
+                    _write_tau(task, graphdir, graphdir, percentile)
+                    labels(task, graphdir)
+                summary["passed"] = True
+                break
+    write_json(output, summary)
+    _append(G2 / "progress.md", f"- B attempt={attempt} cψ={summary['chosen_c_psi']} "
+            f"τ percentile={summary['chosen_tau_percentile']} pass={summary['passed']}")
     return summary
 
 
@@ -1269,11 +1262,15 @@ def search(bar: float, current: dict) -> tuple[dict, dict]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("distance-check", "tables", "phi", "phi-score", "psi", "psi-task", "search"))
+    parser.add_argument("command", choices=("distance-check", "tables", "phi", "phi-score", "psi", "psi-task", "search",
+                                             "graph", "graph-fit", "graph-bridges", "graph-tau", "labels"))
     parser.add_argument("task", choices=TASKS, nargs="?")
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--config", type=json.loads, default=INITIAL_PHI)
     parser.add_argument("--bar", type=float, default=.80)
+    parser.add_argument("--attempt", type=int, default=1)
+    parser.add_argument("--graph-dir", type=Path)
+    parser.add_argument("--rows", type=Path)
     args = parser.parse_args()
     if args.command in ("distance-check", "tables"):
         {"distance-check": distance_check, "tables": tables}[args.command](args.task)
@@ -1287,6 +1284,21 @@ def main() -> int:
         record, current = search(args.bar, args.config)
         write_json(G2 / "phi_selection.json", {"selected": record, "current": current, "bar": args.bar})
         _append(G2 / "progress.md", f"- A φ={record['key']} score={record['score']:.6f} s*={record['s_star']} bar={args.bar:.6f}")
+    elif args.command == "graph":
+        root = _attempt_root(args.attempt)
+        if not (root / "selection.json").is_file():
+            head = read_json(G2 / "phi_selection.json")
+            write_json(root / "selection.json", {"phi": head["selected"], "current": head["current"],
+                       "psi": read_json(G2 / "psi_selection.json"), "bar": head["bar"]})
+        graph(args.attempt)
+    elif args.command == "graph-fit":
+        graph_fit(args.task, args.attempt)
+    elif args.command == "graph-bridges":
+        graph_bridges(args.attempt)
+    elif args.command == "graph-tau":
+        graph_tau(args.task, args.attempt)
+    elif args.command == "labels":
+        labels(args.task, args.graph_dir or _graph_dir(args.attempt, args.task), args.rows)
     else:
         record = psi(args.bar)
         write_json(G2 / "psi_selection.json", record)

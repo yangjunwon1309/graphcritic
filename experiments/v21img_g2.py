@@ -1439,6 +1439,15 @@ def sweep_materialize(task: str, attempt: int) -> None:
     if not query_path.is_file():
         _, _, offsets, _, _ = _load(task)
         save_npy(query_path, _check_queries(offsets))
+    # τ and κ depend only on the fixed φ rows. Reuse the first completed computation.
+    for earlier in range(2, attempt):
+        source = _graph_dir(earlier, task)
+        if ((source / "tau_quantiles.json").is_file()
+                and (source / "phi_rows.npy").resolve() == (graphdir / "phi_rows.npy").resolve()):
+            target = graphdir / "tau_quantiles.json"
+            if not target.exists():
+                target.symlink_to(source / "tau_quantiles.json")
+            break
     graph_tau(task, attempt)
     write_json(graphdir / "sweep_graph.done.json", metrics)
 

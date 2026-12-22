@@ -16,7 +16,7 @@ export PYTHONPATH="$OUT/boost_src:$ROOT:$ROOT/experiments:$ROOT/third_party/dqc:
 run_stage() {
   local stage=$1
   shift
-  local cap stamp path status=0
+  local cap stamp path gpu_monitor status=0
   if (( $(df -B1 --output=avail "$OUT" | tail -1) < 5000000000 )); then
     echo "Disk space below 5 GB" >&2
     return 1
@@ -26,11 +26,17 @@ run_stage() {
   path="$G2/logs/$stage.$stamp"
   mkdir -p "$G2/logs"
   printf '\n- %s START %s MemoryMax=%s\n' "$(date -Is)" "$stage" "$cap" | tee -a "$G2/progress.md"
+  nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 2 >"$path.gpu-mib.txt" 2>/dev/null &
+  gpu_monitor=$!
+  trap 'kill "$gpu_monitor" 2>/dev/null || true' EXIT
   systemd-run --user --scope -p "MemoryMax=${cap}B" \
     env V21IMG_MEMORY_MAX_BYTES="$cap" \
     "$SIM" "$WATCH" --stage "$stage" --memory-cap-bytes "$cap" \
     --abort-json "$path.abort.json" --metrics-json "$path.memory.json" -- \
     /usr/bin/time -v "$@" 2>&1 | tee "$path.log" || status=$?
+  kill "$gpu_monitor" 2>/dev/null || true
+  wait "$gpu_monitor" 2>/dev/null || true
+  trap - EXIT
   printf -- '- %s END %s exit=%s\n' "$(date -Is)" "$stage" "$status" | tee -a "$G2/progress.md"
   return "$status"
 }

@@ -506,7 +506,10 @@ def _pose_teacher_policy(task: str, ctx: dict, model_kind: str):
     import numpy as np
     import v21ab
     import v21gf_data as data
+    import v21pf_flow as pf
     from scipy.spatial.transform import Rotation
+    pf._enable_pd_x64()
+    pf.SOLVE_BATCH = 1
     predictor = _model_predictor(task, model_kind)
     data.TASK = "square"
     previous_cache = {}

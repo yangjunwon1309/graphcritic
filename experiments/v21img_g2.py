@@ -1260,10 +1260,95 @@ def search(bar: float, current: dict) -> tuple[dict, dict]:
             return best, current
 
 
+def teacher(attempt: int) -> dict:
+    root = _attempt_root(attempt)
+    path = root / "teacher.json"
+    if path.is_file():
+        return read_json(path)
+    selection = _selection(attempt)
+    results = {}
+    for task, minimum in (("sqwo", 21), ("sqwb", 29)):
+        graphdir = _graph_dir(attempt, task)
+        directory = graphdir.parent / "eval_teacher"
+        if not (directory / "eval_teacher.done.json").is_file():
+            _run_stage("eval-teacher", task, "--graph-dir", str(graphdir),
+                       "--grid", str(selection["phi"]["config"]["grid"]))
+        results[task] = read_json(directory / "summary.json")
+        _append(G2 / "progress.md", f"- C attempt={attempt} task={task} "
+                f"success={results[task]['successes']}/50 minimum={minimum}")
+        if results[task]["successes"] < minimum:
+            break
+    complete = {"results": results, "passed": len(results) == 2 and results["sqwb"]["successes"] >= 29}
+    write_json(path, complete)
+    return complete
+
+
+def run_all() -> dict:
+    gate_path = G2 / "gate.json"
+    if gate_path.is_file():
+        return read_json(gate_path)
+    baseline = _phi_history()["baseline_g1"]
+    bar = max(.80, baseline["score"] + .05)
+    current = INITIAL_PHI
+    tried = set()
+    c_attempts = 0
+    attempt = 1
+    while True:
+        root = _attempt_root(attempt)
+        selection_path = root / "selection.json"
+        if selection_path.is_file():
+            selection = read_json(selection_path)
+            if not math.isclose(selection["bar"], bar):
+                raise RuntimeError(f"attempt {attempt} has a different A threshold")
+            current = selection["current"]
+        else:
+            pca = psi(bar)
+            head, current = search(bar, current)
+            selection = {"bar": bar, "phi": head, "psi": pca, "current": current}
+        head, pca = selection["phi"], selection["psi"]
+        key = (head["key"], pca["key"])
+        if key in tried:
+            gate = {"passed": False, "reason": "repeat_configuration", "attempts": attempt - 1,
+                    "C_attempts": c_attempts, "next_bar": bar, "repeated_attempt": min(
+                        number for number in range(1, attempt)
+                        if (_selection(number)["phi"]["key"], _selection(number)["psi"]["key"]) == key)}
+            break
+        tried.add(key)
+        if not selection_path.is_file():
+            write_json(selection_path, selection)
+        print(f"A attempt={attempt} bar={bar:.6f} phi={key[0]} ({head['score']:.6f}) "
+              f"psi={key[1]} ({pca['score']:.6f})", flush=True)
+        b = graph(attempt)
+        if b["passed"]:
+            c_attempts += 1
+            result = teacher(attempt)
+            if result["passed"] or c_attempts == 4:
+                gate = {"passed": result["passed"], "reason": "passed" if result["passed"] else "C_attempt_limit",
+                        "attempts": attempt, "C_attempts": c_attempts}
+                break
+        bar = max(bar + .05, head["score"] + .01)
+        attempt += 1
+
+    # Keep individual attempts resumable and expose the last graph that passed B.
+    selected = next((number for number in range(gate["attempts"], 0, -1)
+                     if read_json(_attempt_root(number) / "summary.json")["passed"]), None)
+    if selected is not None:
+        for task in TASKS:
+            for name in ("graph", "labels", "goals", "eval_teacher"):
+                source = _graph_dir(selected, task).parent / name
+                dest = task_root(task) / name
+                if source.is_dir() and not dest.exists():
+                    dest.symlink_to(source, target_is_directory=True)
+        gate["published_attempt"] = selected
+    write_json(gate_path, gate)
+    _append(G2 / "progress.md", f"- Gate {json.dumps(gate, sort_keys=True)}")
+    return gate
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("distance-check", "tables", "phi", "phi-score", "psi", "psi-task", "search",
-                                             "graph", "graph-fit", "graph-bridges", "graph-tau", "labels"))
+                                             "graph", "graph-fit", "graph-bridges", "graph-tau", "labels", "teacher", "run"))
     parser.add_argument("task", choices=TASKS, nargs="?")
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--config", type=json.loads, default=INITIAL_PHI)
@@ -1299,6 +1384,10 @@ def main() -> int:
         graph_tau(args.task, args.attempt)
     elif args.command == "labels":
         labels(args.task, args.graph_dir or _graph_dir(args.attempt, args.task), args.rows)
+    elif args.command == "teacher":
+        teacher(args.attempt)
+    elif args.command == "run":
+        run_all()
     else:
         record = psi(args.bar)
         write_json(G2 / "psi_selection.json", record)

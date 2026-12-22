@@ -36,10 +36,12 @@ run_stage() {
 }
 
 case "${1:-}" in
-  --dry-run) printf '%s\n' 'distance-check sqwo' 'distance-check sqwb' 'tables sqwo' 'tables sqwb' ;;
+  --dry-run) printf '%s\n' 'distance-check sqwo' 'distance-check sqwb' 'tables sqwo' 'tables sqwb' 'phi baseline sqwo/sqwb' 'phi initial sqwo/sqwb' \
+    'psi (pool 7x7 on demand)' 'search' 'graph and labels (B)' 'eval_teacher (C after B)' \
+    'repeat according to §7' 'report' ;;
   distance-check|tables|phi|phi-score|psi-task|graph-fit|graph-bridges|graph-tau)
     run_stage "$1-${2:-all}" "$EMB" "$SCRIPT" "$@" ;;
-  psi|search|graph|labels)
+  psi|search|graph|labels|teacher|run)
     "$EMB" "$SCRIPT" "$@" ;;
   label-rows|goal-rows)
     action=$1
@@ -50,6 +52,11 @@ case "${1:-}" in
     else
       run_stage "$action-$task" "$SIM" "$ROOT/experiments/v21img_sim.py" goals "$task" "$@"
     fi ;;
+  eval-teacher)
+    task=$2
+    shift 2
+    run_stage "eval-teacher-$task" "$SIM" "$ROOT/experiments/v21img_sim.py" eval_teacher "$task" \
+      "$EMB" "$ROOT/experiments/v21img_learn.py" "$@" ;;
   pooled7)
     run_stage "pooled7-$2" "$SIM" "$ROOT/experiments/v21img_sim.py" embed "$2" \
       "$EMB" "$ROOT/experiments/v21img_learn.py" --grid 7 --graph-dir "$G2/$2" ;;

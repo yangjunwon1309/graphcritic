@@ -360,9 +360,7 @@ def _rendered_rows(task: str, row_ids, *, include_wrist: bool = True):
             if not len(wanted): continue
             local = wanted - lo
             with h5py.File(SUBSET[task], "r") as h5:
-                name = f"demo_{tid}"
-                if name not in h5["data"]:
-                    name = sorted(h5["data"].keys(), key=lambda x: int(x.removeprefix("demo_")))[tid]
+                name = sorted(h5["data"], key=lambda x: int(x.removeprefix("demo_")))[tid]
                 demo = h5[f"data/{name}"]
                 env.reset(options={"seed": 0})
                 for row, t in zip(wanted, local, strict=True):
@@ -862,6 +860,7 @@ def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path,
     started=time.perf_counter();root=OUT/task
     graph_dir=Path(graph_dir) if graph_dir is not None else root/"graph"
     stage="eval_teacher" if mode=="teacher" else f"eval_{mode}_{step}"
+    g2_teacher = mode == "teacher" and graph_dir != root/"graph"
     out=(graph_dir.parent/stage) if graph_dir != root/"graph" else root/stage
     out.mkdir(parents=True,exist_ok=True)
     episode_file=out/"episodes.jsonl";summary_path=out/"summary.json"
@@ -876,8 +875,10 @@ def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path,
     else:stage_op="teacher"
     config={"mode":mode,"checkpoint":step,"seeds":list(SEEDS),"horizon":HORIZON,
         "decision_interval":5,"action_repeats":5,"flow_euler_steps":10,"gtheta_seed_ensemble":5,
-        "g1_commit":"391ececf7d68724519dd80883a307f0fee21f419",
-        "grid":int(grid),"graph_dir":str(graph_dir)}
+        "g1_commit":"391ececf7d68724519dd80883a307f0fee21f419"}
+    if g2_teacher:
+        config.update(grid=grid, graph_dir=str(graph_dir))
+        inputs += [graph_dir / name for name in ("head_final.pt", "head_config.json", "head_norm.npz", "phi_rows.npy")]
     if (out/f"{stage}.done.json").is_file():
         cached=_marker(out,stage,inputs,config,[episode_file,summary_path]);return cached["summary"]
     if mode!="teacher":
@@ -886,7 +887,26 @@ def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path,
         rpc=_rpc_start(task,"teacher",emb,learn,grid=grid,graph_dir=graph_dir);predictor=_inverse_predictor(task)
     data.TASK="square";states,actions,offsets,val_demo,constants=_load_source(task)
     condition_check = None
-    if mode != "teacher":
+    if g2_teacher:
+        try:
+            check_rows = np.linspace(0, len(states) - 1, 8, dtype=np.int64)
+            images = np.stack([sample[1] for sample in _rendered_rows(task, check_rows)])
+            header, values = rpc.request(images, op="phi_features")
+            expected = np.load(graph_dir / "phi_rows.npy", mmap_mode="r", allow_pickle=False)[check_rows]
+            with np.load(graph_dir / "tau_kappa.npz", allow_pickle=False) as data_file:
+                tau = float(data_file["tau"])
+            ratios = np.linalg.norm(values[0] - expected, axis=1) / tau
+            condition_check = {"rows": check_rows.tolist(), "distance_over_tau": ratios.tolist(),
+                               "max_distance_over_tau": float(ratios.max()),
+                               "within_0_1": bool(np.all(ratios <= .1)),
+                               "peak_cuda_bytes": header["peak_cuda_bytes"]}
+            print(json.dumps({"task": task, "phi_eval_check": condition_check}), flush=True)
+            if not np.all(ratios <= .5):
+                raise RuntimeError(f"{task} teacher feature check exceeds 0.5: {ratios}")
+        except BaseException:
+            rpc.close()
+            raise
+    elif mode != "teacher":
         check_rows = np.linspace(0, len(states) - 1, 8, dtype=np.int64)
         check_records = list(_rendered_rows(task, check_rows))
         check_images = np.stack([record[1] for record in check_records])
@@ -914,6 +934,9 @@ def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path,
         mw=max(proc_pss,default=1)
         if cap>0:
             worker_count=max(1,min(6,math.floor((0.8*cap-main_pss-300_000_000)/max(1,mw))))
+            if g2_teacher:
+                reduction = int(os.environ.get("V21IMG_G2_EVAL_WORKER_REDUCTION", "0"))
+                worker_count = max(1, worker_count - reduction)
         if worker_count>1:
             pool.close();pool=_Workers(task,worker_count)
         workers=pool
@@ -972,6 +995,8 @@ def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path,
                 _write_json(truth_path,{"seed":payload["seed"],"decisions":payload["truth"]})
                 row={k:payload[k] for k in ("seed","success","length","decision_count","last_info_success")}
                 row["sim_truth_path"]=str(truth_path)
+                if g2_teacher:
+                    row["grasp_ever"] = any(bool(item["grasp_true"]) for item in payload["truth"])
                 with episode_file.open("a",encoding="utf-8") as stream:
                     stream.write(json.dumps(row,sort_keys=True,allow_nan=False)+"\n");stream.flush();os.fsync(stream.fileno())
                 done[int(row["seed"])]=row;remaining-=1
@@ -990,6 +1015,11 @@ def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path,
         "workers":worker_count,"worker_memory_formula":{"MemoryMax_bytes":cap,"M0_bytes":main_pss,"Mw_bytes":mw,
             "W":worker_count,"formula":"clamp(floor((0.8*MemoryMax-M0-0.3GB)/Mw),1,6)"},
         "condition_check":condition_check,"wall_time_s":time.perf_counter()-started,"worker_shutdown":pool_stats}
+    if g2_teacher:
+        summary["grasp_ever_count"] = sum(bool(row["grasp_ever"]) if "grasp_ever" in row
+            else any(bool(x["grasp_true"]) for x in _json(Path(row["sim_truth_path"]))["decisions"])
+            for row in episodes)
+        summary["grasp_ever_fraction"] = summary["grasp_ever_count"] / len(episodes)
     _write_json(summary_path,summary)
     _finish(out,stage,inputs,config,[episode_file,summary_path],summary,started)
     return summary

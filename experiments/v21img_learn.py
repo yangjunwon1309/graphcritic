@@ -633,9 +633,12 @@ def _load_rpc_context(task: str, operation: str, graph_dir: Path | None = None,
             head_config=_json(config_path)
             hidden=tuple(map(int,head_config.get("hidden",[512,256])))
             input_dim=int(head_config["input_dim"])
+            if head_config["grid"] != grid:
+                raise ValueError(f"teacher grid {grid} disagrees with head configuration: {head_config}")
+            head=_phi_head(input_dim,hidden).cuda()
         else:
-            hidden=(512,256);input_dim=1536
-        head=_phi_head(input_dim,hidden).cuda()
+            from boost.perception.policy_learning.dual_nolw import AlignNoLeftHead
+            head=AlignNoLeftHead().cuda()
         checkpoint=torch.load(graph_dir/"head_final.pt",map_location="cuda",weights_only=True)
         head.load_state_dict(checkpoint.get("model", checkpoint));head.eval()
         context["head"]=head
@@ -722,12 +725,21 @@ def _server_request(task: str, operation: str, context: dict, arrays: list,
         if tuple(value.shape[1:])!=(196,768):raise RuntimeError(f"base token shape {tuple(value.shape)}")
         return {},[value.float().cpu().numpy().astype(np.float16)]
     if operation=="teacher":
-        from boost.perception.image_graph_theia_t.embedding import _forward_batch
         from boost.perception.policy_learning.v2_labels_abs_fullE import _fullE_targets
-        pooled=_pool_tiny_grid(context["tiny"],[arrays[0][0],arrays[0][1]],context.get("grid",2))
-        with torch.inference_mode():
-            feat=np.concatenate([(np.asarray(pooled[i],dtype=np.float32)-context["head_mean"][i])/context["head_std"][i] for i in range(2)])[None]
-            phi=context["head"](torch.as_tensor(feat,device="cuda",dtype=torch.float32)).cpu().numpy()
+        check = (header or {}).get("op") == "phi_features"
+        images = np.asarray(arrays[0])
+        if not check:
+            images = images[None]
+        # Each row uses the same two-camera forward as a teacher decision.
+        parts = []
+        for pair in images:
+            pooled = _pool_tiny_grid(context["tiny"], list(pair), context["grid"])
+            feat = ((pooled.astype(np.float32) - context["head_mean"]) / context["head_std"]).reshape(1, -1)
+            with torch.inference_mode():
+                parts.append(context["head"](torch.as_tensor(feat, device="cuda")).cpu().numpy())
+        phi = np.concatenate(parts)
+        if check:
+            return {"peak_cuda_bytes": torch.cuda.max_memory_allocated()}, [phi]
         zhat,mprev,grip=arrays[1],arrays[2],arrays[3]
         result=_fullE_targets(phi,np.asarray([-1],np.int32),np.asarray([0],np.int64),np.asarray([float(grip[0])]),
             np.asarray(zhat,dtype=np.float32).reshape(1,7),np.asarray([float(mprev[0])],dtype=np.float32),

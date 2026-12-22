@@ -47,7 +47,9 @@ case "${1:-}" in
     'fixed φ; cφ × cψ sweep for each eligible ψ' 'C up to four times' 'report' ;;
   distance-check|tables|phi|phi-score|psi-task|graph-fit|graph-bridges|graph-tau|sweep-psi-fit|sweep-base|sweep-task|sweep-materialize)
     run_stage "$1-${2:-all}" "$EMB" "$SCRIPT" "$@" ;;
-  psi|search|graph|labels|teacher|run|report)
+  report)
+    run_stage report "$EMB" "$SCRIPT" "$@" ;;
+  psi|search|graph|labels|teacher|run)
     "$EMB" "$SCRIPT" "$@" ;;
   label-rows|goal-rows)
     action=$1

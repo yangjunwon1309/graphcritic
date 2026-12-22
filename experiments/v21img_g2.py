@@ -1842,7 +1842,7 @@ def report() -> Path:
     lines += ["## 5. 보류 시연 최근접 이웃", "", "각 셀은 p50 / p90이다."]
     fields = ("d_p_rel_mm", "d_R_rel_deg", "d_p_nut_mm", "d_R_nut_deg", "d_w_mm", "d_u")
     lines += _report_table(("데이터", "특징", "그리퍼", "Δp_rel mm", "ΔR_rel °", "Δp_nut mm",
-                            "ΔR_nut °", "Δw mm", "|Δu|"),
+                            "ΔR_nut °", "Δw mm", "Δu 절댓값"),
                            [(task, label, phase, *(record["metrics"][task]["nearest_external_differences"][phase][k]
                                                    for k in fields))
                             for task in TASKS for label, record in (("φ", phi_record), ("ψ", pca))
@@ -1935,6 +1935,7 @@ def report() -> Path:
         "- cφ×cψ 검사는 가장 넓은 브릿지의 비율을 캐시하고 같은 쌍에서 줄였다.",
         "- C 재시도 상한을 ψ 사이에도 적용했다. attempt_03 중간 결과는 보존했다.",
         "- 사용자 지정으로 ψ와 브릿지 탐색을 종료하고 첫 그래프의 sqwb 평가만 추가했다.",
+        "- 제어기 종료 과정에서 이미 시작된 7×7·64차원 ψ 채점이 완료됐다. 이 결과의 브릿지와 교사 실행은 0회다.",
         "- φ와 첫 ψ의 전체 150개 재학습 산출물, 4개 τ의 두 데이터 2,000행 라벨 및 목표를 재사용했다.",
         "- 정책 학습 실행 횟수 0.",
         "", "### 코드 커밋",

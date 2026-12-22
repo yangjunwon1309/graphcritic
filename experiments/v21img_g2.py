@@ -463,9 +463,7 @@ def _pca_rows(task: str, config: dict, fit_demos, destination: Path) -> dict:
     import numpy as np
     from sklearn.decomposition import PCA
     states, _actions, offsets, _val, normalized = _load(task)
-    pooled_dir = task_root(task) / "pooled7" if int(config["grid"]) == 7 else OUT / task
-    feature_names = ((pooled_dir / "pooled7_agent.npy", pooled_dir / "pooled7_wrist.npy") if int(config["grid"]) == 7 else
-                     (pooled_dir / "pooled_agent.npy", pooled_dir / "pooled_wrist.npy"))
+    feature_names = _pooled_paths(task, config["grid"])
     node_trial, node_local, _order = _node_layout(offsets)
     node_global = offsets[node_trial] + node_local
     fit_mask = np.isin(node_trial, np.asarray(fit_demos, dtype=np.int64))
@@ -510,47 +508,68 @@ def _pca_rows(task: str, config: dict, fit_demos, destination: Path) -> dict:
             "normalized": normalized}
 
 
-def psi() -> dict:
+def _run_stage(*args: str) -> None:
+    subprocess.run(["bash", str(ROOT / "experiments/v21img_g2_run.sh"), *map(str, args)],
+                   cwd=ROOT, check=True)
+
+
+def _ensure_grid(grid: int) -> None:
+    if grid == 7:
+        for task in TASKS:
+            if not (task_root(task) / "pooled7.done.json").is_file():
+                _run_stage("pooled7", task)
+
+
+def psi_task(task: str, config: dict) -> dict:
     import numpy as np
+
     started = time.perf_counter()
-    train_demos, heldout = _split_demos()
-    result_rows = []
-    for task in TASKS:
-        states, _actions, offsets, _val, normalized = _load(task)
-        row_trial, _ = _rows(task)
-        phase, u, _counts, _trans = _phase_u(task)
-        query_hold, query_train = _query_sets(offsets, row_trial, heldout, train_demos)
-        node_trial, node_local, _ = _node_layout(offsets)
-        node_global = offsets[node_trial] + node_local
-        grip = np.load(OUT / task / "grip_q.npy", mmap_mode="r", allow_pickle=False)
-        for config in _pca_settings():
-            key = _setting_key(config)
-            dest = task_root(task) / "psi" / key
-            outputs = [dest / name for name in ("psi_rows.npy", "psi_nodes.npy", "pca_agentview.npz", "pca_wrist.npz", "summary.json")]
-            inputs = _source_inputs(task) + [task_root(task) / "tables" / "u.npy"]
-            pooldir = task_root(task) / "pooled7" if config["grid"] == 7 else OUT / task
-            inputs += [pooldir / name for name in (("pooled7_agent.npy", "pooled7_wrist.npy") if config["grid"] == 7 else ("pooled_agent.npy", "pooled_wrist.npy"))]
-            cfg = {**config, "train_demo_ids": train_demos.tolist(), "pca_solver": "randomized", "random_state": 0}
-            cached = _stage(dest, "psi", inputs, cfg, outputs)
-            if cached is not None:
-                summary = cached
-            else:
-                dest.mkdir(parents=True, exist_ok=True)
-                meta = _pca_rows(task, config, train_demos, dest)
-                features = np.load(dest / "psi_rows.npy", mmap_mode="r", allow_pickle=False)
-                score = _score_embedding(task, features, meta["node_global"], meta["node_trial"],
-                                         train_demos, query_hold, query_train, states, normalized, u, grip)
-                summary = {"task": task, "config": config, **score,
-                           "fit_node_count": meta["fit_node_count"],
-                           "pca_variance_ratio_sum": [float(np.sum(x["explained_variance_ratio"])) for x in meta["pca_info"]]}
-                write_json(dest / "summary.json", summary)
-                _finish(dest, "psi", inputs, cfg, outputs, summary, started)
-            result_rows.append({"task": task, "config": config, **summary})
-    overall = {"settings": _pca_settings(), "train_demo_ids": train_demos.tolist(),
-               "heldout_demo_ids": heldout.tolist(), "task_results": result_rows,
+    fit_demos, heldout = _split_demos()
+    destination = task_root(task) / "psi" / _setting_key(config)
+    outputs = [destination / name for name in
+               ("psi_rows.npy", "psi_nodes.npy", "pca_agentview.npz", "pca_wrist.npz", "summary.json")]
+    inputs = _source_inputs(task) + [task_root(task) / "tables/u.npy"] + list(_pooled_paths(task, config["grid"]))
+    stage_config = {**config, "train_demo_ids": fit_demos.tolist(), "pca_solver": "randomized", "random_state": 0}
+    cached = _stage(destination, "psi", inputs, stage_config, outputs)
+    if cached is not None:
+        return cached
+    destination.mkdir(parents=True, exist_ok=True)
+    states, _actions, offsets, _val, normalized = _load(task)
+    row_trial, _ = _rows(task)
+    queries, train_queries = _query_sets(offsets, row_trial, heldout, fit_demos)
+    u = np.load(task_root(task) / "tables/u.npy", allow_pickle=False)
+    grip = np.load(OUT / task / "grip_q.npy", mmap_mode="r", allow_pickle=False)
+    metadata = _pca_rows(task, config, fit_demos, destination)
+    features = np.load(destination / "psi_rows.npy", mmap_mode="r", allow_pickle=False)
+    score = _score_embedding(task, features, metadata["node_global"], metadata["node_trial"],
+                             fit_demos, queries, train_queries, states, normalized, u, grip)
+    summary = {"task": task, "config": config, **score, "fit_node_count": metadata["fit_node_count"],
+               "pca_variance_ratio_sum": [float(np.sum(x["explained_variance_ratio"]))
+                                         for x in metadata["pca_info"]],
                "wall_time_s": time.perf_counter() - started}
-    write_json(G2 / "psi_results.json", overall)
-    return overall
+    write_json(destination / "summary.json", summary)
+    _finish(destination, "psi", inputs, stage_config, outputs, summary, started)
+    return summary
+
+
+def psi(bar: float) -> dict:
+    records = []
+    for config in _pca_settings():
+        _ensure_grid(config["grid"])
+        key = _setting_key(config)
+        metrics = {}
+        for task in TASKS:
+            destination = task_root(task) / "psi" / key
+            if not (destination / "psi.done.json").is_file():
+                _run_stage("psi-task", task, "--config", json.dumps(config))
+            metrics[task] = read_json(destination / "summary.json")
+        record = {"key": key, "config": config,
+                  "score": min(m["score"] for m in metrics.values()), "metrics": metrics}
+        records.append(record)
+        print(f"ψ {key} score={record['score']:.6f} bar={bar:.6f}", flush=True)
+        if record["score"] >= bar:
+            return record
+    return max(records, key=lambda r: r["score"])
 
 
 def _phi_config(config: dict, baseline: bool = False) -> dict:
@@ -562,7 +581,7 @@ def _phi_config(config: dict, baseline: bool = False) -> dict:
 
 
 def _pooled_paths(task: str, grid: int):
-    root = task_root(task) / "pooled7" if grid == 7 else OUT / task
+    root = task_root(task) if grid == 7 else OUT / task
     if grid == 7:
         return root / "pooled7_agent.npy", root / "pooled7_wrist.npy"
     if grid != 2:
@@ -1201,17 +1220,23 @@ def phi_score(config: dict, baseline: bool) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("distance-check", "tables", "phi", "phi-score"))
+    parser.add_argument("command", choices=("distance-check", "tables", "phi", "phi-score", "psi", "psi-task"))
     parser.add_argument("task", choices=TASKS, nargs="?")
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--config", type=json.loads, default=INITIAL_PHI)
+    parser.add_argument("--bar", type=float, default=.80)
     args = parser.parse_args()
     if args.command in ("distance-check", "tables"):
         {"distance-check": distance_check, "tables": tables}[args.command](args.task)
     elif args.command == "phi":
         phi(args.task, args.config, baseline=args.baseline)
-    else:
+    elif args.command == "phi-score":
         phi_score(args.config, args.baseline)
+    elif args.command == "psi-task":
+        psi_task(args.task, args.config)
+    else:
+        record = psi(args.bar)
+        write_json(G2 / "psi_selection.json", record)
     return 0
 
 

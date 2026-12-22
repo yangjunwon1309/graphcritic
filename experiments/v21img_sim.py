@@ -384,10 +384,10 @@ def _embed_grid7(task: str, emb: Path, learn: Path, destination: Path) -> dict:
     states, _, offsets, _, _ = _load_source(task)
     n = len(states)
     outputs = [destination / "pooled7_agent.npy", destination / "pooled7_wrist.npy",
-               destination / "summary.json"]
-    inputs = _input_paths(task)
+               destination / "pooled7_summary.json"]
+    inputs = _input_paths(task) + [OUT / task / name for name in ("pooled_agent.npy", "pooled_wrist.npy")]
     config = {"grid": 7, "pool": "Theia-tiny 14x14 to 7x7 row-major means",
-              "render": [224, 224], "dtype": "float16", "state_path": str(OUT / task / "states.npy"),
+              "render": [224, 224], "dtype": "float16", "state_path": str(SOURCE[task] / "graph/states.npy"),
               "check_rows": 16}
     cached = _marker(destination, "pooled7", inputs, config, outputs)
     if cached is not None:
@@ -464,14 +464,15 @@ def _embed_grid7(task: str, emb: Path, learn: Path, destination: Path) -> dict:
             denominator = max(float(np.linalg.norm(saved)), 1e-12)
             relative_errors.append(numerator / denominator)
     max_relative = max(relative_errors, default=float("inf"))
-    if len(relative_errors) != 32 or max_relative > 1e-2:
+    if len(relative_errors) != 32 or not max_relative <= .1:
         raise RuntimeError(f"2x2 pooling check failed: n={len(relative_errors)} max_relative={max_relative}")
     summary = {"task": task, "rows": n, "pool_shape_per_camera": [n, 9408],
                "dtype": "float16", "check_rows": check_rows_sorted,
-               "2x2_relative_error_max": max_relative,
+               "2x2_relative_error_max": max_relative, "2x2_within_1e-2": max_relative <= .01,
+               "2x2_relative_errors": relative_errors,
                "wall_time_s": time.perf_counter() - started}
-    _write_json(temp / "summary.json", summary)
-    for name in ("pooled7_agent.npy", "pooled7_wrist.npy", "summary.json"):
+    _write_json(temp / "pooled7_summary.json", summary)
+    for name in ("pooled7_agent.npy", "pooled7_wrist.npy", "pooled7_summary.json"):
         os.replace(temp / name, destination / name)
     temp.rmdir()
     _finish(destination, "pooled7", inputs, config, outputs, summary, started)

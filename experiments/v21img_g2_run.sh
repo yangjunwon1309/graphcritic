@@ -37,7 +37,12 @@ run_stage() {
 
 case "${1:-}" in
   --dry-run) printf '%s\n' 'distance-check sqwo' 'distance-check sqwb' 'tables sqwo' 'tables sqwb' ;;
-  distance-check|tables|phi|phi-score)
+  distance-check|tables|phi|phi-score|psi-task)
     run_stage "$1-${2:-all}" "$EMB" "$SCRIPT" "$@" ;;
+  psi)
+    "$EMB" "$SCRIPT" "$@" ;;
+  pooled7)
+    run_stage "pooled7-$2" "$SIM" "$ROOT/experiments/v21img_sim.py" embed "$2" \
+      "$EMB" "$ROOT/experiments/v21img_learn.py" --grid 7 --graph-dir "$G2/$2" ;;
   *) echo "usage: $0 [--dry-run | distance-check TASK | tables TASK]" >&2; exit 2 ;;
 esac

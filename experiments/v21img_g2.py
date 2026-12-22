@@ -555,16 +555,8 @@ def psi_task(task: str, config: dict) -> dict:
 def psi(bar: float) -> dict:
     records = []
     for config in _pca_settings():
-        _ensure_grid(config["grid"])
-        key = _setting_key(config)
-        metrics = {}
-        for task in TASKS:
-            destination = task_root(task) / "psi" / key
-            if not (destination / "psi.done.json").is_file():
-                _run_stage("psi-task", task, "--config", json.dumps(config))
-            metrics[task] = read_json(destination / "summary.json")
-        record = {"key": key, "config": config,
-                  "score": min(m["score"] for m in metrics.values()), "metrics": metrics}
+        record = _pca_record(config)
+        key = record["key"]
         records.append(record)
         print(f"ψ {key} score={record['score']:.6f} bar={bar:.6f}", flush=True)
         if record["score"] >= bar:
@@ -1283,63 +1275,319 @@ def teacher(attempt: int) -> dict:
     return complete
 
 
+C_PHI = (1.0, .75, .5, .35, .25)
+
+
+def _sweep_root(config: dict) -> Path:
+    return G2 / "sweep" / _setting_key(config)
+
+
+def _reuse_files(source: Path, destination: Path, names: tuple[str, ...]) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        if not (source / name).is_file():
+            raise FileNotFoundError(source / name)
+        link = destination / name
+        if not link.exists():
+            link.symlink_to(source / name)
+
+
+FIXED_PHI_FILES = ("head_final.pt", "head_config.json", "head_norm.npz", "phi_rows.npy", "phi_nodes.npy")
+PSI_FILES = ("psi_rows.npy", "psi_nodes.npy", "pca_agentview.npz", "pca_wrist.npz")
+MOTION_FILES = ("nodes.npz", "node_z.npy", "node_z_valid.npy", "z_stats.npz", "zhat.npy", "mprev.npy", "phase.npy")
+
+
+def sweep_base(task: str, config: dict) -> None:
+    import numpy as np
+    from boost.perception.policy_learning.dual import _dual_bridges, _brute_check, _inequality_check
+    from boost.perception.image_graph_theia_t.graph_gsr import _local_tolerances
+    from boost.perception.policy_learning.graph_train import _knn
+
+    root = _sweep_root(config) / task
+    graphdir = root / "features"
+    inputs = [graphdir / name for name in FIXED_PHI_FILES + PSI_FILES] + [
+        OUT / task / "graph/nodes.npz", task_root(task) / "tables/u.npy"]
+    output = root / "base_pairs.npz"
+    if _stage(root, "base", inputs, config, [output]) is not None:
+        return
+
+    started = time.perf_counter()
+    states, _, offsets, _, _ = _load(task)
+    with np.load(OUT / task / "graph/nodes.npz", allow_pickle=False) as source:
+        nodes = {key: source[key].copy() for key in source.files}
+    phi = np.load(graphdir / "phi_nodes.npy", mmap_mode="r", allow_pickle=False)
+    psi = np.load(graphdir / "psi_nodes.npy", mmap_mode="r", allow_pickle=False)
+    fixed = G2 / "sweep" / task / "phi_tolerance.npz"
+    if not fixed.is_file():
+        raw_phi, tol_phi = _local_tolerances(phi, _knn(phi)[0], nodes)
+        save_npz(fixed, raw=raw_phi, smooth=tol_phi)
+    with np.load(fixed, allow_pickle=False) as values:
+        raw_phi, tol_phi = values["raw"], values["smooth"]
+    raw_psi, tol_psi = _local_tolerances(psi, _knn(psi)[0], nodes)
+    arrays = {"nodes": nodes, "node_grip": nodes["right_gripper_q"],
+              "align_features": phi, "physical_features": psi,
+              "align_tolerance": tol_phi, "physical_tolerance": tol_psi}
+    pairs, _, _, _, workers, _ = _dual_bridges(arrays, 1.5)
+    brute = _brute_check(arrays, pairs, 1.5)
+    if not brute["exact_match"] or not _inequality_check(arrays, pairs, 1.5):
+        raise RuntimeError(f"{task}: invalid base bridge set: {brute}")
+    i, j = pairs.T
+    # Evaluate each distance ratio once at the same precision as the inequality check.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio_phi = (np.linalg.norm(phi[i] - phi[j], axis=1).astype(np.float64)
+                     / np.minimum(tol_phi[i], tol_phi[j]))
+        ratio_psi = (np.linalg.norm(psi[i] - psi[j], axis=1).astype(np.float64)
+                     / np.minimum(tol_psi[i], tol_psi[j]))
+    cross = nodes["trial"][i] != nodes["trial"][j]
+    u = np.load(task_root(task) / "tables/u.npy", allow_pickle=False)
+    global_nodes = offsets[nodes["trial"]] + nodes["row"]
+    differences = _pair_differences(states, u, global_nodes[i], global_nodes[j])
+    correct = ((differences["d_p_rel_mm"] <= 60) & (differences["d_R_rel_deg"] <= 30)
+               & (differences["d_p_nut_mm"] <= 60) & (differences["d_R_nut_deg"] <= 30))
+    save_npz(output, pairs=pairs, ratio_phi=ratio_phi, ratio_psi=ratio_psi, cross=cross, correct=correct,
+             D_phi=tol_phi, D_psi=tol_psi, D_raw_phi=raw_phi, D_raw_psi=raw_psi)
+    _finish(root, "base", inputs, config, [output],
+            {"task": task, "bridge_count": len(pairs), "workers": workers, "brute": brute}, started)
+
+
+def _filtered_pairs(base, c_phi: float, c_psi: float):
+    return (base["ratio_phi"] < c_phi) & (base["ratio_psi"] < c_psi)
+
+
+def _sweep_graph(task: str, config: dict, c_phi: float, c_psi: float, base: dict):
+    import numpy as np
+    from boost.perception.image_graph_theia_t.graph import _cost_rows, _graph_costs
+    from boost.perception.policy_learning.dual import _brute_check, _inequality_check
+
+    _, _, offsets, _, _ = _load(task)
+    row_trial, row_local = _rows(task)
+    with np.load(OUT / task / "graph/nodes.npz", allow_pickle=False) as source:
+        nodes = {key: source[key].copy() for key in source.files}
+    graphdir = _sweep_root(config) / task / "features"
+    mask = _filtered_pairs(base, c_phi, c_psi)
+    pairs = base["pairs"][mask]
+    arrays = {"nodes": nodes, "node_grip": nodes["right_gripper_q"],
+              "align_features": np.load(graphdir / "phi_nodes.npy", mmap_mode="r", allow_pickle=False),
+              "physical_features": np.load(graphdir / "psi_nodes.npy", mmap_mode="r", allow_pickle=False),
+              "align_tolerance": base["D_phi"] * c_phi,
+              "physical_tolerance": base["D_psi"]}
+    brute = _brute_check(arrays, pairs, c_psi)
+    if not brute["exact_match"] or not _inequality_check(arrays, pairs, c_psi):
+        raise RuntimeError(f"{task}: filtered bridge check failed cφ={c_phi} cψ={c_psi}: {brute}")
+    trial, local = nodes["trial"], nodes["row"]
+    edge_csr, node_cost, _ = _graph_costs({"node_trial": trial, "node_row": local}, pairs)
+    costs, candidate_trial, candidate_row, cost_stats = _cost_rows(
+        {"node_trial": trial, "node_row": local, "row_trial": row_trial, "row_ids": row_local,
+         "trial_names": nodes["trial_names"], "trial_sizes": np.diff(offsets)}, node_cost)
+    cross = mask & base["cross"]
+    count = int(cross.sum())
+    correct_count = int((cross & base["correct"]).sum())
+    b1 = correct_count / count if count else None
+    b2 = cost_stats["C_start_over_trial_length_median"]
+    passed = count >= 100 and b1 >= .90 and b2 >= .70
+    metrics = {"cross_count": count, "same_count": int(mask.sum()) - count,
+               "correct_count": correct_count, "B1": b1, "B2": b2, "passed": passed,
+               "brute_check": brute, "all_costs_finite": cost_stats["all_costs_finite"],
+               "all_costs_le_own": cost_stats["all_costs_le_own"]}
+    return metrics, (edge_csr, node_cost, costs, candidate_trial, candidate_row)
+
+
+def sweep_task(task: str, config: dict) -> None:
+    import numpy as np
+
+    root = _sweep_root(config) / task
+    output = root / "scores.json"
+    if output.is_file():
+        return
+    source = root / "base_pairs.npz"
+    with np.load(source, allow_pickle=False) as saved:
+        base = {name: saved[name] for name in saved.files}
+    results = []
+    for c_phi in C_PHI:
+        for c_psi in C_PSI:
+            metrics, _graph = _sweep_graph(task, config, c_phi, c_psi, base)
+            results.append({"c_phi": c_phi, "c_psi": c_psi, **metrics})
+            print(json.dumps({"task": task, **results[-1]}), flush=True)
+    write_json(output, {"task": task, "results": results})
+
+
+def sweep_materialize(task: str, attempt: int) -> None:
+    import numpy as np
+    from scipy.sparse import save_npz as scipy_save_npz
+
+    selection = _selection(attempt)
+    config = selection["psi"]["config"]
+    root = _sweep_root(config) / task
+    graphdir = _graph_dir(attempt, task)
+    _reuse_files(root / "features", graphdir, FIXED_PHI_FILES + PSI_FILES)
+    _reuse_files(OUT / task / "graph", graphdir, MOTION_FILES)
+    with np.load(root / "base_pairs.npz", allow_pickle=False) as saved:
+        base = {name: saved[name] for name in saved.files}
+    metrics, outputs = _sweep_graph(task, config, selection["c_phi"], selection["c_psi"], base)
+    if not metrics["passed"]:
+        raise RuntimeError(f"{task}: selected sweep graph fails B1 or B2")
+    csr, node_cost, costs, candidate_trial, candidate_row = outputs
+    for name, array in (("node_cost.npy", node_cost), ("cost_rows.npy", costs),
+                        *( (f"{name}.npy", base[name]) for name in ("D_phi", "D_psi", "D_raw_phi", "D_raw_psi") )):
+        if not (graphdir / name).is_file():
+            save_npy(graphdir / name, array)
+    if not (graphdir / "edges_csr.npz").is_file():
+        scipy_save_npz(graphdir / "edges_csr.npz", csr)
+    if not (graphdir / "candidates.npz").is_file():
+        save_npz(graphdir / "candidates.npz", trial=candidate_trial, row=candidate_row)
+    query_path = graphdir.parent / "b3_rows.npy"
+    if not query_path.is_file():
+        _, _, offsets, _, _ = _load(task)
+        save_npy(query_path, _check_queries(offsets))
+    graph_tau(task, attempt)
+    write_json(graphdir / "sweep_graph.done.json", metrics)
+
+
+def _b3_sweep(attempt: int) -> dict:
+    root = _attempt_root(attempt)
+    path = root / "summary.json"
+    if path.is_file():
+        return read_json(path)
+    for task in TASKS:
+        if not (_graph_dir(attempt, task) / "sweep_graph.done.json").is_file():
+            _run_stage("sweep-materialize", task, "--attempt", str(attempt))
+    selection = _selection(attempt)
+    results = {}
+    chosen = None
+    for percentile in TAU_PERCENTILES:
+        results[str(percentile)] = {}
+        for task in TASKS:
+            graphdir = _graph_dir(attempt, task)
+            view = _tau_graph(task, attempt, percentile)
+            labels(task, view, graphdir.parent / "b3_rows.npy")
+            metrics = _goal_metrics(task, view)
+            metrics["tau"] = read_json(graphdir / "tau_quantiles.json")["percentiles"][str(percentile)]
+            results[str(percentile)][task] = metrics
+            print(json.dumps({"task": task, "B3_percentile": percentile, **metrics}), flush=True)
+        if all(m["passed"] for m in results[str(percentile)].values()):
+            chosen = percentile
+            for task in TASKS:
+                graphdir = _graph_dir(attempt, task)
+                _write_tau(task, graphdir, graphdir, chosen)
+                labels(task, graphdir)
+            break
+    record = {"attempt": attempt, "chosen_tau_percentile": chosen, "tau_candidates": results,
+              "chosen_c_phi": selection["c_phi"], "chosen_c_psi": selection["c_psi"],
+              "passed": chosen is not None}
+    write_json(path, record)
+    _append(G2 / "progress.md", f"- B3 attempt={attempt} τ percentile={chosen} pass={record['passed']}")
+    return record
+
+
+def _sweep_table(config: dict, rows: list[dict]) -> list[str]:
+    lines = ["", f"### ψ {_setting_key(config)}", "",
+             "| cφ | cψ | sqwo 시연 간 | sqwo B1 | sqwo B2 | sqwb 시연 간 | sqwb B1 | sqwb B2 |",
+             "|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for row in rows:
+        parts = [str(row["c_phi"]), str(row["c_psi"])]
+        for task in TASKS:
+            value = row[task]
+            parts += [str(value["cross_count"]), f"{value['B1']:.6f}" if value["B1"] is not None else "—",
+                      f"{value['B2']:.6f}"]
+        lines.append("| " + " | ".join(parts) + " |")
+    return lines
+
+
+def _sweep_for_pca(pca: dict) -> list[dict]:
+    config = pca["config"]
+    key = pca["key"]
+    root = _sweep_root(config)
+    complete = root / "summary.json"
+    if complete.is_file():
+        return read_json(complete)["results"]
+    for task in TASKS:
+        dest = root / task / "features"
+        _reuse_files(_graph_dir(1, task), dest, FIXED_PHI_FILES)
+        if key == "g2_d64_vm0":
+            _reuse_files(_graph_dir(1, task), dest, PSI_FILES)
+        elif not (dest / "psi_final.done.json").is_file():
+            _run_stage("sweep-psi-fit", task, "--config", json.dumps(config))
+        if not (root / task / "base.done.json").is_file():
+            _run_stage("sweep-base", task, "--config", json.dumps(config))
+        if not (root / task / "scores.json").is_file():
+            _run_stage("sweep-task", task, "--config", json.dumps(config))
+    per_task = {task: read_json(root / task / "scores.json")["results"] for task in TASKS}
+    results = [{"c_phi": a["c_phi"], "c_psi": a["c_psi"], "sqwo": a, "sqwb": b,
+                "cross_min": min(a["cross_count"], b["cross_count"]),
+                "passed": a["passed"] and b["passed"]}
+               for a, b in zip(per_task["sqwo"], per_task["sqwb"], strict=True)]
+    _append(G2 / "progress.md", "\n".join(_sweep_table(config, results)))
+    write_json(complete, {"config": config, "results": results})
+    return results
+
+
+def _pca_record(config: dict) -> dict:
+    _ensure_grid(config["grid"])
+    key = _setting_key(config)
+    metrics = {}
+    for task in TASKS:
+        destination = task_root(task) / "psi" / key
+        if not (destination / "psi.done.json").is_file():
+            _run_stage("psi-task", task, "--config", json.dumps(config))
+        metrics[task] = read_json(destination / "summary.json")
+    return {"key": key, "config": config, "score": min(m["score"] for m in metrics.values()), "metrics": metrics}
+
+
 def run_all() -> dict:
     gate_path = G2 / "gate.json"
     if gate_path.is_file():
         return read_json(gate_path)
-    baseline = _phi_history()["baseline_g1"]
-    bar = max(.80, baseline["score"] + .05)
-    current = INITIAL_PHI
-    tried = set()
+    fixed = _selection(1)["phi"]
+    if fixed["key"] != _setting_key(INITIAL_PHI) or round(fixed["score"], 6) != 1.022279:
+        raise RuntimeError("existing 150-demo head does not match the fixed φ selection")
+    attempt = 2
     c_attempts = 0
-    attempt = 1
-    while True:
-        root = _attempt_root(attempt)
-        selection_path = root / "selection.json"
-        if selection_path.is_file():
-            selection = read_json(selection_path)
-            if not math.isclose(selection["bar"], bar):
-                raise RuntimeError(f"attempt {attempt} has a different A threshold")
-            current = selection["current"]
-        else:
-            pca = psi(bar)
-            head, current = search(bar, current)
-            selection = {"bar": bar, "phi": head, "psi": pca, "current": current}
-        head, pca = selection["phi"], selection["psi"]
-        key = (head["key"], pca["key"])
-        if key in tried:
-            gate = {"passed": False, "reason": "repeat_configuration", "attempts": attempt - 1,
-                    "C_attempts": c_attempts, "next_bar": bar, "repeated_attempt": min(
-                        number for number in range(1, attempt)
-                        if (_selection(number)["phi"]["key"], _selection(number)["psi"]["key"]) == key)}
-            break
-        tried.add(key)
-        if not selection_path.is_file():
-            write_json(selection_path, selection)
-        print(f"A attempt={attempt} bar={bar:.6f} phi={key[0]} ({head['score']:.6f}) "
-              f"psi={key[1]} ({pca['score']:.6f})", flush=True)
-        b = graph(attempt)
-        if b["passed"]:
-            c_attempts += 1
-            result = teacher(attempt)
-            if result["passed"] or c_attempts == 4:
-                gate = {"passed": result["passed"], "reason": "passed" if result["passed"] else "C_attempt_limit",
-                        "attempts": attempt, "C_attempts": c_attempts}
+    eligible_psi = []
+    published_attempt = None
+    passed = False
+    for config in _pca_settings():
+        pca = _pca_record(config)
+        print(f"ψ {pca['key']} score={pca['score']:.6f} bar=0.800000", flush=True)
+        if pca["score"] < .8:
+            continue
+        eligible_psi.append(pca["key"])
+        results = _sweep_for_pca(pca)
+        remaining = sorted((row for row in results if row["passed"]),
+                           key=lambda row: row["cross_min"], reverse=True)
+        while remaining and c_attempts < 4:
+            candidate = remaining[0]
+            print(json.dumps({"psi": pca["key"], "attempt": attempt, "selection": candidate}), flush=True)
+            root = _attempt_root(attempt)
+            selection = {"phi": fixed, "psi": pca, "bar": .8, "c_phi": candidate["c_phi"],
+                         "c_psi": candidate["c_psi"], "cross_min": candidate["cross_min"]}
+            if not (root / "selection.json").is_file():
+                write_json(root / "selection.json", selection)
+            elif _selection(attempt) != selection:
+                raise RuntimeError(f"attempt {attempt} selection differs on resume")
+            passed_b3 = _b3_sweep(attempt)["passed"]
+            attempt += 1
+            if not passed_b3:
                 break
-        bar = max(bar + .05, head["score"] + .01)
-        attempt += 1
+            published_attempt = attempt - 1
+            c_attempts += 1
+            passed = teacher(published_attempt)["passed"]
+            if passed:
+                break
+            remaining = [row for row in remaining[1:] if row["cross_min"] * 2 <= candidate["cross_min"]]
+        if passed or c_attempts >= 4:
+            break
 
-    # Keep individual attempts resumable and expose the last graph that passed B.
-    selected = next((number for number in range(gate["attempts"], 0, -1)
-                     if read_json(_attempt_root(number) / "summary.json")["passed"]), None)
-    if selected is not None:
+    if published_attempt is not None:
         for task in TASKS:
             for name in ("graph", "labels", "goals", "eval_teacher"):
-                source = _graph_dir(selected, task).parent / name
+                source = _graph_dir(published_attempt, task).parent / name
                 dest = task_root(task) / name
                 if source.is_dir() and not dest.exists():
                     dest.symlink_to(source, target_is_directory=True)
-        gate["published_attempt"] = selected
+    reason = "passed" if passed else "C_attempt_limit" if c_attempts == 4 else "psi_exhausted"
+    gate = {"passed": passed, "reason": reason, "fixed_phi": fixed["key"], "fixed_s_star": fixed["s_star"],
+            "eligible_psi": eligible_psi, "attempts": attempt - 1, "C_attempts": c_attempts,
+            "published_attempt": published_attempt}
     write_json(gate_path, gate)
     _append(G2 / "progress.md", f"- Gate {json.dumps(gate, sort_keys=True)}")
     return gate
@@ -1348,7 +1596,8 @@ def run_all() -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("distance-check", "tables", "phi", "phi-score", "psi", "psi-task", "search",
-                                             "graph", "graph-fit", "graph-bridges", "graph-tau", "labels", "teacher", "run"))
+                                             "graph", "graph-fit", "graph-bridges", "graph-tau", "labels", "teacher", "run", "sweep-psi-fit",
+                                             "sweep-base", "sweep-task", "sweep-materialize"))
     parser.add_argument("task", choices=TASKS, nargs="?")
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--config", type=json.loads, default=INITIAL_PHI)
@@ -1388,6 +1637,14 @@ def main() -> int:
         teacher(args.attempt)
     elif args.command == "run":
         run_all()
+    elif args.command == "sweep-psi-fit":
+        _final_psi(args.task, args.config, _sweep_root(args.config) / args.task / "features")
+    elif args.command == "sweep-base":
+        sweep_base(args.task, args.config)
+    elif args.command == "sweep-task":
+        sweep_task(args.task, args.config)
+    elif args.command == "sweep-materialize":
+        sweep_materialize(args.task, args.attempt)
     else:
         record = psi(args.bar)
         write_json(G2 / "psi_selection.json", record)

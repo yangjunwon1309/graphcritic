@@ -74,7 +74,14 @@ run_stage() {
   esac
   task=${stage%%_*}; action=${stage#*_}
   case "$action" in
-    embed|tokens|eval_teacher|eval_final_*|eval_bc_*)
+    tokens)
+      local gate="$OUT/graph_check/gate.json"
+      if [[ ! -f "$gate" ]] || ! "$SIM" -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("passed") is True else 1)' "$gate"; then
+        echo "graph gate not passed"
+        exit 0
+      fi
+      run_command "$stage" "$SIM" "$SIM_SCRIPT" "$action" "$task" "$EMB" "$LEARN_SCRIPT" ;;
+    embed|eval_teacher|eval_final_*|eval_bc_*)
       run_command "$stage" "$SIM" "$SIM_SCRIPT" "$action" "$task" "$EMB" "$LEARN_SCRIPT" ;;
     graph|labels|train_final|train_bc|cleanup)
       run_command "$stage" "$EMB" "$LEARN_SCRIPT" "$action" "$task" ;;

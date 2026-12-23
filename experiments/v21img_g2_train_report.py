@@ -221,7 +221,7 @@ def generate() -> str:
         "| `0792cfc` | inference tensor를 `HeadTokenPool`에 autograd가 켜진 상태로 전달 | condition/eval의 pool forward를 inference mode 안으로 이동 |",
         "| `5322f3f` | wrist PCA condition check가 실제 입력에 학습 평균·표준편차를 적용하지 않음 | 실제 wrist PCA에 학습 `wrist_mean/std` 표준화 적용 |",
         "| `b05cd6b` | `z_stats` 연산이 float64 조건을 만들어 flow float32 선형층과 충돌 | `zbar`를 float32로 고정 |",
-        "| pending resume update | 학습 중 memmap gather가 CPU에서 수행되고 resume 상태가 checkpoint 간 저장되지 않음 | pinned-buffer prefetch depth 4, RNG step-aligned resume, 5k atomic state writes |"]
+        "| `d1db83e`, `0dd08da` | 학습 중 memmap gather가 CPU에서 수행되고 resume 상태가 checkpoint 간 저장되지 않음 | pinned-buffer prefetch depth 4, RNG step-aligned resume, 5k atomic state writes 및 resume provenance 보존 |"]
     commits = subprocess.run(["git", "-C", str(ROOT), "log", "--reverse", "--format=%h %s", "2b7c8a1..HEAD"],
                              check=True, capture_output=True, text=True).stdout.strip()
     lines += ["", "## 커밋", ""]

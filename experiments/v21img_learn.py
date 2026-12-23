@@ -684,8 +684,9 @@ def _condition_check(context: dict, arrays: list) -> dict:
     p = context["pca_wrist"]
     wrist = ((wrist_pool.astype(np.float32) - p["mean"]) / p["std"]) @ p["components"].T - p["center"]
     norm = context["norm"]
+    wrist_norm = (wrist - norm["wrist_mean"]) / norm["wrist_std"]
     prop_norm = (prop - norm["proprio_mean"]) / norm["proprio_std"]
-    actual_parts = [h, torch.as_tensor(wrist, device="cuda"), torch.as_tensor(prop_norm, device="cuda")]
+    actual_parts = [h, torch.as_tensor(wrist_norm, device="cuda"), torch.as_tensor(prop_norm, device="cuda")]
     root = _task_dir(context["task"])
     expected_token_map = np.load(root / "tokens.npy", mmap_mode="r", allow_pickle=False)
     cached_tokens = torch.from_numpy(np.asarray(expected_token_map[rows], dtype=np.float32)).to("cuda")
@@ -698,6 +699,7 @@ def _condition_check(context: dict, arrays: list) -> dict:
     expected_prop = (np.asarray(proprio_cache[rows], dtype=np.float32) - norm["proprio_mean"]) / norm["proprio_std"]
     expected_parts = [expected_h, torch.as_tensor(expected_wrist, device="cuda"),
                       torch.as_tensor(expected_prop, device="cuda")]
+    block_names = ["head_tokens", "wrist_pca", "proprio"]
     if context["policy"] == "final":
         zstats = context["z_stats"]
         states, actions, offsets, _, _ = _load_source(context["task"])
@@ -725,10 +727,21 @@ def _condition_check(context: dict, arrays: list) -> dict:
                              torch.as_tensor(actual_m, device="cuda")))
         expected_parts.extend((torch.as_tensor(expected_zbar, device="cuda"),
                                torch.as_tensor(expected_m, device="cuda")))
+        block_names.extend(("zhat", "mprev"))
+    block_max = {name: float(torch.max(torch.abs(a - e)).item())
+                 for name, a, e in zip(block_names, actual_parts, expected_parts)}
+    wrist_delta = torch.abs(actual_parts[1] - expected_parts[1])
+    wrist_flat_index = int(torch.argmax(wrist_delta).item())
+    wrist_row, wrist_dim = divmod(wrist_flat_index, int(wrist_delta.shape[1]))
     actual = torch.cat(actual_parts, dim=1)
     expected = torch.cat(expected_parts, dim=1)
     delta = float(torch.max(torch.abs(actual - expected)).item())
     return {"condition_max_abs_delta": delta, "rows": rows.tolist(),
+            "block_max_abs_delta": block_max,
+            "wrist_max_delta_location": {"row_index": wrist_row, "row": int(rows[wrist_row]),
+                                         "dim": wrist_dim,
+                                         "actual": float(actual_parts[1][wrist_row, wrist_dim].item()),
+                                         "expected": float(expected_parts[1][wrist_row, wrist_dim].item())},
             "condition_dim": int(actual.shape[1]), "motion_source": "saved-state t-5 and action[t-1]",
             "limit": 5e-2,
             "passed": bool(delta <= 5e-2)}

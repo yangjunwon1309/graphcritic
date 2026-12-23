@@ -1082,7 +1082,8 @@ def train(task: str, policy: str, *, graph_dir: Path | None = None,
         selected_map_count = int(saved.get("selected_map_count", 0))
         sample_count = int(saved.get("sample_count", 0))
         prior_peak_gpu = int(saved.get("peak_gpu_bytes", 0))
-        resume_mode = "state_migrated" if saved_fingerprint == legacy_fingerprint else "state"
+        resume_mode = ("state_migrated" if saved_fingerprint == legacy_fingerprint
+                       else saved.get("resume_mode", "state"))
         if start_step - 1 in checkpoint_steps:
             checkpoint = out / f"ema_{start_step - 1}.pt"
             expected = {"pool": ema_pool, "flow": ema_flow}
@@ -1218,6 +1219,7 @@ def train(task: str, policy: str, *, graph_dir: Path | None = None,
                                 "flow": {k: v.detach().cpu().clone() for k, v in ema_flow.items()}}
         if resume and (step % RESUME_EVERY == 0 or step in checkpoint_steps or step == steps):
             resume_state = {"format": 1, "policy": policy, "step": step, "fingerprint": fingerprint,
+                "resume_mode": resume_mode,
                 "pool": {k: v.detach().cpu().clone() for k, v in pool.state_dict().items()},
                 "flow": {k: v.detach().cpu().clone() for k, v in flow.state_dict().items()},
                 "ema_pool": ({k: v.clone() for k, v in checkpoint_state["pool"].items()}

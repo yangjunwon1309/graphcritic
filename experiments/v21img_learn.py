@@ -792,6 +792,7 @@ def _condition_check(context: dict, arrays: list) -> dict:
     import torch
     images, proprio, rows = arrays[:3]
     rows = np.asarray(rows, dtype=np.int64).reshape(-1)
+    norm = context["norm"]
     root = _task_dir(context["task"])
     expected_token_map = np.load(root / "tokens.npy", mmap_mode="r", allow_pickle=False)
     cached_tokens = torch.from_numpy(np.asarray(expected_token_map[rows], dtype=np.float32)).to("cuda")

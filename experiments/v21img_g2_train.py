@@ -175,6 +175,12 @@ def reuse_sqwo_temp(emb: Path, learn: Path = LEARN) -> dict:
     target = root / "tokens.npy"
     summary_path = root / "tokens_summary.json"
     if not candidate.is_file():
+        if target.is_file() and summary_path.is_file():
+            summary = _json(summary_path)
+            if summary.get("cache_source") == "specified_temp_renamed":
+                print(json.dumps({"task": task, "status": "already_reused", "summary": summary},
+                                 sort_keys=True), flush=True)
+                return summary
         raise FileNotFoundError(candidate)
     n = int(sim._load_source(task)[0].shape[0])
     expected_bytes = 128 + n * 196 * 768 * 2

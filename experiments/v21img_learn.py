@@ -860,6 +860,9 @@ def train(task: str, policy: str, *, graph_dir: Path | None = None,
     out.mkdir(parents=True, exist_ok=True)
     graph_dir = Path(graph_dir) if graph_dir is not None else root / "graph"
     labels_dir = Path(labels_dir) if labels_dir is not None else root / "labels"
+    goals_path = labels_dir / "goals.npy"
+    if not goals_path.is_file():
+        goals_path = labels_dir.parent / "goals" / "goals.npy"
     tokens_path = root / "tokens.npy"
     states, actions, offsets, _, _ = _load_source(task)
     checkpoint_steps = tuple(int(x) for x in (checkpoint_steps if checkpoint_steps is not None
@@ -869,7 +872,7 @@ def train(task: str, policy: str, *, graph_dir: Path | None = None,
     sources = _input_paths(task) + [tokens_path, root / "proprio.npy", graph_dir / "psi_rows.npy",
         graph_dir / "zhat.npy", graph_dir / "mprev.npy"]
     if policy == "final":
-        sources += [labels_dir / name for name in ("goals.npy", "weights.npy")]
+        sources += [goals_path, labels_dir / "weights.npy"]
     config = {"policy": policy, "pool": "HeadTokenPool", "flow": "ConditionalFlowVectorField",
         "condition_dim": 225 if policy == "final" else 217,
         "output_dim": 8 if policy == "final" else 112, "steps": int(steps), "batch": 256,
@@ -930,7 +933,7 @@ def train(task: str, policy: str, *, graph_dir: Path | None = None,
     generator.manual_seed(0)
     beta_dist = torch.distributions.Beta(torch.tensor(1.5, device=device), torch.tensor(1.0, device=device))
     if policy == "final":
-        goals = np.load(labels_dir / "goals.npy", mmap_mode="r", allow_pickle=False)
+        goals = np.load(goals_path, mmap_mode="r", allow_pickle=False)
         weights = np.load(labels_dir / "weights.npy", mmap_mode="r", allow_pickle=False)
         goals_gpu = torch.as_tensor(np.asarray(goals, dtype=np.float32), device=device)
         weights_gpu = torch.as_tensor(np.asarray(weights, dtype=np.float32), device=device)

@@ -94,13 +94,16 @@ def generate() -> str:
         lines.append(f"| {task} | {value['row_count']} | {fmt(value['map_slot_fraction'], 6)} | "
             f"{fmt(value['other_trial_weight_mass_mean_excluding_map_slot'], 6)} | "
             f"{fmt(value['weight_sum_max_abs_error'], 3)} | yes | {value['non_map_slot65_nonzero_count']} |")
-    lines += ["", "## 토큰 캐시", "", "| 데이터 | 경로 | shape | dtype | bytes | 재사용 임시파일 | 검사 행 수 | 행별 상대 오차 max | 기준 | zero rows |",
-        "|---|---|---|---|---:|---|---:|---:|---:|---:|"]
+    lines += ["", "## 토큰 캐시", "", "| 데이터 | 경로 | shape | dtype | bytes | 재사용 임시파일 | 재계산 검사 | 검사 행 수 | 행별 상대 오차 max | 기준 | zero rows |",
+        "|---|---|---|---|---:|---|---|---:|---:|---:|---:|"]
     for task, value in token_rows:
+        verified = bool(value.get("verification_performed", "verification_rows" in value))
+        reused = value.get("reused_partial_token_temp", value.get("cache_source") == "specified_temp_renamed")
         lines.append(f"| {task} | `{value.get('source', ROOT / f'outputs/robomimic/v21img/{task}/tokens.npy')}` | "
             f"{value.get('shape')} | {value.get('dtype')} | {value.get('bytes')} | "
-            f"{value.get('reused_partial_token_temp')} | {len(value.get('verification_rows', []))} | "
-            f"{fmt(value.get('verification_max_relative'), 6)} | 0.05 | {value.get('zero_rows', '—')} |")
+            f"{reused} | {'pass' if value.get('verification_passed', verified) and verified else '미실행' if not verified else 'fail'} | "
+            f"{len(value.get('verification_rows', []))} | {fmt(value.get('verification_max_relative'), 6)} | "
+            f"{fmt(value.get('verification_limit'), 4)} | {value.get('zero_rows', '—')} |")
 
     lines += ["", "## 정책 성공률", "", "checkpoint 성공률은 네 checkpoint의 평균이며 최고는 성공 수가 가장 큰 checkpoint(동률이면 높은 step)다.", "",
         "| 정책 | 데이터 | checkpoint 평균 성공 /50 | 최고 step | 최고 성공 /50 | 최고 성공 길이 p50 | MAP 교사 성공 /50 |",
@@ -202,9 +205,19 @@ def generate() -> str:
                 lines.append(f"| {parts[0]} | {parts[1]} | {parts[2]} |")
     else:
         lines.append("| — | — | — |")
-    code = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
-                          check=True, capture_output=True, text=True).stdout.strip()
-    lines += ["", "## 커밋", "", f"- 학습·실행기 코드: `{code}`", ""]
+    lines += ["", "## 오류 및 수정 기록", "", "| 커밋 | 원인 | 수정 |", "|---|---|---|"]
+    lines += [
+        "| `f85c78c` | `torch.cuda.reset_peak_memory_stats`에서 `Invalid device argument` | 새 프로세스의 peak 통계를 그대로 사용하고 불필요한 reset 호출 제거 |",
+        "| `f85c78c` | 임시 토큰 비교가 `record[1][:,0]`을 사용해 이미지축을 잘못 선택 | agent 이미지 `record[1][0]`으로 비교; 지정된 sqwo 임시 캐시는 재비교 후 재사용 |",
+        "| `afc5f05` | final 학습기가 `G/labels/goals.npy`를 찾았으나 목표 파일은 `G/goals/goals.npy` | 목표 경로 fallback 추가 |",
+        "| `0792cfc` | inference tensor를 `HeadTokenPool`에 autograd가 켜진 상태로 전달 | condition/eval의 pool forward를 inference mode 안으로 이동 |",
+        "| `5322f3f` | wrist PCA condition check가 실제 입력에 학습 평균·표준편차를 적용하지 않음 | 실제 wrist PCA에 학습 `wrist_mean/std` 표준화 적용 |",
+        "| `b05cd6b` | `z_stats` 연산이 float64 조건을 만들어 flow float32 선형층과 충돌 | `zbar`를 float32로 고정 |"]
+    commits = subprocess.run(["git", "-C", str(ROOT), "log", "--reverse", "--format=%h %s", "2b7c8a1..HEAD"],
+                             check=True, capture_output=True, text=True).stdout.strip()
+    lines += ["", "## 커밋", ""]
+    lines.extend(f"- `{line}`" for line in commits.splitlines())
+    lines.append("")
     return "\n".join(lines)
 
 

@@ -804,7 +804,7 @@ def _server_request(task: str, operation: str, context: dict, arrays: list,
         pnorm=(proprio.astype(np.float32)-norm["proprio_mean"])/norm["proprio_std"]
         if context["policy"]=="final":
             zstats=context["z_stats"]
-            zbar=(zhat.astype(np.float32)-zstats["mean"])/zstats["std"]
+            zbar=((zhat.astype(np.float32)-zstats["mean"])/zstats["std"]).astype(np.float32)
             zbar=np.where(mprev[:,None]>0,zbar,0.0)
             cond=torch.cat((h,torch.as_tensor(wrist,device="cuda"),torch.as_tensor(pnorm,device="cuda"),
                 torch.as_tensor(zbar,device="cuda"),torch.as_tensor(mprev[:,None],device="cuda")),dim=1)

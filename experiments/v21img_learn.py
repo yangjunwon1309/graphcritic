@@ -679,7 +679,7 @@ def _condition_check(context: dict, arrays: list) -> dict:
     token = torch.from_numpy(images[:, 0]).to("cuda", dtype=torch.uint8)
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
         tokens = context["base"].forward_feature(token)
-    h = context["pool"](tokens.float())
+        h = context["pool"](tokens.float())
     wrist_pool = _forward_batch(context["tiny"], [frame for frame in images[:, 1]])
     p = context["pca_wrist"]
     wrist = ((wrist_pool.astype(np.float32) - p["mean"]) / p["std"]) @ p["components"].T - p["center"]
@@ -781,8 +781,9 @@ def _server_request(task: str, operation: str, context: dict, arrays: list,
         agent=images
         # Base-token input is the first camera, while Theia-tiny pooled wrist is used for PCA.
         token=torch.from_numpy(agent[:,0]).to("cuda",dtype=torch.uint8)
-        with torch.inference_mode(),torch.autocast("cuda",dtype=torch.float16):tokens=context["base"].forward_feature(token)
-        h=context["pool"](tokens.float())
+        with torch.inference_mode(),torch.autocast("cuda",dtype=torch.float16):
+            tokens=context["base"].forward_feature(token)
+            h=context["pool"](tokens.float())
         wrist_pool=_forward_batch(context["tiny"],[x for x in agent[:,1]])
         p=context["pca_wrist"]
         wrist=((wrist_pool.astype(np.float32)-p["mean"])/p["std"])@p["components"].T-p["center"]

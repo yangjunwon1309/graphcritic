@@ -12,7 +12,10 @@ from experiments.v21img_learn import (
 def test_ordered_token_rows_preserves_random_order_with_duplicate_rows():
     tokens = np.arange(9 * 3, dtype=np.float16).reshape(9, 3)
     indices = np.asarray([7, 1, 7, 3, 0, 1], dtype=np.int64)
-    np.testing.assert_array_equal(_ordered_token_rows(tokens, indices), tokens[indices])
+    output = np.empty((len(indices), *tokens.shape[1:]), dtype=tokens.dtype)
+    result = _ordered_token_rows(tokens, indices, out=output)
+    assert result is output
+    np.testing.assert_array_equal(result, tokens[indices])
 
 
 def test_prefetcher_returns_batches_in_submission_order(tmp_path):

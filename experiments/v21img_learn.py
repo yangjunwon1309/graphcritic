@@ -38,16 +38,15 @@ RESUME_EVERY = 5_000
 TOKEN_PREFETCH_DEPTH = 4
 
 
-def _ordered_token_rows(tokens, row_ids):
-    """Read rows in sorted memmap order and restore their sampled order."""
+def _ordered_token_rows(tokens, row_ids, out=None):
+    """Gather sampled rows directly into an optional destination buffer."""
     import numpy as np
 
     ids = np.asarray(row_ids, dtype=np.int64)
-    order = np.argsort(ids, kind="stable")
-    sorted_rows = np.asarray(tokens[ids[order]], dtype=np.float16)
-    rows = np.empty_like(sorted_rows)
-    rows[order] = sorted_rows
-    return rows
+    if out is None:
+        out = np.empty((len(ids), *tokens.shape[1:]), dtype=tokens.dtype)
+    np.take(tokens, ids, axis=0, out=out)
+    return out
 
 
 def _nested_tensor_tree_equal(torch, left, right):
@@ -84,18 +83,16 @@ class _TokenBatchPrefetcher:
         self.requests.put((int(step), ids))
 
     def _reader(self):
-        import numpy as np
-
         while True:
             request = self.requests.get()
             if request is None:
                 return
             step, row_ids = request
             try:
-                rows = _ordered_token_rows(self.tokens, row_ids)
-                host = self._torch.empty(rows.shape, dtype=self._torch.float16,
+                host = self._torch.empty((len(row_ids), *self.tokens.shape[1:]),
+                                         dtype=self._torch.float16,
                                          pin_memory=self.pin_memory)
-                np.copyto(host.numpy(), rows)
+                _ordered_token_rows(self.tokens, row_ids, out=host.numpy())
                 self.ready.put((step, host, None))
             except BaseException as exc:
                 self.ready.put((step, None, exc))

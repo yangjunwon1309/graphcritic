@@ -50,6 +50,18 @@ def _ordered_token_rows(tokens, row_ids):
     return rows
 
 
+def _nested_tensor_tree_equal(torch, left, right):
+    if isinstance(left, dict) and isinstance(right, dict):
+        return set(left) == set(right) and all(
+            _nested_tensor_tree_equal(torch, left[key], right[key]) for key in left)
+    if torch.is_tensor(left) and torch.is_tensor(right):
+        return torch.equal(left, right)
+    if isinstance(left, (tuple, list)) and isinstance(right, type(left)):
+        return len(left) == len(right) and all(
+            _nested_tensor_tree_equal(torch, a, b) for a, b in zip(left, right))
+    return left == right
+
+
 class _TokenBatchPrefetcher:
     """Read only a small number of token batches from a memmap in a worker."""
 
@@ -1089,7 +1101,8 @@ def train(task: str, policy: str, *, graph_dir: Path | None = None,
             expected = {"pool": ema_pool, "flow": ema_flow}
             if checkpoint.is_file():
                 check = torch.load(checkpoint, map_location="cpu", weights_only=True)
-                if set(check) != set(expected) or any(not torch.equal(check[k], expected[k]) for k in expected):
+                if set(check) != set(expected) or any(
+                        not _nested_tensor_tree_equal(torch, check[k], expected[k]) for k in expected):
                     raise RuntimeError(f"resume checkpoint disagrees with EMA state: {checkpoint}")
             else:
                 _write_checkpoint_once(checkpoint, expected)

@@ -1,7 +1,12 @@
 import numpy as np
 import pytest
 
-from experiments.v21img_learn import _TokenBatchPrefetcher, _draw_training_plan, _ordered_token_rows
+from experiments.v21img_learn import (
+    _TokenBatchPrefetcher,
+    _draw_training_plan,
+    _nested_tensor_tree_equal,
+    _ordered_token_rows,
+)
 
 
 def test_ordered_token_rows_preserves_random_order_with_duplicate_rows():
@@ -50,3 +55,15 @@ def test_training_plan_keeps_original_explicit_rng_draw_order():
     torch.testing.assert_close(plan["map_unit"], expected_unit)
     torch.testing.assert_close(plan["noise"], expected_noise)
     torch.testing.assert_close(plan["generator_state_after"], expected_state)
+
+
+def test_nested_checkpoint_state_comparison_checks_inner_tensors():
+    torch = pytest.importorskip("torch")
+    left = {"pool": {"weight": torch.tensor([1.0, 2.0])},
+            "flow": {"bias": torch.tensor([3.0])}}
+    same = {"pool": {"weight": torch.tensor([1.0, 2.0])},
+            "flow": {"bias": torch.tensor([3.0])}}
+    changed = {"pool": {"weight": torch.tensor([1.0, 2.1])},
+               "flow": {"bias": torch.tensor([3.0])}}
+    assert _nested_tensor_tree_equal(torch, left, same)
+    assert not _nested_tensor_tree_equal(torch, left, changed)

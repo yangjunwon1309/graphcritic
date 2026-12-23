@@ -446,7 +446,11 @@ def _rc_worker_main(worker_id, task_queue, messages, reply_queue):
     import v21oc_oracle_continuous_adv as oc
     env = None
     try:
-        env = oc._make_light_env()
+        if os.environ.get("V21RC_IMAGE_INPUTS") == "1":
+            import v21img_sim as image_eval
+            env = image_eval._env("sqwo", offscreen=True)
+        else:
+            env = oc._make_light_env()
         target = _target_object(env.env, os.environ["V21RC_TASK"])
         raw = env.env
         messages.put(("ready", worker_id, {"horizon": int(env.max_episode_length),
@@ -481,7 +485,10 @@ def _rc_worker_main(worker_id, task_queue, messages, reply_queue):
                     previous = observations[-2] if frames else None
                     request = ("action_request", worker_id, req, task["eval_id"], seed,
                         len(decisions), frames, flat, previous)
-                    if task.get("include_last_action"):
+                    if task.get("include_policy_inputs"):
+                        import v21img_sim as image_eval
+                        request += (last_action, image_eval.render_pair(raw), image_eval.proprio(raw))
+                    elif task.get("include_last_action"):
                         request += (last_action,)
                     messages.put(request)
                     reply = reply_queue.get(timeout=180.0)

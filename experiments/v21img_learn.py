@@ -761,25 +761,37 @@ def _load_rpc_context(task: str, operation: str, graph_dir: Path | None = None,
     return context
 
 
-def _condition_check(context: dict, arrays: list) -> dict:
+def _policy_condition_parts(context: dict, images, proprio, zhat=None, mprev=None) -> list:
+    """Build policy inputs for both rollout inference and the condition check."""
     import numpy as np
     import torch
     from boost.perception.image_graph_theia_t.embedding import _forward_batch
-    images, proprio, rows = arrays[:3]
-    rows = np.asarray(rows, dtype=np.int64).reshape(-1)
     images = np.asarray(images, dtype=np.uint8)
-    prop = np.asarray(proprio, dtype=np.float32)
+    norm = context["norm"]
+    p = context["pca_wrist"]
     token = torch.from_numpy(images[:, 0]).to("cuda", dtype=torch.uint8)
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
         tokens = context["base"].forward_feature(token)
         h = context["pool"](tokens.float())
     wrist_pool = _forward_batch(context["tiny"], [frame for frame in images[:, 1]])
-    p = context["pca_wrist"]
     wrist = ((wrist_pool.astype(np.float32) - p["mean"]) / p["std"]) @ p["components"].T - p["center"]
-    norm = context["norm"]
-    wrist_norm = (wrist - norm["wrist_mean"]) / norm["wrist_std"]
-    prop_norm = (prop - norm["proprio_mean"]) / norm["proprio_std"]
-    actual_parts = [h, torch.as_tensor(wrist_norm, device="cuda"), torch.as_tensor(prop_norm, device="cuda")]
+    wrist = (wrist - norm["wrist_mean"]) / norm["wrist_std"]
+    prop = (np.asarray(proprio, dtype=np.float32) - norm["proprio_mean"]) / norm["proprio_std"]
+    values = [wrist, prop]
+    if context["policy"] == "final":
+        zstats = context["z_stats"]
+        m = np.asarray(mprev, dtype=np.float32).reshape(-1, 1)
+        zbar = (np.asarray(zhat, dtype=np.float32) - zstats["mean"]) / zstats["std"]
+        values += [np.where(m > 0, zbar, 0.0), m]
+    return [h.float()] + [torch.as_tensor(np.asarray(value, dtype=np.float32), device="cuda")
+                          for value in values]
+
+
+def _condition_check(context: dict, arrays: list) -> dict:
+    import numpy as np
+    import torch
+    images, proprio, rows = arrays[:3]
+    rows = np.asarray(rows, dtype=np.int64).reshape(-1)
     root = _task_dir(context["task"])
     expected_token_map = np.load(root / "tokens.npy", mmap_mode="r", allow_pickle=False)
     cached_tokens = torch.from_numpy(np.asarray(expected_token_map[rows], dtype=np.float32)).to("cuda")
@@ -793,6 +805,7 @@ def _condition_check(context: dict, arrays: list) -> dict:
     expected_parts = [expected_h, torch.as_tensor(expected_wrist, device="cuda"),
                       torch.as_tensor(expected_prop, device="cuda")]
     block_names = ["head_tokens", "wrist_pca", "proprio"]
+    reconstructed = actual_m = None
     if context["policy"] == "final":
         zstats = context["z_stats"]
         states, actions, offsets, _, _ = _load_source(context["task"])
@@ -809,18 +822,15 @@ def _condition_check(context: dict, arrays: list) -> dict:
         reconstructed[:, 3:6] = (old_rotation.inv() * now_rotation).as_rotvec().astype(np.float32)
         reconstructed[:, 6] = np.asarray(actions[rows - 1, 6], dtype=np.float32)
         actual_m = np.ones((len(rows), 1), dtype=np.float32)
-        actual_zbar = (reconstructed - zstats["mean"]) / zstats["std"]
-        actual_zbar = np.where(actual_m > 0, actual_zbar, 0.0)
         zhat = np.load(root / "graph/zhat.npy", mmap_mode="r", allow_pickle=False)
         mprev = np.load(root / "graph/mprev.npy", mmap_mode="r", allow_pickle=False)
         expected_m = np.asarray(mprev[rows], dtype=np.float32).reshape(-1, 1)
         expected_zbar = (np.asarray(zhat[rows], dtype=np.float32) - zstats["mean"]) / zstats["std"]
         expected_zbar = np.where(expected_m > 0, expected_zbar, 0.0)
-        actual_parts.extend((torch.as_tensor(actual_zbar, device="cuda"),
-                             torch.as_tensor(actual_m, device="cuda")))
         expected_parts.extend((torch.as_tensor(expected_zbar, device="cuda"),
                                torch.as_tensor(expected_m, device="cuda")))
         block_names.extend(("zhat", "mprev"))
+    actual_parts = _policy_condition_parts(context, images, proprio, reconstructed, actual_m)
     block_max = {name: float(torch.max(torch.abs(a - e)).item())
                  for name, a, e in zip(block_names, actual_parts, expected_parts)}
     wrist_delta = torch.abs(actual_parts[1] - expected_parts[1])
@@ -879,34 +889,15 @@ def _server_request(task: str, operation: str, context: dict, arrays: list,
         header={"candidate_count":int(result["candidate_count"][0]),"map_slot":bool(result["map_slot"][0])}
         return header,[result["candidate_ids"],result["map_weights"],result["weights"],result["energy"]]
     if operation.startswith("eval_final_") or operation.startswith("eval_bc_"):
-        from boost.perception.image_graph_theia_t.embedding import _forward_batch
-        from boost.perception.policy_learning.v3_head import HeadTokenPool
         from boost.perception.policy_learning.flow_model import flow_sample
         images,proprio,zhat,mprev,meta=arrays
-        images=np.asarray(images,dtype=np.uint8)
-        agent=images
-        # Base-token input is the first camera, while Theia-tiny pooled wrist is used for PCA.
-        token=torch.from_numpy(agent[:,0]).to("cuda",dtype=torch.uint8)
-        with torch.inference_mode(),torch.autocast("cuda",dtype=torch.float16):
-            tokens=context["base"].forward_feature(token)
-            h=context["pool"](tokens.float())
-        wrist_pool=_forward_batch(context["tiny"],[x for x in agent[:,1]])
-        p=context["pca_wrist"]
-        wrist=((wrist_pool.astype(np.float32)-p["mean"])/p["std"])@p["components"].T-p["center"]
-        norm=context["norm"]
-        pnorm=(proprio.astype(np.float32)-norm["proprio_mean"])/norm["proprio_std"]
+        cond=torch.cat(_policy_condition_parts(context,images,proprio,zhat,mprev),dim=1)
         if context["policy"]=="final":
-            zstats=context["z_stats"]
-            zbar=((zhat.astype(np.float32)-zstats["mean"])/zstats["std"]).astype(np.float32)
-            zbar=np.where(mprev[:,None]>0,zbar,0.0)
-            cond=torch.cat((h,torch.as_tensor(wrist,device="cuda"),torch.as_tensor(pnorm,device="cuda"),
-                torch.as_tensor(zbar,device="cuda"),torch.as_tensor(mprev[:,None],device="cuda")),dim=1)
             seed=int(meta[0,0]);decision=int(meta[0,1])
             noise=np.random.default_rng([seed,decision]).standard_normal((1,8)).astype(np.float32)
             init=torch.as_tensor(noise,device="cuda")
             out=flow_sample(context["flow"],cond,steps=10,initial=init).cpu().numpy().astype(np.float32)
             return {},[out]
-        cond=torch.cat((h,torch.as_tensor(wrist,device="cuda"),torch.as_tensor(pnorm,device="cuda")),dim=1)
         seed=int(meta[0,0]);decision=int(meta[0,1])
         noise=np.random.default_rng([seed,decision]).standard_normal((1,112)).astype(np.float32)
         out=flow_sample(context["flow"],cond,steps=10,initial=torch.as_tensor(noise,device="cuda")).cpu().numpy().astype(np.float32)
@@ -1267,7 +1258,8 @@ def train(task: str, policy: str, *, graph_dir: Path | None = None,
             if path.is_file():
                 existing = torch.load(path, map_location="cpu", weights_only=True)
                 if set(existing) != set(checkpoint_state) or any(
-                        not torch.equal(existing[key], checkpoint_state[key]) for key in checkpoint_state):
+                        not _nested_tensor_tree_equal(torch, existing[key], checkpoint_state[key])
+                        for key in checkpoint_state):
                     raise RuntimeError(f"refusing checkpoint overwrite with different state: {path}")
             else:
                 _write_checkpoint_once(path, checkpoint_state)

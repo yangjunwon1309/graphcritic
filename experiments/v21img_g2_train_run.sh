@@ -143,7 +143,7 @@ run_eval() {
   run_stage "eval-$task-$policy-$step" 0 "$SIM" "$SIM_SCRIPT" "$command" "$task" \
     "$EMB" "$LEARN" --grid 2 --graph-dir "$FINAL/$task/graph" \
     --policy-dir "$FINAL/$task/policy/$policy" \
-    --eval-dir "$FINAL/$task/policy/$policy/eval/$step" --horizon 400 "${seeds_arg[@]}"
+    --eval-dir "$FINAL/$task/policy/$policy/eval_fix1/$step" --horizon 400 "${seeds_arg[@]}"
 }
 
 run_smoke_eval() {

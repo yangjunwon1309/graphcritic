@@ -28,7 +28,7 @@ def fmt(value, digits=4):
 
 
 def eval_data(task: str, policy: str, step: int):
-    directory = FINAL / task / "policy" / policy / "eval" / str(step)
+    directory = FINAL / task / "policy" / policy / "eval_fix1" / str(step)
     return read_json(directory / "summary.json"), directory / "episodes.jsonl"
 
 

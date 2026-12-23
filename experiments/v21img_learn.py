@@ -9,10 +9,13 @@ import json
 import math
 import os
 from pathlib import Path
+from queue import Queue
 import socket
 import struct
 import sys
+from threading import Thread
 import time
+from collections import deque
 
 ROOT = Path(os.environ.get("GRAPHCRITIC_ROOT", Path(__file__).resolve().parents[1])).resolve()
 BOOST = Path("/home/yjw/graphcritic/outputs/robomimic/v21img/boost_src")
@@ -31,6 +34,87 @@ CAMERAS = ("agentview", "robot0_eye_in_hand")
 STEPS = 100_000
 BATCH = 256
 CHECKPOINTS = (25_000, 50_000, 75_000, 100_000)
+RESUME_EVERY = 5_000
+TOKEN_PREFETCH_DEPTH = 4
+
+
+def _ordered_token_rows(tokens, row_ids):
+    """Read rows in sorted memmap order and restore their sampled order."""
+    import numpy as np
+
+    ids = np.asarray(row_ids, dtype=np.int64)
+    order = np.argsort(ids, kind="stable")
+    sorted_rows = np.asarray(tokens[ids[order]], dtype=np.float16)
+    rows = np.empty_like(sorted_rows)
+    rows[order] = sorted_rows
+    return rows
+
+
+class _TokenBatchPrefetcher:
+    """Read only a small number of token batches from a memmap in a worker."""
+
+    def __init__(self, tokens, *, depth=TOKEN_PREFETCH_DEPTH, pin_memory=True):
+        import torch
+
+        self.tokens = tokens
+        self.depth = int(depth)
+        self.pin_memory = bool(pin_memory)
+        self.requests = Queue(maxsize=self.depth)
+        self.ready = Queue(maxsize=self.depth)
+        self._torch = torch
+        self._thread = Thread(target=self._reader, name="v21img-token-prefetch", daemon=True)
+        self._thread.start()
+
+    def submit(self, step, row_ids):
+        import numpy as np
+
+        ids = np.asarray(row_ids, dtype=np.int64).copy()
+        self.requests.put((int(step), ids))
+
+    def _reader(self):
+        import numpy as np
+
+        while True:
+            request = self.requests.get()
+            if request is None:
+                return
+            step, row_ids = request
+            try:
+                rows = _ordered_token_rows(self.tokens, row_ids)
+                host = self._torch.empty(rows.shape, dtype=self._torch.float16,
+                                         pin_memory=self.pin_memory)
+                np.copyto(host.numpy(), rows)
+                self.ready.put((step, host, None))
+            except BaseException as exc:
+                self.ready.put((step, None, exc))
+
+    def get(self, expected_step):
+        step, host, error = self.ready.get()
+        if step != int(expected_step):
+            raise RuntimeError(f"prefetched token batch order mismatch: {step}!={expected_step}")
+        if error is not None:
+            raise RuntimeError(f"token prefetch failed at step {step}: {error}") from error
+        return host
+
+    def close(self):
+        self.requests.put(None)
+        self._thread.join()
+
+
+def _draw_training_plan(torch, generator, *, rows, device, policy, noise_dim,
+                        batch=BATCH):
+    """Draw explicit-generator values in the same per-step order as training."""
+    picks = torch.randint(rows, (batch,), device=device, generator=generator)
+    scale = 0.85 + 0.15 * torch.rand(batch, device=device, generator=generator)
+    span = 1.0 - scale
+    cx = (2 * torch.rand(batch, device=device, generator=generator) - 1) * span
+    cy = (2 * torch.rand(batch, device=device, generator=generator) - 1) * span
+    map_unit = (torch.rand((batch, 1), device=device, generator=generator)
+                if policy == "final" else None)
+    noise = torch.randn((batch, noise_dim), device=device, generator=generator)
+    return {"picks": picks, "crop": torch.stack((scale, cx, cy), dim=1),
+            "map_unit": map_unit, "noise": noise,
+            "generator_state_after": generator.get_state().detach().cpu().clone()}
 
 
 def _task_dir(task: str) -> Path:
@@ -887,13 +971,16 @@ def train(task: str, policy: str, *, graph_dir: Path | None = None,
         graph_dir / "zhat.npy", graph_dir / "mprev.npy"]
     if policy == "final":
         sources += [goals_path, labels_dir / "weights.npy"]
-    config = {"policy": policy, "pool": "HeadTokenPool", "flow": "ConditionalFlowVectorField",
+    legacy_config = {"policy": policy, "pool": "HeadTokenPool", "flow": "ConditionalFlowVectorField",
         "condition_dim": 225 if policy == "final" else 217,
         "output_dim": 8 if policy == "final" else 112, "steps": int(steps), "batch": 256,
         "seed": 0, "checkpoints": list(checkpoint_steps),
         "token_access": "sorted random memmap gather, fp16 to device",
         "crop": "G1 token-grid affine crop", "graph_dir": str(graph_dir.resolve()),
         "labels_dir": str(labels_dir.resolve()), "resume_every_checkpoint": bool(resume)}
+    config = {**legacy_config,
+        "token_access": "memmap worker prefetch 4 pinned fp16 batches, nonblocking GPU copy",
+        "resume_state_interval": RESUME_EVERY}
     resume_path = out / "resume_state.pt"
     outputs = [out / f"ema_{s}.pt" for s in checkpoint_steps] + [out / "norm.npz", out / "summary.json"]
     if resume:
@@ -969,18 +1056,22 @@ def train(task: str, policy: str, *, graph_dir: Path | None = None,
     source_sha = {str(path): _sha(path) for path in sources}
     fingerprint = hashlib.sha256(json.dumps({"inputs": source_sha, "config": config},
                                             sort_keys=True).encode()).hexdigest()
+    legacy_fingerprint = hashlib.sha256(json.dumps({"inputs": source_sha, "config": legacy_config},
+                                                   sort_keys=True).encode()).hexdigest()
     loss_records: list[dict] = []
     elapsed_before = 0.0
     selected_map_count = sample_count = prior_peak_gpu = 0
     start_step = 1
+    resume_mode = "fresh"
     if resume and resume_path.is_file():
         saved = torch.load(resume_path, map_location="cpu", weights_only=False)
-        if saved.get("fingerprint") != fingerprint or saved.get("policy") != policy:
+        saved_fingerprint = saved.get("fingerprint")
+        if saved_fingerprint not in (fingerprint, legacy_fingerprint) or saved.get("policy") != policy:
             raise RuntimeError(f"resume-state input/config mismatch: {resume_path}")
         pool.load_state_dict(saved["pool"])
         flow.load_state_dict(saved["flow"])
-        ema_pool = saved["ema_pool"]
-        ema_flow = saved["ema_flow"]
+        ema_pool = {key: value.to(device=device).clone() for key, value in saved["ema_pool"].items()}
+        ema_flow = {key: value.to(device=device).clone() for key, value in saved["ema_flow"].items()}
         optimizer.load_state_dict(saved["optimizer"])
         generator.set_state(saved["generator_state"])
         torch.set_rng_state(saved["torch_rng_state"])
@@ -991,6 +1082,7 @@ def train(task: str, policy: str, *, graph_dir: Path | None = None,
         selected_map_count = int(saved.get("selected_map_count", 0))
         sample_count = int(saved.get("sample_count", 0))
         prior_peak_gpu = int(saved.get("peak_gpu_bytes", 0))
+        resume_mode = "state_migrated" if saved_fingerprint == legacy_fingerprint else "state"
         if start_step - 1 in checkpoint_steps:
             checkpoint = out / f"ema_{start_step - 1}.pt"
             expected = {"pool": ema_pool, "flow": ema_flow}
@@ -1000,9 +1092,25 @@ def train(task: str, policy: str, *, graph_dir: Path | None = None,
                     raise RuntimeError(f"resume checkpoint disagrees with EMA state: {checkpoint}")
             else:
                 _write_checkpoint_once(checkpoint, expected)
-        print(f"{task} {policy} resume_step={start_step - 1} elapsed_seconds={elapsed_before:.1f}", flush=True)
-    elif resume and any(path.exists() for path in outputs if path != resume_path):
-        raise RuntimeError(f"training outputs exist without a resume state: {out}")
+        print(f"{task} {policy} resume_step={start_step - 1} resume_mode={resume_mode} "
+              f"elapsed_seconds={elapsed_before:.1f}", flush=True)
+    elif resume:
+        available_steps = [value for value in checkpoint_steps if (out / f"ema_{value}.pt").is_file()]
+        if available_steps:
+            resume_step = max(available_steps)
+            checkpoint_path = out / f"ema_{resume_step}.pt"
+            checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+            if set(checkpoint) != {"pool", "flow"}:
+                raise RuntimeError(f"EMA-only resume checkpoint has invalid keys: {checkpoint_path}")
+            pool.load_state_dict(checkpoint["pool"])
+            flow.load_state_dict(checkpoint["flow"])
+            ema_pool = {key: value.to(device=device).clone() for key, value in checkpoint["pool"].items()}
+            ema_flow = {key: value.to(device=device).clone() for key, value in checkpoint["flow"].items()}
+            start_step = resume_step + 1
+            resume_mode = "ema_only_optimizer_and_rng_reset"
+            print(f"{task} {policy} resume_step={resume_step} resume_mode={resume_mode}", flush=True)
+        elif any(path.exists() for path in outputs if path != resume_path):
+            raise RuntimeError(f"training outputs exist without a resume state: {out}")
     elif not resume and any(path.exists() for path in outputs):
         raise RuntimeError(f"training output already exists: {out}")
     if start_step > steps + 1:
@@ -1011,19 +1119,35 @@ def train(task: str, policy: str, *, graph_dir: Path | None = None,
     started = time.perf_counter()
     interval = started
     last = start_step - 1
+    prefetcher = _TokenBatchPrefetcher(tokens, depth=TOKEN_PREFETCH_DEPTH, pin_memory=True)
+    plans = deque()
+    next_plan_step = start_step
+    in_flight = []
+
+    def enqueue_plan(plan_step):
+        plan = _draw_training_plan(torch, generator, rows=len(states), device=device,
+                                   policy=policy, noise_dim=config["output_dim"], batch=BATCH)
+        ids = plan["picks"].detach().cpu().numpy().astype(np.int64)
+        prefetcher.submit(plan_step, ids)
+        plans.append(plan)
+
+    for _ in range(min(TOKEN_PREFETCH_DEPTH, max(0, steps - start_step + 1))):
+        enqueue_plan(next_plan_step)
+        next_plan_step += 1
+
     for step in range(start_step, steps + 1):
-        picks = torch.randint(len(states), (BATCH,), device=device, generator=generator)
-        ids = picks.detach().cpu().numpy().astype(np.int64)
-        order = np.argsort(ids, kind="stable")
-        sorted_tokens = np.asarray(tokens[ids[order]], dtype=np.float16)
-        batch_np = np.empty_like(sorted_tokens)
-        batch_np[order] = sorted_tokens
-        token_batch = torch.from_numpy(batch_np.copy()).to(device=device, dtype=torch.float32)
-        scale = 0.85 + 0.15 * torch.rand(BATCH, device=device, generator=generator)
-        span = 1.0 - scale
-        cx = (2 * torch.rand(BATCH, device=device, generator=generator) - 1) * span
-        cy = (2 * torch.rand(BATCH, device=device, generator=generator) - 1) * span
-        token_aug = token_grid_affine_crop(token_batch, torch.stack((scale, cx, cy), dim=1))
+        plan = plans.popleft()
+        host_tokens = prefetcher.get(step)
+        if next_plan_step <= steps:
+            enqueue_plan(next_plan_step)
+            next_plan_step += 1
+        picks = plan["picks"]
+        token_batch = host_tokens.to(device=device, dtype=torch.float32, non_blocking=True)
+        copy_done = torch.cuda.Event()
+        copy_done.record(torch.cuda.current_stream(device))
+        in_flight.append((copy_done, host_tokens))
+        in_flight = [(event, host) for event, host in in_flight if not event.query()]
+        token_aug = token_grid_affine_crop(token_batch, plan["crop"])
         h = pool(token_aug)
         cond_parts = [h, wrist_gpu[picks], prop_gpu[picks]]
         selected_map_step = 0
@@ -1034,14 +1158,14 @@ def train(task: str, policy: str, *, graph_dir: Path | None = None,
             cond_parts += [zb * mb, mb]
             probs = weights_gpu[picks]
             cumulative = torch.cumsum(probs, dim=1)
-            u = torch.rand((BATCH, 1), device=device, generator=generator) * cumulative[:, -1:]
+            u = plan["map_unit"] * cumulative[:, -1:]
             slots = torch.sum(cumulative <= u, dim=1).clamp(max=64)
             target = goals_gpu[picks, slots]
             selected_map_step = int(torch.count_nonzero(slots == 64).item())
         else:
             target = targets_gpu[picks]
         condition = torch.cat(cond_parts, dim=1)
-        noise = torch.randn(target.shape, device=device, generator=generator)
+        noise = plan["noise"]
         beta = beta_dist.sample((BATCH, 1))
         times = 0.999 * (1 - beta)
         mixed = (1 - times) * noise + times * target
@@ -1068,43 +1192,66 @@ def train(task: str, policy: str, *, graph_dir: Path | None = None,
                 ema_flow[key].mul_(decay).add_(value, alpha=1 - decay)
         sample_count += BATCH
         selected_map_count += selected_map_step
-        if step == 1000 or step % 5000 == 0 or step == steps:
+        resume_1000 = start_step > 1 and step == start_step + 999
+        if step == 1000 or step % 5000 == 0 or step == steps or resume_1000:
             seconds = (time.perf_counter() - interval) / (step - last)
             elapsed = elapsed_before + time.perf_counter() - started
             remaining = elapsed / step * (steps - step)
             record = {"step": step, "loss": float(loss.detach().cpu()), "mse": float(mse.detach().cpu()),
                       "step_seconds": seconds, "eta_seconds": remaining}
+            if resume_1000:
+                record["resume_steps"] = 1000
             if policy == "final":
                 record["map_slot_sample_fraction"] = selected_map_count / max(1, sample_count)
             loss_records.append(record)
             suffix = (f" map_slot_sample_fraction={selected_map_count / max(1, sample_count):.6f}"
                       if policy == "final" else "")
+            if resume_1000:
+                suffix += " resume_1000=1"
             print(f"{task} {policy} step={step}/{steps} mse={float(mse.detach().cpu()):.8g} "
                   f"step_seconds={seconds:.5f} eta_seconds={remaining:.1f}{suffix}", flush=True)
             interval = time.perf_counter()
             last = step
+        checkpoint_state = None
         if step in checkpoint_steps:
-            path = out / f"ema_{step}.pt"
             checkpoint_state = {"pool": {k: v.detach().cpu().clone() for k, v in ema_pool.items()},
                                 "flow": {k: v.detach().cpu().clone() for k, v in ema_flow.items()}}
-            if resume:
-                resume_state = {"format": 1, "policy": policy, "step": step, "fingerprint": fingerprint,
-                    "pool": {k: v.detach().cpu().clone() for k, v in pool.state_dict().items()},
-                    "flow": {k: v.detach().cpu().clone() for k, v in flow.state_dict().items()},
-                    "ema_pool": checkpoint_state["pool"], "ema_flow": checkpoint_state["flow"],
-                    "optimizer": optimizer.state_dict(), "generator_state": generator.get_state().cpu(),
-                    "torch_rng_state": torch.get_rng_state(),
-                    "cuda_rng_states": [value.cpu() for value in torch.cuda.get_rng_state_all()],
-                    "loss_records": loss_records, "selected_map_count": selected_map_count,
-                    "sample_count": sample_count,
-                    "elapsed_s": elapsed_before + time.perf_counter() - started,
-                    "peak_gpu_bytes": max(prior_peak_gpu, int(torch.cuda.max_memory_allocated(device)))}
-                temporary = resume_path.with_name(f".{resume_path.name}.{os.getpid()}.tmp")
-                with temporary.open("xb") as stream:
-                    torch.save(resume_state, stream)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, resume_path)
+        if resume and (step % RESUME_EVERY == 0 or step in checkpoint_steps or step == steps):
+            resume_state = {"format": 1, "policy": policy, "step": step, "fingerprint": fingerprint,
+                "pool": {k: v.detach().cpu().clone() for k, v in pool.state_dict().items()},
+                "flow": {k: v.detach().cpu().clone() for k, v in flow.state_dict().items()},
+                "ema_pool": ({k: v.clone() for k, v in checkpoint_state["pool"].items()}
+                             if checkpoint_state is not None else
+                             {k: v.detach().cpu().clone() for k, v in ema_pool.items()}),
+                "ema_flow": ({k: v.clone() for k, v in checkpoint_state["flow"].items()}
+                             if checkpoint_state is not None else
+                             {k: v.detach().cpu().clone() for k, v in ema_flow.items()}),
+                "optimizer": optimizer.state_dict(),
+                "generator_state": plan["generator_state_after"],
+                "torch_rng_state": torch.get_rng_state(),
+                "cuda_rng_states": [value.cpu() for value in torch.cuda.get_rng_state_all()],
+                "loss_records": loss_records, "selected_map_count": selected_map_count,
+                "sample_count": sample_count,
+                "elapsed_s": elapsed_before + time.perf_counter() - started,
+                "peak_gpu_bytes": max(prior_peak_gpu, int(torch.cuda.max_memory_allocated(device)))}
+            temporary = resume_path.with_name(f"{resume_path.name}.tmp")
+            with temporary.open("wb") as stream:
+                torch.save(resume_state, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, resume_path)
+            dir_fd = os.open(out, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+            readback = torch.load(resume_path, map_location="cpu", weights_only=False)
+            if readback.get("step") != step or readback.get("fingerprint") != fingerprint:
+                raise RuntimeError(f"resume-state readback mismatch at step {step}: {resume_path}")
+            print(f"{task} {policy} resume_state={step} bytes={resume_path.stat().st_size} "
+                  f"sha256={_sha(resume_path)} readback=pass", flush=True)
+        if checkpoint_state is not None:
+            path = out / f"ema_{step}.pt"
             if path.is_file():
                 existing = torch.load(path, map_location="cpu", weights_only=True)
                 if set(existing) != set(checkpoint_state) or any(
@@ -1117,6 +1264,7 @@ def train(task: str, policy: str, *, graph_dir: Path | None = None,
                 raise RuntimeError(f"checkpoint readback keys {list(check)}")
             print(f"{task} {policy} checkpoint={step} bytes={path.stat().st_size} "
                   f"sha256={_sha(path)} readback=pass", flush=True)
+    prefetcher.close()
 
     norm_path = out / "norm.npz"
     if norm_path.is_file():
@@ -1139,7 +1287,9 @@ def train(task: str, policy: str, *, graph_dir: Path | None = None,
         "gpu_peak_reserved_bytes": int(torch.cuda.max_memory_reserved(device)),
         "map_slot_sample_fraction": selected_map_count / max(1, sample_count) if policy == "final" else None,
         "checkpoint_sha256": {str(s): _sha(out / f"ema_{s}.pt") for s in checkpoint_steps},
-        "resume_state": str(resume_path) if resume else None}
+        "resume_state": str(resume_path) if resume else None,
+        "resume_mode": resume_mode, "resume_state_interval": RESUME_EVERY,
+        "token_prefetch_depth": TOKEN_PREFETCH_DEPTH}
     _write_json(out / "summary.json", summary)
     _finish(out, f"train_{policy}", sources, config, outputs, summary, started)
     return summary

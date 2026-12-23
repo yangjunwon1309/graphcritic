@@ -35,7 +35,7 @@ fi
 run_attempt() {
   local stage=$1 filemap=$2
   shift 2
-  local cap stamp base gpu_pid status=0
+  local cap stamp base gpu_pid status=0 observer_pid=""
   cap=$(awk '/^MemAvailable:/ {printf "%.0f", $2 * 1024 * .80; exit}' /proc/meminfo)
   if (( $(df -B1 --output=avail "$OUT" | tail -1) < 5000000000 )); then
     echo "Disk space below 5 GB" >&2
@@ -44,8 +44,23 @@ run_attempt() {
   stamp=$(date +%s%N)
   base="$LOGS/$stage.$stamp"
   printf '\n- %s START %s MemoryMax=%s PssFileAdjusted=%s\n' "$(date -Is)" "$stage" "$cap" "$filemap" | tee -a "$FINAL/progress.md"
-  nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -l 2 >"$base.gpu-mib.txt" 2>/dev/null &
+  nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits -l 2 >"$base.gpu-mib.txt" 2>/dev/null &
   gpu_pid=$!
+  if [[ $stage == train-sqwo-final.attempt* ]]; then
+    (
+      while :; do
+        if [[ -f "$base.log" ]] && grep -q 'resume_1000=1' "$base.log"; then
+          step_seconds=$(awk '/resume_1000=1/ {for (i=1; i<=NF; i++) if ($i ~ /^step_seconds=/) {sub(/^step_seconds=/, "", $i); print $i}}' "$base.log" | tail -1)
+          gpu_summary=$(awk -F, '{u=$1; gsub(/[^0-9]/, "", u); if (u != "") {sum+=u; count++}} END {if (count) printf "%.1f,%d", sum/count, count; else print "n/a,0"}' "$base.gpu-mib.txt")
+          printf -- '- %s RESUME1000 %s step_seconds=%s gpu_util_avg_pct=%s gpu_samples=%s\n' \
+            "$(date -Is)" "$stage" "$step_seconds" "${gpu_summary%,*}" "${gpu_summary#*,}" >>"$FINAL/progress.md"
+          exit 0
+        fi
+        sleep 1
+      done
+    ) &
+    observer_pid=$!
+  fi
   local -a watch_args=(--stage "$stage" --memory-cap-bytes "$cap"
     --abort-json "$base.abort.json" --metrics-json "$base.memory.json")
   if [[ $filemap == 1 ]]; then watch_args+=(--file-map-adjusted); fi
@@ -54,6 +69,10 @@ run_attempt() {
     "$SIM" "$WATCH" "${watch_args[@]}" -- \
     /usr/bin/time -v "$@" 2>&1 | tee "$base.log"
   status=${PIPESTATUS[0]}
+  if [[ -n "$observer_pid" ]]; then
+    kill "$observer_pid" 2>/dev/null || true
+    wait "$observer_pid" 2>/dev/null || true
+  fi
   kill "$gpu_pid" 2>/dev/null || true
   wait "$gpu_pid" 2>/dev/null || true
   printf -- '- %s END %s exit=%s\n' "$(date -Is)" "$stage" "$status" | tee -a "$FINAL/progress.md"
@@ -88,6 +107,10 @@ done
 
 run_tokens() {
   local task=$1
+  if [[ -f "$OUT/$task/tokens.done.json" && -f "$OUT/$task/tokens.npy" && -f "$OUT/$task/tokens_summary.json" ]]; then
+    echo "tokens-$task already completed; reuse"
+    return 0
+  fi
   if [[ $task == sqwo ]]; then
     run_stage "tokens-$task-reuse" 1 "$SIM" "$HELPER" reuse-sqwo-temp --emb "$EMB" --learn "$LEARN"
   else

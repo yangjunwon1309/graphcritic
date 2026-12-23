@@ -190,10 +190,18 @@ def generate() -> str:
         "| 기록 | 값 |", "|---|---|",
         "| 사용한 그래프 | `graph_g2/final`, cφ=0.38, cψ=1.5, τ p50 |",
         "| 재생성하지 않은 것 | 그래프, 전체 행 라벨·목표, gθ, MAP 교사 평가 |",
-        "| 학습 중 토큰 | float16 memmap, 행 index 정렬 후 batch gather |",
+        "| 학습 중 토큰 | float16 memmap, background reader가 pinned buffer 4개까지 prefetch, nonblocking GPU copy |",
+        "| 재개 상태 | 5k step마다 atomic replace; current/EMA/optimizer/RNG/step 저장 |",
         "| torch 환경 | `/home/yjw/BOOST/boost/perception/object_pose_graph/.pixi/envs/emb/bin/python` (CUDA) |",
         "| sim 환경 | `.pixi/envs/bench/bin/python` |",
         "| checkpoint 선택 동률 | 성공 수 동률이면 높은 step |"]
+    for task in TASKS:
+        for policy in POLICIES:
+            training = read_json(FINAL / task / "policy" / policy / "summary.json")
+            if training:
+                lines.append(f"| 재개 결과 {task}/{policy} | mode={training.get('resume_mode', 'unknown')}; "
+                    f"resume interval={training.get('resume_state_interval', '—')}; "
+                    f"prefetch depth={training.get('token_prefetch_depth', '—')} |")
     failures = FINAL / "stage_failures.tsv"
     lines += ["", "## 단계 오류 및 재시도", ""]
     lines.append("| 단계 | 시도 | 종료 코드 / 이유 |")
@@ -212,7 +220,8 @@ def generate() -> str:
         "| `afc5f05` | final 학습기가 `G/labels/goals.npy`를 찾았으나 목표 파일은 `G/goals/goals.npy` | 목표 경로 fallback 추가 |",
         "| `0792cfc` | inference tensor를 `HeadTokenPool`에 autograd가 켜진 상태로 전달 | condition/eval의 pool forward를 inference mode 안으로 이동 |",
         "| `5322f3f` | wrist PCA condition check가 실제 입력에 학습 평균·표준편차를 적용하지 않음 | 실제 wrist PCA에 학습 `wrist_mean/std` 표준화 적용 |",
-        "| `b05cd6b` | `z_stats` 연산이 float64 조건을 만들어 flow float32 선형층과 충돌 | `zbar`를 float32로 고정 |"]
+        "| `b05cd6b` | `z_stats` 연산이 float64 조건을 만들어 flow float32 선형층과 충돌 | `zbar`를 float32로 고정 |",
+        "| pending resume update | 학습 중 memmap gather가 CPU에서 수행되고 resume 상태가 checkpoint 간 저장되지 않음 | pinned-buffer prefetch depth 4, RNG step-aligned resume, 5k atomic state writes |"]
     commits = subprocess.run(["git", "-C", str(ROOT), "log", "--reverse", "--format=%h %s", "2b7c8a1..HEAD"],
                              check=True, capture_output=True, text=True).stdout.strip()
     lines += ["", "## 커밋", ""]

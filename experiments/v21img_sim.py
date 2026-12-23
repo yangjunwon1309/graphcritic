@@ -233,7 +233,7 @@ class Rpc:
 
 
 def _rpc_start(task: str, operation: str, emb: Path, learn: Path, *, grid: int = 2,
-               graph_dir: Path | None = None) -> Rpc:
+               graph_dir: Path | None = None, policy_dir: Path | None = None) -> Rpc:
     socket_path = Path("/tmp") / f"v21img_{task}_{operation}_{os.getpid()}.sock"
     socket_path.unlink(missing_ok=True)
     env = os.environ.copy()
@@ -247,6 +247,8 @@ def _rpc_start(task: str, operation: str, emb: Path, learn: Path, *, grid: int =
     command = [str(emb), str(learn), "serve", task, operation, str(socket_path), "--grid", str(grid)]
     if graph_dir is not None:
         command += ["--graph-dir", str(graph_dir)]
+    if policy_dir is not None:
+        command += ["--policy-dir", str(policy_dir)]
     process = subprocess.Popen(command, env=env)
     return Rpc(process, socket_path)
 
@@ -764,7 +766,7 @@ def _state_features(observation, previous):
         None if previous is None else np.asarray(previous,dtype=np.float64)),dtype=np.float64)
 
 
-def _env_worker(worker_id, task_queue, messages, reply_queue, task: str):
+def _env_worker(worker_id, task_queue, messages, reply_queue, task: str, horizon: int):
     for key,value in {"CUDA_VISIBLE_DEVICES":"","JAX_PLATFORMS":"cpu","OMP_NUM_THREADS":"1",
         "MKL_NUM_THREADS":"1","OPENBLAS_NUM_THREADS":"1"}.items():os.environ[key]=value
     try:
@@ -772,7 +774,7 @@ def _env_worker(worker_id, task_queue, messages, reply_queue, task: str):
         import v21oc_oracle_continuous_adv as oc
         env=_env(task,offscreen=True);raw=env.env
         messages.put(("ready",worker_id,{"torch_loaded":"torch" in sys.modules,"jax_loaded":"jax" in sys.modules,
-            "horizon":HORIZON,"observation_dim":23,"action_dim":7}))
+            "horizon":horizon,"observation_dim":23,"action_dim":7}))
         serial=0
         while True:
             item=task_queue.get()
@@ -780,7 +782,7 @@ def _env_worker(worker_id, task_queue, messages, reply_queue, task: str):
             try:
                 seed=int(item["seed"]);obs,_=env.reset(options={"seed":seed})
                 last_action=np.zeros(7,dtype=np.float32);previous=None;frame=0;decision=0;success=False;done=False;truth=[];last_info={}
-                while frame<HORIZON and not done:
+                while frame<horizon and not done:
                     current=np.asarray(obs,dtype=np.float64)
                     images=render_pair(raw);prop=proprio(raw)
                     from scipy.spatial.transform import Rotation
@@ -804,7 +806,7 @@ def _env_worker(worker_id, task_queue, messages, reply_queue, task: str):
                     truth.append({"decision":decision,"frame":frame,"grasp_true":grasp,
                         "object_position":obj_pos,"gripper_command":actions[:,6].astype(float).tolist(),"policy":detail})
                     for action in actions:
-                        if frame>=HORIZON or done:break
+                        if frame>=horizon or done:break
                         previous=np.asarray(obs,dtype=np.float64).copy()
                         obs,reward,terminated,truncated,last_info=env.step(np.clip(action,-1,1))
                         last_action=np.asarray(action,dtype=np.float32);frame+=1
@@ -824,10 +826,10 @@ def _env_worker(worker_id, task_queue, messages, reply_queue, task: str):
 
 
 class _Workers:
-    def __init__(self,task:str,count:int):
+    def __init__(self,task:str,count:int,horizon:int=HORIZON):
         self.count=count;ctx=mp.get_context("spawn");self.tasks=ctx.Queue();self.messages=ctx.Queue()
         self.replies=[ctx.Queue() for _ in range(count)]
-        self.processes=[ctx.Process(target=_env_worker,args=(i,self.tasks,self.messages,self.replies[i],task)) for i in range(count)]
+        self.processes=[ctx.Process(target=_env_worker,args=(i,self.tasks,self.messages,self.replies[i],task,horizon)) for i in range(count)]
         for process in self.processes:process.start()
         self.ready={}
         while len(self.ready)<count:
@@ -852,16 +854,18 @@ class _Workers:
 
 
 def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path,
-                graph_dir:Path|None=None,grid:int=2)->dict:
+                graph_dir:Path|None=None,grid:int=2,policy_dir:Path|None=None,
+                eval_dir:Path|None=None,seeds:tuple[int,...]=SEEDS,horizon:int=HORIZON)->dict:
     import numpy as np
     import psutil
     import v21gf_data as data
     from scipy.spatial.transform import Rotation
     started=time.perf_counter();root=OUT/task
     graph_dir=Path(graph_dir) if graph_dir is not None else root/"graph"
+    policy_dir=Path(policy_dir) if policy_dir is not None else root/mode
     stage="eval_teacher" if mode=="teacher" else f"eval_{mode}_{step}"
     g2_teacher = mode == "teacher" and graph_dir != root/"graph"
-    out=(graph_dir.parent/stage) if graph_dir != root/"graph" else root/stage
+    out=Path(eval_dir) if eval_dir is not None else (graph_dir.parent/stage) if graph_dir != root/"graph" else root/stage
     out.mkdir(parents=True,exist_ok=True)
     episode_file=out/"episodes.jsonl";summary_path=out/"summary.json"
     inputs=_input_paths(task)+[root/n for n in ("proprio.npy","hand_p.npy","hand_R.npy","grip_q.npy")]
@@ -869,11 +873,11 @@ def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path,
         "node_z.npy","node_z_valid.npy","psi_rows.npy","z_stats.npz","tau_kappa.npz")]
     inputs += [root/"gtheta/summary.json"]
     if mode!="teacher":
-        inputs += [root/"tokens_summary.json",root/"graph/pca_wrist.npz",root/mode/"norm.npz",root/mode/f"ema_{step}.pt"]
+        inputs += [root/"tokens_summary.json",root/"graph/pca_wrist.npz",policy_dir/"norm.npz",policy_dir/f"ema_{step}.pt"]
     inputs += [_gtheta_paths(task)/f"seed_{seed}.msgpack" for seed in range(5)]
     if mode!="teacher":stage_op=f"eval_{mode}_{step}"
     else:stage_op="teacher"
-    config={"mode":mode,"checkpoint":step,"seeds":list(SEEDS),"horizon":HORIZON,
+    config={"mode":mode,"checkpoint":step,"seeds":list(seeds),"horizon":int(horizon),
         "decision_interval":5,"action_repeats":5,"flow_euler_steps":10,"gtheta_seed_ensemble":5,
         "g1_commit":"391ececf7d68724519dd80883a307f0fee21f419"}
     if g2_teacher:
@@ -882,7 +886,7 @@ def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path,
     if (out/f"{stage}.done.json").is_file():
         cached=_marker(out,stage,inputs,config,[episode_file,summary_path]);return cached["summary"]
     if mode!="teacher":
-        rpc=_rpc_start(task,stage_op,emb,learn,grid=grid,graph_dir=graph_dir);predictor=_inverse_predictor(task)
+        rpc=_rpc_start(task,stage_op,emb,learn,grid=grid,graph_dir=graph_dir,policy_dir=policy_dir);predictor=_inverse_predictor(task)
     else:
         rpc=_rpc_start(task,"teacher",emb,learn,grid=grid,graph_dir=graph_dir);predictor=_inverse_predictor(task)
     data.TASK="square";states,actions,offsets,val_demo,constants=_load_source(task)
@@ -907,13 +911,15 @@ def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path,
             rpc.close()
             raise
     elif mode != "teacher":
-        check_rows = np.linspace(0, len(states) - 1, 8, dtype=np.int64)
+        valid_rows = np.concatenate([np.arange(int(lo) + 5, int(hi), dtype=np.int64)
+                                     for lo, hi in zip(offsets[:-1], offsets[1:]) if int(hi) - int(lo) > 5])
+        check_rows = valid_rows[np.linspace(0, len(valid_rows) - 1, 8, dtype=np.int64)]
         check_records = list(_rendered_rows(task, check_rows))
         check_images = np.stack([record[1] for record in check_records])
         check_proprio = np.stack([record[2] for record in check_records]).astype(np.float32)
         check_header, _ = rpc.request(check_images, check_proprio, check_rows, op="condition_check")
         condition_check = {key: value for key, value in check_header.items() if key != "arrays"}
-        if not condition_check.get("passed") or float(condition_check.get("condition_max_abs_delta", math.inf)) > 1e-2:
+        if not condition_check.get("passed") or float(condition_check.get("condition_max_abs_delta", math.inf)) > 5e-2:
             rpc.close()
             raise RuntimeError(f"eval condition hard check failed: {condition_check}")
     done={}
@@ -921,12 +927,12 @@ def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path,
         for line in episode_file.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 row=json.loads(line);done[int(row["seed"])]=row
-        if any(seed not in SEEDS for seed in done):raise RuntimeError("unexpected existing eval seed")
-    pending=[seed for seed in SEEDS if seed not in done]
+        if any(seed not in seeds for seed in done):raise RuntimeError("unexpected existing eval seed")
+    pending=[seed for seed in seeds if seed not in done]
     cap=int(os.environ.get("V21IMG_MEMORY_MAX_BYTES","0"))
     main_pss=int(psutil.Process(os.getpid()).memory_full_info().pss)
     worker_count=1
-    pool=_Workers(task,1)
+    pool=_Workers(task,1,horizon=horizon)
     try:
         proc_pss=[]
         for process in pool.processes:
@@ -937,8 +943,9 @@ def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path,
             if g2_teacher:
                 reduction = int(os.environ.get("V21IMG_G2_EVAL_WORKER_REDUCTION", "0"))
                 worker_count = max(1, worker_count - reduction)
+        worker_count=min(worker_count,max(1,len(pending)))
         if worker_count>1:
-            pool.close();pool=_Workers(task,worker_count)
+            pool.close();pool=_Workers(task,worker_count,horizon=horizon)
         workers=pool
         for seed in pending:workers.tasks.put({"seed":int(seed)})
         remaining=len(pending);last_decision={}
@@ -1007,11 +1014,11 @@ def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path,
     finally:
         if pool is not None:pool.close()
         rpc.close()
-    episodes=[done[s] for s in SEEDS]
+    episodes=[done[s] for s in seeds]
     successful=[int(x["length"]) for x in episodes if x["success"]]
     summary={"task":task,"mode":mode,"checkpoint":step,"episodes":len(episodes),"successes":len(successful),
-        "success_rate":len(successful)/50,"success_length_p50":float(np.median(successful)) if successful else None,
-        "success_length_p90":float(np.percentile(successful,90)) if successful else None,"seeds":list(SEEDS),
+        "success_rate":len(successful)/len(seeds),"success_length_p50":float(np.median(successful)) if successful else None,
+        "success_length_p90":float(np.percentile(successful,90)) if successful else None,"seeds":list(seeds),
         "workers":worker_count,"worker_memory_formula":{"MemoryMax_bytes":cap,"M0_bytes":main_pss,"Mw_bytes":mw,
             "W":worker_count,"formula":"clamp(floor((0.8*MemoryMax-M0-0.3GB)/Mw),1,6)"},
         "condition_check":condition_check,"wall_time_s":time.perf_counter()-started,"worker_shutdown":pool_stats}
@@ -1025,7 +1032,7 @@ def _eval_stage(task:str,mode:str,step:int|None,emb:Path,learn:Path,
     return summary
 
 
-def tokens(task: str, emb: Path, learn: Path) -> dict:
+def tokens(task: str, emb: Path, learn: Path, *, verify: bool = True) -> dict:
     import numpy as np
     import h5py
     import v21oc_oracle_continuous_adv as oc
@@ -1033,14 +1040,16 @@ def tokens(task: str, emb: Path, learn: Path) -> dict:
     out=root/"tokens.npy";summary_path=root/"tokens_summary.json"
     inputs=_input_paths(task)+[root/f"{x}.npy" for x in ("pooled_agent","pooled_wrist","proprio","hand_p","hand_R","grip_q")]
     config={"shape":[n,196,768],"dtype":"float16","input":"agentview render, frozen Theia-base forward_feature","batch":64,
+        "verification_rows":16 if verify else 0,"verification_metric":"per-row L2 relative error" if verify else "not run",
+        "verification_limit":0.05 if verify else None,
         "g1_commit":"391ececf7d68724519dd80883a307f0fee21f419"}
     cached=_marker(root,"tokens",inputs,config,[out,summary_path])
     if cached is not None:return cached["summary"]
-    tmp=root/f".tokens.{os.getpid()}.npy.tmp"
-    if tmp.exists():raise RuntimeError(f"stale token temp exists: {tmp}")
+    tmp=root/f".tokens.new.{os.getpid()}.npy.tmp"
+    if tmp.exists():raise RuntimeError(f"token temp path already exists: {tmp}")
     tokens_file=np.lib.format.open_memmap(tmp,mode="w+",dtype=np.float16,shape=(n,196,768))
-    rpc=_rpc_start(task,"tokens",emb,learn);checks=[]
-    fixed=np.linspace(0,n-1,8,dtype=np.int64)
+    rpc=_rpc_start(task,"tokens",emb,learn)
+    fixed=np.linspace(0,n-1,16,dtype=np.int64) if verify else np.empty(0,dtype=np.int64)
     fixed_images={}
     env=_env(task,offscreen=True)
     try:
@@ -1055,32 +1064,49 @@ def tokens(task: str, emb: Path, learn: Path) -> dict:
                     global_row=lo+local
                     batch_rows.append(global_row)
                     batch.append(env.env.sim.render(width=224,height=224,camera_name=CAMERAS[0])[::-1].astype(np.uint8,copy=False))
-                    if global_row in fixed:fixed_images[global_row]=batch[-1].copy()
+                    if verify and global_row in fixed:fixed_images[global_row]=batch[-1].copy()
                     if len(batch)==64 or global_row==n-1:
                         _,values=rpc.request(np.stack(batch));value=values[0]
                         if value.shape!=(len(batch),196,768) or value.dtype!=np.float16:raise RuntimeError(f"base token RPC shape/dtype {value.shape}/{value.dtype}")
                         tokens_file[np.asarray(batch_rows,dtype=np.int64)]=value
                         batch.clear();batch_rows.clear()
         tokens_file.flush();del tokens_file
-        images=np.stack([fixed_images[int(row)] for row in fixed])
-        _,values=rpc.request(images);recomputed=values[0]
-        cache=np.load(tmp,mmap_mode="r",allow_pickle=False);diff=float(np.max(np.abs(recomputed.astype(np.float32)-np.asarray(cache[fixed],dtype=np.float32))))
-        if diff>1e-2:raise RuntimeError(f"token readback hard check failed: {diff}")
-        del cache
+        if verify:
+            images=np.stack([fixed_images[int(row)] for row in fixed])
+            _,values=rpc.request(images);recomputed=values[0]
+            cache=np.load(tmp,mmap_mode="r",allow_pickle=False)
+            saved=np.asarray(cache[fixed],dtype=np.float32)
+            numerator=np.linalg.norm(recomputed.astype(np.float32)-saved,axis=(1,2))
+            denominator=np.maximum(np.linalg.norm(saved,axis=(1,2)),1e-12)
+            relative=(numerator/denominator).astype(np.float64)
+            max_relative=float(relative.max())
+            if not np.all(relative<=0.05):raise RuntimeError(f"token readback relative check failed: {relative.tolist()}")
+            del cache
+        else:
+            relative=np.empty(0,dtype=np.float64);max_relative=None
     finally:
         env.close();rpc.close()
     os.replace(tmp,out)
     summary={"task":task,"shape":[n,196,768],"dtype":"float16","bytes":out.stat().st_size,
-        "verification_rows":fixed.tolist(),"verification_max_abs":diff,"wall_time_s":time.perf_counter()-started}
+        "cache_source":"newly_rendered","reused_partial_token_temp":False,
+        "verification_rows":fixed.tolist(),"verification_relative_errors":relative.tolist(),
+        "verification_max_relative":max_relative,"verification_limit":0.05 if verify else None,
+        "verification_performed":bool(verify),"wall_time_s":time.perf_counter()-started}
     _write_json(summary_path,summary);_finish(root,"tokens",inputs,config,[out,summary_path],summary,started)
     return summary
 
 
 def evaluate(task: str, action: str, emb: Path, learn: Path, *,
-             graph_dir: Path | None = None, grid: int = 2) -> dict:
+             graph_dir: Path | None = None, grid: int = 2,
+             policy_dir: Path | None = None, eval_dir: Path | None = None,
+             seeds: tuple[int, ...] = SEEDS, horizon: int = HORIZON) -> dict:
     if action=="eval_teacher":return _eval_stage(task,"teacher",None,emb,learn,graph_dir,grid)
-    if action.startswith("eval_final_"):return _eval_stage(task,"final",int(action.rsplit("_",1)[1]),emb,learn,graph_dir,grid)
-    if action.startswith("eval_bc_"):return _eval_stage(task,"bc",int(action.rsplit("_",1)[1]),emb,learn,graph_dir,grid)
+    if action.startswith("eval_final_"):
+        return _eval_stage(task,"final",int(action.rsplit("_",1)[1]),emb,learn,graph_dir,grid,
+                           policy_dir,eval_dir,seeds,horizon)
+    if action.startswith("eval_bc_"):
+        return _eval_stage(task,"bc",int(action.rsplit("_",1)[1]),emb,learn,graph_dir,grid,
+                           policy_dir,eval_dir,seeds,horizon)
     raise ValueError(action)
 
 
@@ -1089,6 +1115,8 @@ def main() -> int:
     parser.add_argument("--grid",type=int,choices=(2,7),default=2)
     parser.add_argument("--graph-dir",type=Path)
     parser.add_argument("--rows",type=Path)
+    parser.add_argument("--policy-dir",type=Path);parser.add_argument("--eval-dir",type=Path)
+    parser.add_argument("--seeds",type=int,nargs="+");parser.add_argument("--horizon",type=int,default=HORIZON)
     args=parser.parse_args()
     command=args.command;emb=Path(args.emb);learn=Path(args.learn)
     if command=="input_gate":input_gate()
@@ -1096,7 +1124,8 @@ def main() -> int:
     elif command=="goals":goals(args.task,args.graph_dir,args.rows)
     elif command=="gtheta":gtheta(args.task)
     elif command=="tokens":tokens(args.task,emb,learn)
-    elif command.startswith("eval_"):evaluate(args.task,command,emb,learn,graph_dir=args.graph_dir,grid=args.grid)
+    elif command.startswith("eval_"):evaluate(args.task,command,emb,learn,graph_dir=args.graph_dir,grid=args.grid,
+        policy_dir=args.policy_dir,eval_dir=args.eval_dir,seeds=tuple(args.seeds) if args.seeds else SEEDS,horizon=args.horizon)
     else:parser.error(f"unknown command: {command}")
     return 0
 

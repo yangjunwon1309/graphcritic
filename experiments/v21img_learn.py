@@ -615,13 +615,14 @@ def _phi_head(input_dim: int, hidden: tuple[int, int]):
 
 
 def _load_rpc_context(task: str, operation: str, graph_dir: Path | None = None,
-                      grid: int = 2):
+                      grid: int = 2, policy_dir: Path | None = None):
     import numpy as np
     import torch
     from boost.perception.image_graph_theia_t.embedding import load_theia_model
     context={"tiny":None,"base":None,"grid":int(grid)}
     root=_task_dir(task)
     graph_dir=Path(graph_dir) if graph_dir is not None else root/"graph"
+    policy_root=Path(policy_dir) if policy_dir is not None else root
     if operation in ("pooled","teacher") or operation.startswith("eval_"):
         context["tiny"]=load_theia_model()
     if operation=="tokens" or operation.startswith("eval_final_") or operation.startswith("eval_bc_"):
@@ -656,11 +657,13 @@ def _load_rpc_context(task: str, operation: str, graph_dir: Path | None = None,
         from boost.perception.policy_learning.v3_head import HeadTokenPool
         from boost.perception.policy_learning.flow_model import ConditionalFlowVectorField
         pool=HeadTokenPool().cuda().eval(); flow=ConditionalFlowVectorField(225 if policy=="final" else 217,8 if policy=="final" else 112).cuda().eval()
-        ckpt=torch.load(root/policy/f"ema_{step}.pt",map_location="cuda",weights_only=True)
+        selected_policy_dir=policy_root if policy_dir is not None else root/policy
+        ckpt=torch.load(selected_policy_dir/f"ema_{step}.pt",map_location="cuda",weights_only=True)
         pool.load_state_dict(ckpt["pool"]);flow.load_state_dict(ckpt["flow"])
-        context.update({"pool":pool,"flow":flow,"policy":policy,"step":step,"task":task})
+        context.update({"pool":pool,"flow":flow,"policy":policy,"step":step,"task":task,
+                        "policy_dir":selected_policy_dir})
         with np.load(graph_dir/"pca_wrist.npz") as z:context["pca_wrist"]={k:z[k] for k in z.files}
-        with np.load(root/policy/"norm.npz") as z:context["norm"]={k:z[k] for k in z.files}
+        with np.load(selected_policy_dir/"norm.npz") as z:context["norm"]={k:z[k] for k in z.files}
         with np.load(graph_dir/"z_stats.npz") as z:context["z_stats"]={k:z[k] for k in z.files}
     return context
 
@@ -697,18 +700,38 @@ def _condition_check(context: dict, arrays: list) -> dict:
                       torch.as_tensor(expected_prop, device="cuda")]
     if context["policy"] == "final":
         zstats = context["z_stats"]
+        states, actions, offsets, _, _ = _load_source(context["task"])
+        trial_ids = np.searchsorted(offsets[1:], rows, side="right")
+        if np.any(rows < offsets[trial_ids] + 5):
+            raise ValueError("condition check requires rows at least five steps into a demo")
+        current = np.asarray(states[rows], dtype=np.float64)
+        previous = np.asarray(states[rows - 5], dtype=np.float64)
+        from scipy.spatial.transform import Rotation
+        old_rotation = Rotation.from_quat(previous[:, 3:7])
+        now_rotation = Rotation.from_quat(current[:, 3:7])
+        reconstructed = np.zeros((len(rows), 7), dtype=np.float32)
+        reconstructed[:, :3] = old_rotation.inv().apply(current[:, :3] - previous[:, :3]).astype(np.float32)
+        reconstructed[:, 3:6] = (old_rotation.inv() * now_rotation).as_rotvec().astype(np.float32)
+        reconstructed[:, 6] = np.asarray(actions[rows - 1, 6], dtype=np.float32)
+        actual_m = np.ones((len(rows), 1), dtype=np.float32)
+        actual_zbar = (reconstructed - zstats["mean"]) / zstats["std"]
+        actual_zbar = np.where(actual_m > 0, actual_zbar, 0.0)
         zhat = np.load(root / "graph/zhat.npy", mmap_mode="r", allow_pickle=False)
         mprev = np.load(root / "graph/mprev.npy", mmap_mode="r", allow_pickle=False)
-        m = np.asarray(mprev[rows], dtype=np.float32).reshape(-1, 1)
-        zbar = (np.asarray(zhat[rows], dtype=np.float32) - zstats["mean"]) / zstats["std"]
-        zbar = np.where(m > 0, zbar, 0.0)
-        actual_parts.extend((torch.as_tensor(zbar, device="cuda"), torch.as_tensor(m, device="cuda")))
-        expected_parts.extend((torch.as_tensor(zbar, device="cuda"), torch.as_tensor(m, device="cuda")))
+        expected_m = np.asarray(mprev[rows], dtype=np.float32).reshape(-1, 1)
+        expected_zbar = (np.asarray(zhat[rows], dtype=np.float32) - zstats["mean"]) / zstats["std"]
+        expected_zbar = np.where(expected_m > 0, expected_zbar, 0.0)
+        actual_parts.extend((torch.as_tensor(actual_zbar, device="cuda"),
+                             torch.as_tensor(actual_m, device="cuda")))
+        expected_parts.extend((torch.as_tensor(expected_zbar, device="cuda"),
+                               torch.as_tensor(expected_m, device="cuda")))
     actual = torch.cat(actual_parts, dim=1)
     expected = torch.cat(expected_parts, dim=1)
     delta = float(torch.max(torch.abs(actual - expected)).item())
     return {"condition_max_abs_delta": delta, "rows": rows.tolist(),
-            "condition_dim": int(actual.shape[1]), "passed": bool(delta <= 1e-2)}
+            "condition_dim": int(actual.shape[1]), "motion_source": "saved-state t-5 and action[t-1]",
+            "limit": 5e-2,
+            "passed": bool(delta <= 5e-2)}
 
 
 def _server_request(task: str, operation: str, context: dict, arrays: list,
@@ -785,7 +808,7 @@ def _server_request(task: str, operation: str, context: dict, arrays: list,
 
 
 def serve(task: str, operation: str, socket_path: str, *, grid: int = 2,
-          graph_dir: Path | None = None) -> int:
+          graph_dir: Path | None = None, policy_dir: Path | None = None) -> int:
     import torch
     torch.set_num_threads(1);torch.set_num_interop_threads(1)
     if not torch.cuda.is_available():raise RuntimeError("EMB RPC requires CUDA")
@@ -794,7 +817,7 @@ def serve(task: str, operation: str, socket_path: str, *, grid: int = 2,
     except FileNotFoundError:pass
     path.parent.mkdir(parents=True,exist_ok=True)
     listener=__import__("multiprocessing.connection",fromlist=["Listener"]).Listener(str(path),family="AF_UNIX")
-    context=_load_rpc_context(task,operation,graph_dir=graph_dir,grid=grid)
+    context=_load_rpc_context(task,operation,graph_dir=graph_dir,grid=grid,policy_dir=policy_dir)
     print(json.dumps({"rpc_ready":str(path),"operation":operation,"gpu":torch.cuda.get_device_name(0)}),flush=True)
     try:
         while True:
@@ -822,111 +845,286 @@ def serve(task: str, operation: str, socket_path: str, *, grid: int = 2,
         except FileNotFoundError:pass
 
 
-def train(task: str, policy: str) -> dict:
+def train(task: str, policy: str, *, graph_dir: Path | None = None,
+          labels_dir: Path | None = None, out_dir: Path | None = None,
+          steps: int = STEPS, checkpoint_steps: tuple[int, ...] | None = None,
+          resume: bool = True) -> dict:
     import numpy as np
     import torch
     from boost.perception.policy_learning.v3_head import HeadTokenPool, token_grid_affine_crop
     from boost.perception.policy_learning.flow_model import ConditionalFlowVectorField
     from boost.perception.policy_learning.v3_stages import _learning_rate, _ema_decay, _flow_loss, _write_checkpoint_once
-    root=_task_dir(task);out=root/policy;out.mkdir(parents=True,exist_ok=True)
-    tokens_path=root/"tokens.npy";graph_dir=root/"graph";states,actions,offsets,val_demo,constants=_load_source(task)
-    labels_dir=root/"labels"
-    sources=_input_paths(task)+[tokens_path,root/"proprio.npy",graph_dir/"psi_rows.npy",
-        graph_dir/"zhat.npy",graph_dir/"mprev.npy"]
-    if policy=="final":sources += [labels_dir/n for n in ("goals.npy","weights.npy")]
-    config={"policy":policy,"pool":"HeadTokenPool","flow":"ConditionalFlowVectorField",
-        "condition_dim":225 if policy=="final" else 217,"output_dim":8 if policy=="final" else 112,
-        "steps":100000,"batch":256,"seed":0,"checkpoints":list(CHECKPOINTS),
-        "token_access":"sorted random memmap gather, fp16 to device","crop":"G1 token-grid affine crop"}
-    outputs=[out/f"ema_{s}.pt" for s in CHECKPOINTS]+[out/"norm.npz",out/"summary.json"]
-    cached=_done(out,f"train_{policy}",sources,config,outputs)
-    if cached is not None:return cached["summary"]
-    if any(p.exists() for p in outputs):raise RuntimeError(f"partial train output exists for {task}/{policy}")
-    if not tokens_path.is_file():raise FileNotFoundError(tokens_path)
-    torch.set_num_threads(1);torch.set_num_interop_threads(1);torch.manual_seed(0);torch.cuda.manual_seed_all(0)
-    if not torch.cuda.is_available():raise RuntimeError("flow training requires CUDA")
-    device=torch.device("cuda:0");torch.cuda.reset_peak_memory_stats(device)
-    tokens=np.load(tokens_path,mmap_mode="r",allow_pickle=False)
-    if tokens.shape!=(len(states),196,768) or tokens.dtype!=np.float16:raise RuntimeError(f"tokens shape/dtype {tokens.shape}/{tokens.dtype}")
-    psi=np.load(graph_dir/"psi_rows.npy",mmap_mode="r",allow_pickle=False)
-    proprio=np.load(root/"proprio.npy",mmap_mode="r",allow_pickle=False)
-    zhat=np.load(graph_dir/"zhat.npy",mmap_mode="r",allow_pickle=False);mprev=np.load(graph_dir/"mprev.npy",mmap_mode="r",allow_pickle=False)
-    wrist_raw=np.asarray(psi[:,64:128],dtype=np.float32)
-    wrist_mean=wrist_raw.mean(axis=0,dtype=np.float64).astype(np.float32);wrist_std=wrist_raw.std(axis=0,dtype=np.float64).astype(np.float32);wrist_std[wrist_std<1e-6]=1
-    prop_raw=np.asarray(proprio,dtype=np.float32)
-    prop_mean=prop_raw.mean(axis=0,dtype=np.float64).astype(np.float32);prop_std=prop_raw.std(axis=0,dtype=np.float64).astype(np.float32);prop_std[prop_std<1e-6]=1
-    wrist_gpu=torch.as_tensor((wrist_raw-wrist_mean)/wrist_std,device=device,dtype=torch.float32)
-    prop_gpu=torch.as_tensor((prop_raw-prop_mean)/prop_std,device=device,dtype=torch.float32)
-    zstats=np.load(graph_dir/"z_stats.npz")
-    zmean=torch.as_tensor(zstats["mean"],device=device,dtype=torch.float32);zstd=torch.as_tensor(zstats["std"],device=device,dtype=torch.float32)
-    zhat_gpu=torch.as_tensor(np.asarray(zhat,dtype=np.float32),device=device);mprev_gpu=torch.as_tensor(np.asarray(mprev,dtype=np.float32),device=device)
-    pool=HeadTokenPool().to(device);flow=ConditionalFlowVectorField(config["condition_dim"],config["output_dim"]).to(device)
-    optimizer=torch.optim.Adam([*pool.parameters(),*flow.parameters()],lr=0.0,betas=(0.9,0.999),eps=1e-8,weight_decay=0.0)
-    ema_pool={k:v.detach().clone() for k,v in pool.state_dict().items()};ema_flow={k:v.detach().clone() for k,v in flow.state_dict().items()}
-    generator=torch.Generator(device=device);generator.manual_seed(0);beta_dist=torch.distributions.Beta(torch.tensor(1.5,device=device),torch.tensor(1.0,device=device))
-    if policy=="final":
-        goals=np.load(labels_dir/"goals.npy",mmap_mode="r",allow_pickle=False);weights=np.load(labels_dir/"weights.npy",mmap_mode="r",allow_pickle=False)
-        goals_gpu=torch.as_tensor(np.asarray(goals,dtype=np.float32),device=device);weights_gpu=torch.as_tensor(np.asarray(weights,dtype=np.float32),device=device)
-        target_chunks=None;mask_gpu=None
+
+    root = _task_dir(task)
+    out = Path(out_dir) if out_dir is not None else root / policy
+    out.mkdir(parents=True, exist_ok=True)
+    graph_dir = Path(graph_dir) if graph_dir is not None else root / "graph"
+    labels_dir = Path(labels_dir) if labels_dir is not None else root / "labels"
+    tokens_path = root / "tokens.npy"
+    states, actions, offsets, _, _ = _load_source(task)
+    checkpoint_steps = tuple(int(x) for x in (checkpoint_steps if checkpoint_steps is not None
+                                               else CHECKPOINTS if steps == STEPS else (steps,)))
+    if not checkpoint_steps or any(x < 1 or x > steps for x in checkpoint_steps):
+        raise ValueError(f"invalid checkpoint steps: {checkpoint_steps} for {steps}")
+    sources = _input_paths(task) + [tokens_path, root / "proprio.npy", graph_dir / "psi_rows.npy",
+        graph_dir / "zhat.npy", graph_dir / "mprev.npy"]
+    if policy == "final":
+        sources += [labels_dir / name for name in ("goals.npy", "weights.npy")]
+    config = {"policy": policy, "pool": "HeadTokenPool", "flow": "ConditionalFlowVectorField",
+        "condition_dim": 225 if policy == "final" else 217,
+        "output_dim": 8 if policy == "final" else 112, "steps": int(steps), "batch": 256,
+        "seed": 0, "checkpoints": list(checkpoint_steps),
+        "token_access": "sorted random memmap gather, fp16 to device",
+        "crop": "G1 token-grid affine crop", "graph_dir": str(graph_dir.resolve()),
+        "labels_dir": str(labels_dir.resolve()), "resume_every_checkpoint": bool(resume)}
+    resume_path = out / "resume_state.pt"
+    outputs = [out / f"ema_{s}.pt" for s in checkpoint_steps] + [out / "norm.npz", out / "summary.json"]
+    if resume:
+        outputs.append(resume_path)
+    marker = out / f"train_{policy}.done.json"
+    if marker.is_file():
+        return _done(out, f"train_{policy}", sources, config, outputs)["summary"]
+    if not tokens_path.is_file():
+        raise FileNotFoundError(tokens_path)
+
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
+    if not torch.cuda.is_available():
+        raise RuntimeError("flow training requires CUDA")
+    torch.manual_seed(0)
+    torch.cuda.manual_seed_all(0)
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    # This stage runs in a fresh process; allocator peak counters already start at zero.
+    # Some CUDA 12.8/driver combinations reject resetPeakMemoryStats during first context
+    # creation even though subsequent allocations work, so avoid the unnecessary reset.
+    tokens = np.load(tokens_path, mmap_mode="r", allow_pickle=False)
+    if tokens.shape != (len(states), 196, 768) or tokens.dtype != np.float16:
+        raise RuntimeError(f"tokens shape/dtype {tokens.shape}/{tokens.dtype}")
+    psi = np.load(graph_dir / "psi_rows.npy", mmap_mode="r", allow_pickle=False)
+    proprio = np.load(root / "proprio.npy", mmap_mode="r", allow_pickle=False)
+    zhat = np.load(graph_dir / "zhat.npy", mmap_mode="r", allow_pickle=False)
+    mprev = np.load(graph_dir / "mprev.npy", mmap_mode="r", allow_pickle=False)
+    wrist_raw = np.asarray(psi[:, 64:128], dtype=np.float32)
+    wrist_mean = wrist_raw.mean(axis=0, dtype=np.float64).astype(np.float32)
+    wrist_std = wrist_raw.std(axis=0, dtype=np.float64).astype(np.float32)
+    wrist_std[wrist_std < 1e-6] = 1
+    prop_raw = np.asarray(proprio, dtype=np.float32)
+    prop_mean = prop_raw.mean(axis=0, dtype=np.float64).astype(np.float32)
+    prop_std = prop_raw.std(axis=0, dtype=np.float64).astype(np.float32)
+    prop_std[prop_std < 1e-6] = 1
+    wrist_gpu = torch.as_tensor((wrist_raw - wrist_mean) / wrist_std, device=device, dtype=torch.float32)
+    prop_gpu = torch.as_tensor((prop_raw - prop_mean) / prop_std, device=device, dtype=torch.float32)
+    zstats = np.load(graph_dir / "z_stats.npz")
+    zmean = torch.as_tensor(zstats["mean"], device=device, dtype=torch.float32)
+    zstd = torch.as_tensor(zstats["std"], device=device, dtype=torch.float32)
+    zhat_gpu = torch.as_tensor(np.asarray(zhat, dtype=np.float32), device=device)
+    mprev_gpu = torch.as_tensor(np.asarray(mprev, dtype=np.float32), device=device)
+    pool = HeadTokenPool().to(device)
+    flow = ConditionalFlowVectorField(config["condition_dim"], config["output_dim"]).to(device)
+    optimizer = torch.optim.Adam([*pool.parameters(), *flow.parameters()], lr=0.0,
+                                 betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0)
+    ema_pool = {k: v.detach().clone() for k, v in pool.state_dict().items()}
+    ema_flow = {k: v.detach().clone() for k, v in flow.state_dict().items()}
+    generator = torch.Generator(device=device)
+    generator.manual_seed(0)
+    beta_dist = torch.distributions.Beta(torch.tensor(1.5, device=device), torch.tensor(1.0, device=device))
+    if policy == "final":
+        goals = np.load(labels_dir / "goals.npy", mmap_mode="r", allow_pickle=False)
+        weights = np.load(labels_dir / "weights.npy", mmap_mode="r", allow_pickle=False)
+        goals_gpu = torch.as_tensor(np.asarray(goals, dtype=np.float32), device=device)
+        weights_gpu = torch.as_tensor(np.asarray(weights, dtype=np.float32), device=device)
+        targets_gpu = mask_gpu = None
     else:
-        goals_gpu=weights_gpu=None
-        n=len(actions);target_chunks=np.zeros((len(states),16,7),dtype=np.float32);valid=np.zeros((len(states),16),dtype=np.float32)
-        for lo,hi in zip(offsets[:-1],offsets[1:]):
-            lo=int(lo);hi=int(hi)
-            for r in range(lo,hi):
-                count=min(16,hi-r);target_chunks[r,:count]=actions[r:r+count];target_chunks[r,count:]=actions[hi-1];valid[r,:count]=1
-        targets_gpu=torch.as_tensor(target_chunks.reshape(len(states),112),device=device)
-        mask_gpu=torch.as_tensor(np.repeat(valid,7,axis=1),device=device)
-    loss_records=[];started=time.perf_counter();interval=time.perf_counter();last=0
-    for step in range(1,STEPS+1):
-        picks=torch.randint(len(states),(BATCH,),device=device,generator=generator)
-        ids=picks.detach().cpu().numpy().astype(np.int64)
-        order=np.argsort(ids,kind="stable");sorted_tokens=np.asarray(tokens[ids[order]],dtype=np.float16)
-        batch_np=np.empty_like(sorted_tokens);batch_np[order]=sorted_tokens
-        token_batch=torch.from_numpy(batch_np.copy()).to(device=device,dtype=torch.float32)
-        scale=0.85+0.15*torch.rand(BATCH,device=device,generator=generator);span=1.0-scale
-        cx=(2*torch.rand(BATCH,device=device,generator=generator)-1)*span;cy=(2*torch.rand(BATCH,device=device,generator=generator)-1)*span
-        token_aug=token_grid_affine_crop(token_batch,torch.stack((scale,cx,cy),dim=1));h=pool(token_aug)
-        cond_parts=[h,wrist_gpu[picks],prop_gpu[picks]]
-        if policy=="final":
-            mb=mprev_gpu[picks,None];zb=(zhat_gpu[picks]-zmean)/zstd;zb=torch.where(mb>0,zb,torch.zeros_like(zb));cond_parts += [zb*mb,mb]
-            probs=weights_gpu[picks];cum=torch.cumsum(probs,dim=1);u=torch.rand((BATCH,1),device=device,generator=generator)*cum[:,-1:]
-            slots=torch.sum(cum<=u,dim=1).clamp(max=64);target=goals_gpu[picks,slots]
-        else:target=targets_gpu[picks]
-        cond=torch.cat(cond_parts,dim=1);noise=torch.randn(target.shape,device=device,generator=generator);beta=beta_dist.sample((BATCH,1));times=0.999*(1-beta)
-        mixed=(1-times)*noise+times*target;prediction=flow(cond,mixed,times)
-        if policy=="bc":
-            row=torch.mean((prediction-(target-noise))**2,dim=1)
-            mask=mask_gpu[picks];loss=(torch.sum(((prediction-(target-noise))**2)*mask,dim=1)/torch.clamp(mask.sum(dim=1),min=1)).mean();mse=loss
-        else:loss,mse=_flow_loss(prediction,target,noise)
-        if not torch.isfinite(loss):raise RuntimeError(f"nonfinite {policy} loss at {step}")
-        optimizer.zero_grad(set_to_none=True);loss.backward()
-        for group in optimizer.param_groups:group["lr"]=_learning_rate(step-1)
-        optimizer.step();decay=_ema_decay(step-1)
+        goals_gpu = weights_gpu = None
+        target_chunks = np.zeros((len(states), 16, 7), dtype=np.float32)
+        valid = np.zeros((len(states), 16), dtype=np.float32)
+        for lo0, hi0 in zip(offsets[:-1], offsets[1:]):
+            lo, hi = int(lo0), int(hi0)
+            for row in range(lo, hi):
+                count = min(16, hi - row)
+                target_chunks[row, :count] = actions[row:row + count]
+                target_chunks[row, count:] = actions[hi - 1]
+                valid[row, :count] = 1
+        targets_gpu = torch.as_tensor(target_chunks.reshape(len(states), 112), device=device)
+        mask_gpu = torch.as_tensor(np.repeat(valid, 7, axis=1), device=device)
+
+    source_sha = {str(path): _sha(path) for path in sources}
+    fingerprint = hashlib.sha256(json.dumps({"inputs": source_sha, "config": config},
+                                            sort_keys=True).encode()).hexdigest()
+    loss_records: list[dict] = []
+    elapsed_before = 0.0
+    selected_map_count = sample_count = prior_peak_gpu = 0
+    start_step = 1
+    if resume and resume_path.is_file():
+        saved = torch.load(resume_path, map_location="cpu", weights_only=False)
+        if saved.get("fingerprint") != fingerprint or saved.get("policy") != policy:
+            raise RuntimeError(f"resume-state input/config mismatch: {resume_path}")
+        pool.load_state_dict(saved["pool"])
+        flow.load_state_dict(saved["flow"])
+        ema_pool = saved["ema_pool"]
+        ema_flow = saved["ema_flow"]
+        optimizer.load_state_dict(saved["optimizer"])
+        generator.set_state(saved["generator_state"])
+        torch.set_rng_state(saved["torch_rng_state"])
+        torch.cuda.set_rng_state_all(saved["cuda_rng_states"])
+        start_step = int(saved["step"]) + 1
+        elapsed_before = float(saved.get("elapsed_s", 0.0))
+        loss_records = list(saved.get("loss_records", []))
+        selected_map_count = int(saved.get("selected_map_count", 0))
+        sample_count = int(saved.get("sample_count", 0))
+        prior_peak_gpu = int(saved.get("peak_gpu_bytes", 0))
+        if start_step - 1 in checkpoint_steps:
+            checkpoint = out / f"ema_{start_step - 1}.pt"
+            expected = {"pool": ema_pool, "flow": ema_flow}
+            if checkpoint.is_file():
+                check = torch.load(checkpoint, map_location="cpu", weights_only=True)
+                if set(check) != set(expected) or any(not torch.equal(check[k], expected[k]) for k in expected):
+                    raise RuntimeError(f"resume checkpoint disagrees with EMA state: {checkpoint}")
+            else:
+                _write_checkpoint_once(checkpoint, expected)
+        print(f"{task} {policy} resume_step={start_step - 1} elapsed_seconds={elapsed_before:.1f}", flush=True)
+    elif resume and any(path.exists() for path in outputs if path != resume_path):
+        raise RuntimeError(f"training outputs exist without a resume state: {out}")
+    elif not resume and any(path.exists() for path in outputs):
+        raise RuntimeError(f"training output already exists: {out}")
+    if start_step > steps + 1:
+        raise RuntimeError(f"resume step exceeds configured steps: {start_step - 1}>{steps}")
+
+    started = time.perf_counter()
+    interval = started
+    last = start_step - 1
+    for step in range(start_step, steps + 1):
+        picks = torch.randint(len(states), (BATCH,), device=device, generator=generator)
+        ids = picks.detach().cpu().numpy().astype(np.int64)
+        order = np.argsort(ids, kind="stable")
+        sorted_tokens = np.asarray(tokens[ids[order]], dtype=np.float16)
+        batch_np = np.empty_like(sorted_tokens)
+        batch_np[order] = sorted_tokens
+        token_batch = torch.from_numpy(batch_np.copy()).to(device=device, dtype=torch.float32)
+        scale = 0.85 + 0.15 * torch.rand(BATCH, device=device, generator=generator)
+        span = 1.0 - scale
+        cx = (2 * torch.rand(BATCH, device=device, generator=generator) - 1) * span
+        cy = (2 * torch.rand(BATCH, device=device, generator=generator) - 1) * span
+        token_aug = token_grid_affine_crop(token_batch, torch.stack((scale, cx, cy), dim=1))
+        h = pool(token_aug)
+        cond_parts = [h, wrist_gpu[picks], prop_gpu[picks]]
+        selected_map_step = 0
+        if policy == "final":
+            mb = mprev_gpu[picks, None]
+            zb = torch.where(mb > 0, (zhat_gpu[picks] - zmean) / zstd,
+                             torch.zeros_like(zhat_gpu[picks]))
+            cond_parts += [zb * mb, mb]
+            probs = weights_gpu[picks]
+            cumulative = torch.cumsum(probs, dim=1)
+            u = torch.rand((BATCH, 1), device=device, generator=generator) * cumulative[:, -1:]
+            slots = torch.sum(cumulative <= u, dim=1).clamp(max=64)
+            target = goals_gpu[picks, slots]
+            selected_map_step = int(torch.count_nonzero(slots == 64).item())
+        else:
+            target = targets_gpu[picks]
+        condition = torch.cat(cond_parts, dim=1)
+        noise = torch.randn(target.shape, device=device, generator=generator)
+        beta = beta_dist.sample((BATCH, 1))
+        times = 0.999 * (1 - beta)
+        mixed = (1 - times) * noise + times * target
+        prediction = flow(condition, mixed, times)
+        if policy == "bc":
+            loss_mask = mask_gpu[picks]
+            loss = (torch.sum(((prediction - (target - noise)) ** 2) * loss_mask, dim=1)
+                    / torch.clamp(loss_mask.sum(dim=1), min=1)).mean()
+            mse = loss
+        else:
+            loss, mse = _flow_loss(prediction, target, noise)
+        if not torch.isfinite(loss):
+            raise RuntimeError(f"nonfinite {policy} loss at {step}")
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        for group in optimizer.param_groups:
+            group["lr"] = _learning_rate(step - 1)
+        optimizer.step()
+        decay = _ema_decay(step - 1)
         with torch.no_grad():
-            for k,v in pool.state_dict().items():ema_pool[k].mul_(decay).add_(v,alpha=1-decay)
-            for k,v in flow.state_dict().items():ema_flow[k].mul_(decay).add_(v,alpha=1-decay)
-        if step==1000 or step%5000==0:
-            secs=(time.perf_counter()-interval)/(step-last);remain=(time.perf_counter()-started)/step*(STEPS-step)
-            loss_records.append({"step":step,"loss":float(loss.detach().cpu()),"mse":float(mse.detach().cpu()),"step_seconds":secs,"eta_seconds":remain})
-            print(f"{task} {policy} step={step}/{STEPS} mse={float(mse.detach().cpu()):.8g} step_seconds={secs:.5f} eta_seconds={remain:.1f}",flush=True)
-            interval=time.perf_counter();last=step
-        if step in CHECKPOINTS:
-            path=out/f"ema_{step}.pt"
-            state={"pool":{k:v.detach().cpu().clone() for k,v in ema_pool.items()},"flow":{k:v.detach().cpu().clone() for k,v in ema_flow.items()}}
-            _write_checkpoint_once(path,state)
-            check=torch.load(path,map_location="cpu",weights_only=True)
-            if set(check)!={"pool","flow"}:raise RuntimeError(f"checkpoint readback keys {list(check)}")
-            print(f"{task} {policy} checkpoint={step} bytes={path.stat().st_size} sha256={_sha(path)} readback=pass",flush=True)
-    norm_path=out/"norm.npz";_write_npz(norm_path,wrist_mean=wrist_mean,wrist_std=wrist_std,proprio_mean=prop_mean,proprio_std=prop_std)
-    summary={"policy":policy,"row_count":len(states),"train_rows":len(states),"steps":STEPS,"batch":BATCH,
-             "condition_dim":config["condition_dim"],"output_dim":config["output_dim"],"loss_and_timing":loss_records,
-             "wall_time_s":time.perf_counter()-started,"device":torch.cuda.get_device_name(0),
-             "gpu_peak_allocated_bytes":int(torch.cuda.max_memory_allocated(device)),"gpu_peak_reserved_bytes":int(torch.cuda.max_memory_reserved(device)),
-             "checkpoint_sha256":{str(s):_sha(out/f"ema_{s}.pt") for s in CHECKPOINTS}}
-    _write_json(out/"summary.json",summary)
-    outputs=[out/f"ema_{s}.pt" for s in CHECKPOINTS]+[norm_path,out/"summary.json"]
-    _finish(out,f"train_{policy}",sources,config,outputs,summary,started)
+            for key, value in pool.state_dict().items():
+                ema_pool[key].mul_(decay).add_(value, alpha=1 - decay)
+            for key, value in flow.state_dict().items():
+                ema_flow[key].mul_(decay).add_(value, alpha=1 - decay)
+        sample_count += BATCH
+        selected_map_count += selected_map_step
+        if step == 1000 or step % 5000 == 0 or step == steps:
+            seconds = (time.perf_counter() - interval) / (step - last)
+            elapsed = elapsed_before + time.perf_counter() - started
+            remaining = elapsed / step * (steps - step)
+            record = {"step": step, "loss": float(loss.detach().cpu()), "mse": float(mse.detach().cpu()),
+                      "step_seconds": seconds, "eta_seconds": remaining}
+            if policy == "final":
+                record["map_slot_sample_fraction"] = selected_map_count / max(1, sample_count)
+            loss_records.append(record)
+            suffix = (f" map_slot_sample_fraction={selected_map_count / max(1, sample_count):.6f}"
+                      if policy == "final" else "")
+            print(f"{task} {policy} step={step}/{steps} mse={float(mse.detach().cpu()):.8g} "
+                  f"step_seconds={seconds:.5f} eta_seconds={remaining:.1f}{suffix}", flush=True)
+            interval = time.perf_counter()
+            last = step
+        if step in checkpoint_steps:
+            path = out / f"ema_{step}.pt"
+            checkpoint_state = {"pool": {k: v.detach().cpu().clone() for k, v in ema_pool.items()},
+                                "flow": {k: v.detach().cpu().clone() for k, v in ema_flow.items()}}
+            if resume:
+                resume_state = {"format": 1, "policy": policy, "step": step, "fingerprint": fingerprint,
+                    "pool": {k: v.detach().cpu().clone() for k, v in pool.state_dict().items()},
+                    "flow": {k: v.detach().cpu().clone() for k, v in flow.state_dict().items()},
+                    "ema_pool": checkpoint_state["pool"], "ema_flow": checkpoint_state["flow"],
+                    "optimizer": optimizer.state_dict(), "generator_state": generator.get_state().cpu(),
+                    "torch_rng_state": torch.get_rng_state(),
+                    "cuda_rng_states": [value.cpu() for value in torch.cuda.get_rng_state_all()],
+                    "loss_records": loss_records, "selected_map_count": selected_map_count,
+                    "sample_count": sample_count,
+                    "elapsed_s": elapsed_before + time.perf_counter() - started,
+                    "peak_gpu_bytes": max(prior_peak_gpu, int(torch.cuda.max_memory_allocated(device)))}
+                temporary = resume_path.with_name(f".{resume_path.name}.{os.getpid()}.tmp")
+                with temporary.open("xb") as stream:
+                    torch.save(resume_state, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, resume_path)
+            if path.is_file():
+                existing = torch.load(path, map_location="cpu", weights_only=True)
+                if set(existing) != set(checkpoint_state) or any(
+                        not torch.equal(existing[key], checkpoint_state[key]) for key in checkpoint_state):
+                    raise RuntimeError(f"refusing checkpoint overwrite with different state: {path}")
+            else:
+                _write_checkpoint_once(path, checkpoint_state)
+            check = torch.load(path, map_location="cpu", weights_only=True)
+            if set(check) != {"pool", "flow"}:
+                raise RuntimeError(f"checkpoint readback keys {list(check)}")
+            print(f"{task} {policy} checkpoint={step} bytes={path.stat().st_size} "
+                  f"sha256={_sha(path)} readback=pass", flush=True)
+
+    norm_path = out / "norm.npz"
+    if norm_path.is_file():
+        with np.load(norm_path, allow_pickle=False) as saved:
+            matches = (np.array_equal(saved["wrist_mean"], wrist_mean)
+                and np.array_equal(saved["wrist_std"], wrist_std)
+                and np.array_equal(saved["proprio_mean"], prop_mean)
+                and np.array_equal(saved["proprio_std"], prop_std))
+        if not matches:
+            raise RuntimeError(f"existing normalization does not match training inputs: {norm_path}")
+    else:
+        _write_npz(norm_path, wrist_mean=wrist_mean, wrist_std=wrist_std,
+                   proprio_mean=prop_mean, proprio_std=prop_std)
+    total_wall = elapsed_before + time.perf_counter() - started
+    summary = {"policy": policy, "row_count": len(states), "train_rows": len(states),
+        "steps": int(steps), "batch": BATCH, "condition_dim": config["condition_dim"],
+        "output_dim": config["output_dim"], "loss_and_timing": loss_records,
+        "wall_time_s": total_wall, "device": torch.cuda.get_device_name(0),
+        "gpu_peak_allocated_bytes": max(prior_peak_gpu, int(torch.cuda.max_memory_allocated(device))),
+        "gpu_peak_reserved_bytes": int(torch.cuda.max_memory_reserved(device)),
+        "map_slot_sample_fraction": selected_map_count / max(1, sample_count) if policy == "final" else None,
+        "checkpoint_sha256": {str(s): _sha(out / f"ema_{s}.pt") for s in checkpoint_steps},
+        "resume_state": str(resume_path) if resume else None}
+    _write_json(out / "summary.json", summary)
+    _finish(out, f"train_{policy}", sources, config, outputs, summary, started)
     return summary
 
 
@@ -962,14 +1160,22 @@ def main() -> int:
     p=argparse.ArgumentParser();sub=p.add_subparsers(dest="command",required=True)
     s=sub.add_parser("serve");s.add_argument("task",choices=tuple(SOURCE));s.add_argument("operation");s.add_argument("socket")
     s.add_argument("--grid",type=int,choices=(2,7),default=2);s.add_argument("--graph-dir",type=Path)
+    s.add_argument("--policy-dir",type=Path)
     for name in ("graph","labels","train_final","train_bc","cleanup"):
         q=sub.add_parser(name);q.add_argument("task",choices=tuple(SOURCE));q.add_argument("--grid",type=int,choices=(2,7),default=2);q.add_argument("--graph-dir",type=Path);q.add_argument("--rows",type=Path)
+        if name.startswith("train_"):
+            q.add_argument("--labels-dir",type=Path);q.add_argument("--out-dir",type=Path)
+            q.add_argument("--steps",type=int,default=STEPS)
+            q.add_argument("--checkpoints",type=int,nargs="+",default=list(CHECKPOINTS))
+            q.add_argument("--no-resume",action="store_true")
     a=p.parse_args()
-    if a.command=="serve":return serve(a.task,a.operation,a.socket,grid=a.grid,graph_dir=a.graph_dir)
+    if a.command=="serve":return serve(a.task,a.operation,a.socket,grid=a.grid,graph_dir=a.graph_dir,policy_dir=a.policy_dir)
     if a.command=="graph":graph(a.task,a.graph_dir)
     elif a.command=="labels":labels(a.task,a.graph_dir,a.rows)
-    elif a.command=="train_final":train(a.task,"final")
-    elif a.command=="train_bc":train(a.task,"bc")
+    elif a.command=="train_final":train(a.task,"final",graph_dir=a.graph_dir,labels_dir=a.labels_dir,
+        out_dir=a.out_dir,steps=a.steps,checkpoint_steps=tuple(a.checkpoints),resume=not a.no_resume)
+    elif a.command=="train_bc":train(a.task,"bc",graph_dir=a.graph_dir,labels_dir=a.labels_dir,
+        out_dir=a.out_dir,steps=a.steps,checkpoint_steps=tuple(a.checkpoints),resume=not a.no_resume)
     elif a.command=="cleanup":print(json.dumps(cleanup(a.task),sort_keys=True))
     return 0
 

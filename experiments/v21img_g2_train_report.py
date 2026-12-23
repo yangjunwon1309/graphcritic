@@ -88,7 +88,20 @@ def generate() -> str:
         "| 정책 | condition | output | steps | batch | seed | checkpoint |", "|---|---:|---:|---:|---:|---:|---|",
         "| final | 225 | 8 | 100000 | 256 | 0 | 25k, 50k, 75k, 100k |",
         "| BC | 217 | 112 | 100000 | 256 | 0 | 25k, 50k, 75k, 100k |", "",
-        "## 입력 확인", "", "| 데이터 | 행 수 | MAP 칸 비율 | 다른 시연 가중치 평균 | max |Σw−1| | 목표 finite | slot 65 (no MAP) 비영 개수 |",
+        "## 평가 입력 수정 후", "",
+        "wrist PCA를 학습 시와 같은 표준화로 정책 입력에 넣었다. 수정 전 final 50k·25k의 0/50 결과는 입력 불일치 버그로 무효다.", "",
+        "| 정책 | checkpoint | 성공 /50 | 성공 길이 p50 | 잡기 도달 /50 | 입력 검사 |",
+        "|---|---:|---:|---:|---:|---|"]
+    fixed_eval_rows = [("final", step) for step in (100_000, 75_000, 50_000, 25_000)]
+    fixed_eval_rows += [("bc", step) for step in (50_000, 25_000)]
+    for policy, step in fixed_eval_rows:
+        summary, episode_file = eval_data("sqwo", policy, step)
+        phase = episode_phases(episode_file)
+        lines.append(f"| {policy} | {step} | {summary['successes'] if summary else '미완료'} | "
+            f"{fmt(summary.get('success_length_p50') if summary else None, 2)} | "
+            f"{phase['grasp'] if phase else '미완료'} | "
+            f"{'pass' if summary and summary.get('condition_check', {}).get('passed') else '미완료'} |")
+    lines += ["", "## 입력 확인", "", "| 데이터 | 행 수 | MAP 칸 비율 | 다른 시연 가중치 평균 | max |Σw−1| | 목표 finite | slot 65 (no MAP) 비영 개수 |",
         "|---|---:|---:|---:|---:|---|---:|"]
     for task, value in label_rows:
         lines.append(f"| {task} | {value['row_count']} | {fmt(value['map_slot_fraction'], 6)} | "

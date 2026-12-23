@@ -67,3 +67,7 @@ def test_nested_checkpoint_state_comparison_checks_inner_tensors():
                "flow": {"bias": torch.tensor([3.0])}}
     assert _nested_tensor_tree_equal(torch, left, same)
     assert not _nested_tensor_tree_equal(torch, left, changed)
+    if torch.cuda.is_available():
+        on_gpu = {key: {name: value.cuda() for name, value in group.items()}
+                  for key, group in same.items()}
+        assert _nested_tensor_tree_equal(torch, left, on_gpu)

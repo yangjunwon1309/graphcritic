@@ -55,7 +55,7 @@ def _nested_tensor_tree_equal(torch, left, right):
         return set(left) == set(right) and all(
             _nested_tensor_tree_equal(torch, left[key], right[key]) for key in left)
     if torch.is_tensor(left) and torch.is_tensor(right):
-        return torch.equal(left, right)
+        return torch.equal(left.detach().cpu(), right.detach().cpu())
     if isinstance(left, (tuple, list)) and isinstance(right, type(left)):
         return len(left) == len(right) and all(
             _nested_tensor_tree_equal(torch, a, b) for a, b in zip(left, right))
